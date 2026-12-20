@@ -1,0 +1,6 @@
+[package]
+name = "omniform"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+omniform-core = { path = "../core" }
