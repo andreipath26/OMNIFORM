@@ -1,0 +1,4 @@
+[package]
+name = "omniform-core"
+version.workspace = true
+edition.workspace = true
