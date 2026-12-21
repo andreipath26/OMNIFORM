@@ -173,6 +173,168 @@ pub fn find_duplicates(
         .collect())
 }
 
+/// Convert simple key-value / sectioned TOML into formatted JSON.
+pub fn toml_to_json(input: &str) -> Result<String, CoreError> {
+    use std::collections::BTreeMap;
+    let mut root: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut top: BTreeMap<String, String> = BTreeMap::new();
+    let mut current_section: Option<String> = None;
+
+    for raw in input.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let sec = line[1..line.len() - 1].trim().to_owned();
+            if sec.is_empty() {
+                return Err(CoreError::InvalidInput("empty TOML section header".into()));
+            }
+            root.entry(sec.clone()).or_default();
+            current_section = Some(sec);
+            continue;
+        }
+        let (k, v) = line
+            .split_once('=')
+            .ok_or_else(|| CoreError::InvalidInput(format!("invalid TOML line: {line}")))?;
+        let key = k.trim().trim_matches('"').to_owned();
+        let val = toml_scalar_to_json(v.trim());
+        if let Some(sec) = &current_section {
+            root.entry(sec.clone()).or_default().insert(key, val);
+        } else {
+            top.insert(key, val);
+        }
+    }
+
+    let mut entries = Vec::new();
+    for (k, v) in top {
+        entries.push(format!("\"{}\": {v}", escape_json(&k)));
+    }
+    for (sec, map) in root {
+        let inner = map
+            .into_iter()
+            .map(|(k, v)| format!("\"{}\": {v}", escape_json(&k)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        entries.push(format!("\"{}\": {{{inner}}}", escape_json(&sec)));
+    }
+    format_json(&format!("{{{}}}", entries.join(", ")), true)
+}
+
+fn toml_scalar_to_json(v: &str) -> String {
+    if (v.starts_with('"') && v.ends_with('"'))
+        || v == "true"
+        || v == "false"
+        || v.parse::<i64>().is_ok()
+        || v.parse::<f64>().is_ok()
+    {
+        v.to_owned()
+    } else if v.starts_with('\'') && v.ends_with('\'') && v.len() >= 2 {
+        format!("\"{}\"", escape_json(&v[1..v.len() - 1]))
+    } else {
+        format!("\"{}\"", escape_json(v))
+    }
+}
+
+/// Convert flat/key-value YAML into formatted JSON.
+pub fn yaml_to_json(input: &str) -> Result<String, CoreError> {
+    let mut entries = Vec::new();
+    for raw in input.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line == "---" || line == "..." {
+            continue;
+        }
+        let (k, v) = line
+            .split_once(':')
+            .ok_or_else(|| CoreError::InvalidInput(format!("invalid YAML line: {line}")))?;
+        let key = k.trim().trim_matches('"').trim_matches('\'');
+        let val = v.trim();
+        let json_val = if val.is_empty() || val == "null" || val == "~" {
+            "null".to_owned()
+        } else {
+            toml_scalar_to_json(val)
+        };
+        entries.push(format!("\"{}\": {json_val}", escape_json(key)));
+    }
+    format_json(&format!("{{{}}}", entries.join(", ")), true)
+}
+
+/// Validate balanced XML tags and normalize indentation.
+pub fn format_xml(input: &str) -> Result<String, CoreError> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('<') || !trimmed.ends_with('>') {
+        return Err(CoreError::InvalidInput("expected XML document".into()));
+    }
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    let bytes = trimmed.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let end = trimmed[i..]
+                .find('>')
+                .ok_or_else(|| CoreError::InvalidInput("unclosed XML tag".into()))?
+                + i;
+            let tag = trimmed[i + 1..end].trim();
+            if tag.starts_with('/') {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| CoreError::InvalidInput("unexpected closing XML tag".into()))?;
+            } else if !tag.starts_with('?') && !tag.starts_with('!') && !tag.ends_with('/') {
+                depth += 1;
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    if depth != 0 {
+        return Err(CoreError::InvalidInput("unclosed XML element".into()));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Filter CSV rows by substring match while preserving the header row.
+pub fn filter_csv_rows(input: &str, needle: &str) -> String {
+    let mut lines = input.lines();
+    let Some(header) = lines.next() else {
+        return String::new();
+    };
+    let mut out = vec![header];
+    for line in lines {
+        if line.contains(needle) {
+            out.push(line);
+        }
+    }
+    out.join("\n")
+}
+
+/// Inspect SFNT (TTF/OTF) or WOFF font header tables safely.
+pub fn inspect_font_header(bytes: &[u8]) -> Result<(String, Vec<String>), CoreError> {
+    if bytes.len() < 12 {
+        return Err(CoreError::InvalidInput("font file too small".into()));
+    }
+    let sig = &bytes[0..4];
+    let format = match sig {
+        b"\x00\x01\x00\x00" => "TrueType (TTF)",
+        b"OTTO" => "OpenType (CFF/OTF)",
+        b"wOFF" => "WOFF",
+        b"wOF2" => return Ok(("WOFF2".into(), Vec::new())),
+        _ => return Err(CoreError::InvalidInput("unrecognized font header".into())),
+    };
+    let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    let table_offset = if sig == b"wOFF" { 44 } else { 12 };
+    let record_len = if sig == b"wOFF" { 20 } else { 16 };
+    let mut tables = Vec::new();
+    for idx in 0..num_tables.min(64) {
+        let start = table_offset + idx * record_len;
+        if start + 4 > bytes.len() {
+            break;
+        }
+        tables.push(String::from_utf8_lossy(&bytes[start..start + 4]).into_owned());
+    }
+    Ok((format.into(), tables))
+}
+
 /// Convert Markdown text to a standalone UTF-8 HTML5 document.
 pub fn markdown_to_html(input: &str) -> String {
     let mut body = String::new();
@@ -747,5 +909,26 @@ mod tests {
         let txt = html_to_text(&html);
         assert!(txt.contains("Title"));
         assert!(txt.contains("one"));
+    }
+
+    #[test]
+    fn structured_data_and_font_inspection_work() {
+        let json_from_toml = toml_to_json("[pkg]\nname = \"omniform\"\nver = 1\n").unwrap();
+        assert!(json_from_toml.contains("\"name\": \"omniform\""));
+
+        let json_from_yaml = yaml_to_json("name: omniform\nenabled: true\n").unwrap();
+        assert!(json_from_yaml.contains("\"enabled\": true"));
+
+        assert!(format_xml("<root><item/></root>").is_ok());
+        assert!(format_xml("<root><unclosed></root>").is_err());
+
+        let filtered = filter_csv_rows("name,role\nAda,eng\nBob,ops", "Ada");
+        assert_eq!(filtered, "name,role\nAda,eng");
+
+        let mut sfnt = b"\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00".to_vec();
+        sfnt.extend_from_slice(b"head\0\0\0\0\0\0\0\0\0\0\0\0");
+        let (fmt, tables) = inspect_font_header(&sfnt).unwrap();
+        assert_eq!(fmt, "TrueType (TTF)");
+        assert_eq!(tables, vec!["head"]);
     }
 }

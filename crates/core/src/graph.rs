@@ -46,6 +46,27 @@ impl ConversionGraph {
                 notes: "Validate and format JSON",
             },
             ConversionEdge {
+                from: "yaml",
+                to: "json",
+                provider: "builtin-data",
+                loss: LossProfile::Lossless,
+                notes: "Convert YAML to formatted JSON",
+            },
+            ConversionEdge {
+                from: "toml",
+                to: "json",
+                provider: "builtin-data",
+                loss: LossProfile::Lossless,
+                notes: "Convert TOML to formatted JSON",
+            },
+            ConversionEdge {
+                from: "xml",
+                to: "xml",
+                provider: "builtin-data",
+                loss: LossProfile::Lossless,
+                notes: "Validate XML structure",
+            },
+            ConversionEdge {
                 from: "csv",
                 to: "tsv",
                 provider: "builtin-data",

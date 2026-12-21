@@ -3,7 +3,7 @@ product = "OMNIFORM"
 package_name = "omniform"
 display_name = "OMNIFORM"
 version_source = "Cargo.toml"
-license = "TBD"
+license = "Apache-2.0"
 homepage = "https://github.com/andreipath26/OMNIFORM"
 description = "Offline-first, cross-platform file transformation platform."
 
