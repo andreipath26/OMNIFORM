@@ -100,7 +100,7 @@ jobs:
       - name: Validate repository release metadata
         run: python packaging/scripts/validate_release.py
       - name: Check packaging script syntax
-        run: bash -n packaging/scripts/checksums.sh packaging/scripts/sign-artifacts.sh
+        run: bash -n packaging/scripts/checksums.sh packaging/scripts/sign-artifacts.sh packaging/scripts/build_deb.sh
       - name: Verify publishing remains absent
         run: |
           ! grep -R -E "uses:.*softprops/action-gh-release|gh release create|installers_built[[:space:]]*=[[:space:]]*true" .github/workflows packaging

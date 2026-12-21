@@ -16,6 +16,7 @@ Window {
     property string selectedOperation: "Convert"
     property string selectedTargetFormat: ""
     property var targetFormats: []
+    property string previewSummary: ""
     property string statusMessage: "Drop files here to get started"
     readonly property color panelColor: "#1b2430"
     readonly property color panelBorder: "#435266"
@@ -37,11 +38,14 @@ Window {
         if (filesModel.count === 0) {
             targetFormats = []
             selectedTargetFormat = ""
+            previewSummary = ""
             return
         }
-        const targets = jobController.availableTargets(filesModel.get(0).url)
+        const firstUrl = filesModel.get(0).url
+        const targets = jobController.availableTargets(firstUrl)
         targetFormats = targets
         selectedTargetFormat = targets.length > 0 ? targets[0] : ""
+        previewSummary = jobController.previewFile(firstUrl).split("\n").slice(0, 4).join("  •  ")
     }
 
     function addFiles(urls) {
@@ -103,11 +107,27 @@ Window {
         Component.onCompleted: forceActiveFocus()
 
         Keys.onEscapePressed: {
-            if (filesModel.count > 0) {
+            if (jobController.state === "running") {
+                jobController.cancelJob()
+                shell.statusMessage = "Job cancelled"
+            } else if (filesModel.count > 0) {
                 filesModel.clear()
+                shell.refreshTargets()
                 shell.statusMessage = "Selection cleared"
             } else {
                 Qt.quit()
+            }
+        }
+        Keys.onPressed: function(event) {
+            if (event.key >= Qt.Key_1 && event.key <= Qt.Key_8) {
+                const idx = event.key - Qt.Key_1
+                if (idx < shell.operations.length) {
+                    shell.chooseOperation(shell.operations[idx])
+                    event.accepted = true
+                }
+            } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                shell.runSelectedOperation()
+                event.accepted = true
             }
         }
 
