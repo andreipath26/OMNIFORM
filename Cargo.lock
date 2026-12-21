@@ -12,3 +12,7 @@ dependencies = [
 [[package]]
 name = "omniform-core"
 version = "0.1.0"
+
+[[package]]
+name = "omniform-providers"
+version = "0.1.0"
