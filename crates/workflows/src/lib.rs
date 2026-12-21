@@ -222,6 +222,7 @@ pub struct Step {
     pub depends_on: Vec<String>,
     pub condition: Condition,
     pub arguments: BTreeMap<String, String>,
+    pub max_retries: u32,
 }
 impl Step {
     pub fn new(id: impl Into<String>, operation: impl Into<String>) -> Self {
@@ -231,6 +232,7 @@ impl Step {
             depends_on: Vec::new(),
             condition: Condition::Always,
             arguments: BTreeMap::new(),
+            max_retries: 0,
         }
     }
 }
@@ -387,6 +389,10 @@ impl Workflow {
                     })?,
                 )?,
                 arguments: args,
+                max_retries: o
+                    .get("max_retries")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
             });
         }
         let workflow = Self {
@@ -457,24 +463,39 @@ pub fn execute<E: StepExecutor>(
             continue;
         }
         statuses.insert(id.clone(), StepStatus::Running);
-        match executor.execute(step, cancellation) {
-            Ok(()) if cancellation.is_cancelled() => {
+        let mut attempt = 0u32;
+        loop {
+            if cancellation.is_cancelled() {
                 statuses.insert(id, StepStatus::Cancelled);
                 return Ok(ExecutionReport {
                     statuses,
                     cancelled: true,
                 });
             }
-            Ok(()) => {
-                statuses.insert(id.clone(), StepStatus::Succeeded);
-                completed.insert(id, StepStatus::Succeeded);
-            }
-            Err(error) => {
-                statuses.insert(id.clone(), StepStatus::Failed);
-                return Err(WorkflowError::StepFailed {
-                    step: id,
-                    error: error.to_string(),
-                });
+            match executor.execute(step, cancellation) {
+                Ok(()) if cancellation.is_cancelled() => {
+                    statuses.insert(id, StepStatus::Cancelled);
+                    return Ok(ExecutionReport {
+                        statuses,
+                        cancelled: true,
+                    });
+                }
+                Ok(()) => {
+                    statuses.insert(id.clone(), StepStatus::Succeeded);
+                    completed.insert(id, StepStatus::Succeeded);
+                    break;
+                }
+                Err(error) => {
+                    if attempt < step.max_retries {
+                        attempt += 1;
+                        continue;
+                    }
+                    statuses.insert(id.clone(), StepStatus::Failed);
+                    return Err(WorkflowError::StepFailed {
+                        step: id,
+                        error: error.to_string(),
+                    });
+                }
             }
         }
     }
@@ -740,5 +761,37 @@ mod tests {
             permissions: p,
         };
         assert_eq!(PluginManifest::from_json(&m.to_json()).unwrap(), m)
+    }
+
+    #[test]
+    fn retry_policy_recovers_transient_failure() {
+        struct Flaky(u32);
+        impl StepExecutor for Flaky {
+            type Error = &'static str;
+            fn execute(
+                &mut self,
+                _step: &Step,
+                _cancellation: &dyn CancellationToken,
+            ) -> Result<(), Self::Error> {
+                self.0 += 1;
+                if self.0 < 3 {
+                    Err("transient")
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let mut s = Step::new("s", "convert");
+        s.max_retries = 2;
+        let w = Workflow {
+            id: "w".into(),
+            name: "w".into(),
+            version: 1,
+            steps: vec![s],
+        };
+        let mut exec = Flaky(0);
+        let report = execute(&w, &BTreeMap::new(), &Never, &mut exec).unwrap();
+        assert_eq!(report.statuses["s"], StepStatus::Succeeded);
+        assert_eq!(exec.0, 3);
     }
 }
