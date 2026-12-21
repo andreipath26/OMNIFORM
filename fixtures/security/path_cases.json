@@ -1,0 +1,28 @@
+{
+  "safe": [
+    "report.pdf",
+    "nested/images/photo.webp",
+    "batch-01/output.txt",
+    "README"
+  ],
+  "unsafe": [
+    "../outside.txt",
+    "nested/../../outside.txt",
+    "/absolute/unix.txt",
+    "\\absolute\\windows.txt",
+    "C:\\Windows\\system32\\drivers\\etc\\hosts",
+    "C:/Windows/system32/drivers/etc/hosts",
+    "nested\\..\\..\\outside.txt",
+    "nested/with\u0000nul.txt",
+    "nested/\u202eexe.txt"
+  ],
+  "archive_members": {
+    "safe": ["package/readme.txt", "package/data/result.json"],
+    "unsafe": [
+      "../../.ssh/authorized_keys",
+      "/etc/passwd",
+      "C:\\Users\\Public\\payload.exe",
+      "package/../../payload.bin"
+    ]
+  }
+}

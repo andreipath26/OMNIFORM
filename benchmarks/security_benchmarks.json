@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "purpose": "P08 security policy microbenchmark definitions",
+  "runner_contract": "A runner must report operations_per_second, p50_us, p95_us, allocations and failures without invoking external providers.",
+  "scenarios": [
+    {"name": "path", "operation": "validate_relative_path", "input_count": 10000, "success_case": "nested/file.txt", "failure_case": "../../escape"},
+    {"name": "archive", "operation": "validate_archive_member", "input_count": 10000, "success_case": "dir/file.bin", "failure_case": "../escape.bin"},
+    {"name": "command", "operation": "ProviderCommandPolicy.validate", "input_count": 10000, "success_case": "ffmpeg", "failure_case": "sh"},
+    {"name": "budget", "operation": "ResourceBudget::new", "input_count": 10000, "success_case": "positive bounded values", "failure_case": "zero memory"},
+    {"name": "temp", "operation": "secure temp job-id validation", "input_count": 1000, "success_case": "job-123", "failure_case": "../job"},
+    {"name": "redaction", "operation": "redact_secrets", "input_count": 10000, "success_case": "normal log line", "failure_case": "Authorization: Bearer secret"}
+  ]
+}

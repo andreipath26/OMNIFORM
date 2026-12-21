@@ -1,0 +1,9 @@
+[package]
+name = "omniform-security"
+version = "0.1.0"
+edition = "2021"
+description = "Security and resource policy primitives for OMNIFORM"
+license = "MIT"
+
+[lib]
+path = "src/lib.rs"

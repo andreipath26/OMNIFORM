@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "id": "fixture.convert-if-ready",
+  "name": "Convert if ready",
+  "description": "A minimal conditional workflow fixture.",
+  "steps": [
+    {"id": "inspect", "operation": "inspect", "inputs": ["input.pdf"]},
+    {"id": "convert", "operation": "convert", "depends_on": ["inspect"], "condition": {"type": "exists", "key": "inspect"}, "config": {"format": "png"}}
+  ]
+}

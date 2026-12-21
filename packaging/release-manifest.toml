@@ -1,0 +1,34 @@
+schema_version = 1
+product = "OMNIFORM"
+package_name = "omniform"
+display_name = "OMNIFORM"
+version_source = "Cargo.toml"
+license = "TBD"
+homepage = "https://github.com/andreipath26/OMNIFORM"
+description = "Offline-first, cross-platform file transformation platform."
+
+[release]
+artifact_directory = "dist"
+checksum_algorithm = "sha256"
+signature_extension = ".sig"
+required_artifacts = false
+installers_built = false
+build_outputs = ["cli", "desktop"]
+
+[platforms.linux]
+formats = ["deb", "appimage"]
+architecture_policy = "x86_64 and arm64 when provider availability permits"
+
+[platforms.windows]
+formats = ["msi"]
+architecture_policy = "x86_64 initially; arm64 requires a qualified build"
+
+[platforms.macos]
+formats = ["dmg"]
+architecture_policy = "universal2 only after native qualification"
+
+[signing]
+required_for_publishing = true
+environment_variable = "OMNIFORM_SIGNING_KEY"
+tool = "gpg"
+mode = "detached-signature"

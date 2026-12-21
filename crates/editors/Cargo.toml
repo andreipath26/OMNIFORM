@@ -1,0 +1,12 @@
+[package]
+name = "omniform-editors"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[test]]
+name = "editor_contracts"
+path = "../../tests/editors/editor_contracts.rs"

@@ -1,0 +1,521 @@
+use omniform_core::data::{
+    bmp_to_ppm, csv_to_jsonl, csv_to_tsv, format_json, ppm_to_bmp, sha256_hex, tsv_to_csv,
+};
+use omniform_core::graph::ConversionGraph;
+use omniform_core::store::JobStore;
+use omniform_core::{atomic_write, inspect_file, Job, VERSION};
+use omniform_providers::{
+    ffmpeg, ffmpeg_transcode, libreoffice, libreoffice_document_to_pdf, qpdf, qpdf_check, Provider,
+    SystemCommandRunner,
+};
+use omniform_workflows::{
+    execute as execute_workflow, CancellationToken, Step, StepExecutor, Workflow,
+};
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let mut args = env::args().skip(1);
+    match args.next().as_deref() {
+        Some("inspect") => inspect(args.collect()),
+        Some("doctor") => doctor(),
+        Some("convert") => convert(args.collect()),
+        Some("hash") => hash_files(args.collect()),
+        Some("graph") => query_graph(args.collect()),
+        Some("workflow") => run_workflow_cmd(args.collect()),
+        Some("jobs") => list_jobs(args.collect()),
+        Some("--version") | Some("-V") => {
+            println!("OMNIFORM {VERSION}");
+            ExitCode::SUCCESS
+        }
+        None | Some("--help") | Some("-h") => {
+            print_help();
+            ExitCode::SUCCESS
+        }
+        Some(command) => {
+            eprintln!("unknown command: {command}\n");
+            print_help();
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn inspect(paths: Vec<String>) -> ExitCode {
+    if paths.is_empty() {
+        eprintln!("inspect requires at least one path");
+        return ExitCode::from(2);
+    }
+    let mut failed = false;
+    for path in paths {
+        match inspect_file(&path) {
+            Ok(info) => {
+                println!(
+                    "path: {}\nname: {}\nsize: {} bytes\nkind: {}\nmime: {}\nextension: {}\ndetected_by: {}\nreadable: {}\n",
+                    info.path.display(),
+                    info.file_name,
+                    info.size,
+                    info.kind,
+                    info.mime,
+                    info.extension.as_deref().unwrap_or("(none)"),
+                    info.source,
+                    info.readable
+                );
+            }
+            Err(error) => {
+                eprintln!("{}: {error}", path);
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn doctor() -> ExitCode {
+    println!("OMNIFORM doctor");
+    println!("version: {VERSION}");
+    println!("platform: {}", env::consts::OS);
+    println!("architecture: {}", env::consts::ARCH);
+    println!(
+        "current_directory: {}",
+        env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "unavailable".into())
+    );
+    let temp = env::temp_dir();
+    let temp_ok = temp.is_dir() && fs::metadata(&temp).is_ok();
+    println!(
+        "temp_directory: {}\ntemp_directory_writable: {}\ncore_status: ready",
+        temp.display(),
+        temp_ok
+    );
+    println!("provider.builtin-data: available (json, csv, tsv, jsonl)");
+    println!("provider.builtin-image: available (bmp, ppm)");
+
+    let runner = SystemCommandRunner;
+    for status in [
+        ffmpeg("ffmpeg", runner).discover(),
+        libreoffice("soffice", runner).discover(),
+        qpdf("qpdf", runner).discover(),
+    ] {
+        let detail = status.version.as_deref().unwrap_or(status.detail.as_str());
+        println!(
+            "provider.{}: {} ({detail})",
+            status.descriptor.id,
+            if status.available {
+                "available"
+            } else {
+                "unavailable"
+            }
+        );
+    }
+
+    let caps = omniform_platform::current_capabilities();
+    println!(
+        "platform.integration: {} ({})",
+        caps.platform, caps.native_adapter
+    );
+    for entry in caps.capabilities {
+        println!("platform.{}: {:?}", entry.capability.name(), entry.status);
+    }
+
+    if temp_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn convert(args: Vec<String>) -> ExitCode {
+    let mut force = false;
+    let mut compact = false;
+    let mut positional = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--force" | "-f" => force = true,
+            "--compact" => compact = true,
+            _ => positional.push(arg),
+        }
+    }
+    if positional.len() != 2 {
+        eprintln!("usage: omniform convert <INPUT> <OUTPUT> [--force] [--compact]");
+        return ExitCode::from(2);
+    }
+    let input = PathBuf::from(&positional[0]);
+    let output = PathBuf::from(&positional[1]);
+    match execute_convert(&input, &output, force, compact) {
+        Ok(summary) => {
+            println!("{summary}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("convert failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn execute_convert(
+    input: &Path,
+    output: &Path,
+    force: bool,
+    compact: bool,
+) -> Result<String, String> {
+    if input == output {
+        return Err("output path must differ from input path".into());
+    }
+    if output.exists() {
+        if !force {
+            return Err(format!(
+                "output already exists (pass --force to overwrite): {}",
+                output.display()
+            ));
+        }
+        fs::remove_file(output).map_err(|e| e.to_string())?;
+    }
+
+    let info = inspect_file(input).map_err(|e| e.to_string())?;
+    let from_ext = info
+        .extension
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| "could not determine input extension".to_owned())?;
+    let to_ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| "output path must have an extension".to_owned())?;
+
+    let graph = ConversionGraph::default_graph();
+    let path = graph
+        .find_path(&from_ext, &to_ext)
+        .ok_or_else(|| format!("no conversion path from '{from_ext}' to '{to_ext}'"))?;
+    let edge = &path[0];
+
+    let mut job = Job::new(
+        format!("convert:{from_ext}->{to_ext}"),
+        vec![input.to_path_buf()],
+        Some(output.to_path_buf()),
+    );
+    job.start();
+
+    let result = match (from_ext.as_str(), to_ext.as_str()) {
+        ("json", "json") => {
+            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
+            let formatted = format_json(&text, !compact).map_err(|e| e.to_string())?;
+            atomic_write(output, formatted.as_bytes()).map_err(|e| e.to_string())
+        }
+        ("csv", "tsv") => {
+            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
+            atomic_write(output, csv_to_tsv(&text).as_bytes()).map_err(|e| e.to_string())
+        }
+        ("tsv", "csv") => {
+            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
+            atomic_write(output, tsv_to_csv(&text).as_bytes()).map_err(|e| e.to_string())
+        }
+        ("csv", "jsonl") => {
+            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
+            let jsonl = csv_to_jsonl(&text).map_err(|e| e.to_string())?;
+            atomic_write(output, jsonl.as_bytes()).map_err(|e| e.to_string())
+        }
+        ("bmp", "ppm") => {
+            let bytes = fs::read(input).map_err(|e| e.to_string())?;
+            let ppm = bmp_to_ppm(&bytes).map_err(|e| e.to_string())?;
+            atomic_write(output, &ppm).map_err(|e| e.to_string())
+        }
+        ("ppm", "bmp") => {
+            let bytes = fs::read(input).map_err(|e| e.to_string())?;
+            let bmp = ppm_to_bmp(&bytes).map_err(|e| e.to_string())?;
+            atomic_write(output, &bmp).map_err(|e| e.to_string())
+        }
+        _ if edge.provider == "ffmpeg" => {
+            let provider = ffmpeg("ffmpeg", SystemCommandRunner);
+            let inv = ffmpeg_transcode(input, output).map_err(|e| e.to_string())?;
+            provider
+                .execute(&inv)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        _ if edge.provider == "libreoffice" => {
+            let provider = libreoffice("soffice", SystemCommandRunner);
+            let inv = libreoffice_document_to_pdf(input, output).map_err(|e| e.to_string())?;
+            provider
+                .execute(&inv)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        _ if edge.provider == "qpdf" => {
+            let provider = qpdf("qpdf", SystemCommandRunner);
+            let inv = qpdf_check(input).map_err(|e| e.to_string())?;
+            provider
+                .execute(&inv)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        _ => Err(format!(
+            "provider '{}' is not wired for '{from_ext}' -> '{to_ext}'",
+            edge.provider
+        )),
+    };
+
+    if let Err(err) = result {
+        job.fail(&err);
+        return Err(err);
+    }
+    job.succeed();
+    Ok(format!(
+        "converted {} -> {} via {} ({})",
+        input.display(),
+        output.display(),
+        edge.provider,
+        edge.loss
+    ))
+}
+
+fn hash_files(paths: Vec<String>) -> ExitCode {
+    if paths.is_empty() {
+        eprintln!("hash requires at least one path");
+        return ExitCode::from(2);
+    }
+    let mut failed = false;
+    for path in paths {
+        match fs::read(&path) {
+            Ok(bytes) => println!("{}  {}", sha256_hex(&bytes), path),
+            Err(err) => {
+                eprintln!("{path}: {err}");
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn query_graph(args: Vec<String>) -> ExitCode {
+    let graph = ConversionGraph::default_graph();
+    match args.as_slice() {
+        [from] => {
+            let targets = graph.targets_for(from);
+            if targets.is_empty() {
+                println!("no direct conversions from '{from}'");
+            } else {
+                for edge in targets {
+                    println!(
+                        "{} -> {}  [provider: {}, loss: {}]  {}",
+                        edge.from, edge.to, edge.provider, edge.loss, edge.notes
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        [from, to] => match graph.find_path(from, to) {
+            Some(path) => {
+                for (i, edge) in path.iter().enumerate() {
+                    println!(
+                        "step {}: {} -> {} [provider: {}, loss: {}] {}",
+                        i + 1,
+                        edge.from,
+                        edge.to,
+                        edge.provider,
+                        edge.loss,
+                        edge.notes
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            None => {
+                eprintln!("no conversion path from '{from}' to '{to}'");
+                ExitCode::from(1)
+            }
+        },
+        _ => {
+            eprintln!("usage: omniform graph <FROM> [<TO>]");
+            ExitCode::from(2)
+        }
+    }
+}
+
+struct NoCancel;
+impl CancellationToken for NoCancel {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
+struct CliStepExecutor;
+impl StepExecutor for CliStepExecutor {
+    type Error = String;
+    fn execute(
+        &mut self,
+        step: &Step,
+        _cancellation: &dyn CancellationToken,
+    ) -> Result<(), Self::Error> {
+        match step.operation.as_str() {
+            "inspect" => {
+                let input = step
+                    .arguments
+                    .get("input")
+                    .ok_or("inspect step missing 'input'")?;
+                let info = inspect_file(input).map_err(|e| e.to_string())?;
+                println!(
+                    "step {}: inspected {} ({})",
+                    step.id, info.file_name, info.mime
+                );
+                Ok(())
+            }
+            "convert" => {
+                let input = step
+                    .arguments
+                    .get("input")
+                    .ok_or("convert step missing 'input'")?;
+                let output = step
+                    .arguments
+                    .get("output")
+                    .ok_or("convert step missing 'output'")?;
+                let summary = execute_convert(Path::new(input), Path::new(output), false, false)?;
+                println!("step {}: {summary}", step.id);
+                Ok(())
+            }
+            other => Err(format!("unsupported workflow operation: {other}")),
+        }
+    }
+}
+
+fn run_workflow_cmd(args: Vec<String>) -> ExitCode {
+    if args.len() != 1 {
+        eprintln!("usage: omniform workflow <WORKFLOW_JSON>");
+        return ExitCode::from(2);
+    }
+    let raw = match fs::read_to_string(&args[0]) {
+        Ok(content) => content,
+        Err(err) => {
+            eprintln!("failed to read workflow: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let workflow = match Workflow::from_json(&raw) {
+        Ok(w) => w,
+        Err(err) => {
+            eprintln!("invalid workflow: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let vars = BTreeMap::new();
+    let mut exec = CliStepExecutor;
+    match execute_workflow(&workflow, &vars, &NoCancel, &mut exec) {
+        Ok(report) => {
+            println!(
+                "workflow '{}' completed ({} steps)",
+                workflow.name,
+                report.statuses.len()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("workflow failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn list_jobs(args: Vec<String>) -> ExitCode {
+    let dir = if args.len() == 2 && args[0] == "--dir" {
+        PathBuf::from(&args[1])
+    } else {
+        env::temp_dir().join("omniform-jobs")
+    };
+    match JobStore::new(&dir) {
+        Ok(store) => {
+            let recovered = store.recover_interrupted().unwrap_or(0);
+            if recovered > 0 {
+                println!("recovered {recovered} interrupted job(s)");
+            }
+            match store.load_all() {
+                Ok(jobs) if jobs.is_empty() => {
+                    println!("no jobs in {}", dir.display());
+                    ExitCode::SUCCESS
+                }
+                Ok(jobs) => {
+                    for job in jobs {
+                        println!(
+                            "{}  {}  {}  {}%",
+                            job.id, job.operation, job.state, job.progress_percent
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("failed to load jobs: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("failed to open job store: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn print_help() {
+    println!(
+        "OMNIFORM {VERSION}\n\nUSAGE:\n    omniform inspect <FILE>...\n    omniform convert <INPUT> <OUTPUT> [--force] [--compact]\n    omniform hash <FILE>...\n    omniform graph <FROM> [<TO>]\n    omniform workflow <WORKFLOW_JSON>\n    omniform jobs [--dir <STATE_DIR>]\n    omniform doctor\n    omniform --version\n    omniform --help\n\nCOMMANDS:\n    inspect    Detect file kind, MIME type and basic metadata\n    convert    Convert a file non-destructively with loss awareness\n    hash       Compute SHA-256 checksums\n    graph      Query supported conversion paths and loss profiles\n    workflow   Validate and execute a local workflow DAG JSON file\n    jobs       Inspect and recover persisted job records\n    doctor     Check the local runtime, temp workspace, and providers"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_convert_executes_builtin_csv_to_jsonl_and_refuses_overwrite() {
+        let dir = env::temp_dir().join(format!("omniform-cli-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("users.csv");
+        let output = dir.join("users.jsonl");
+        fs::write(&input, "name,role\nAda,engineer\n").unwrap();
+
+        let summary = execute_convert(&input, &output, false, false).unwrap();
+        assert!(summary.contains("builtin-data"));
+        assert!(summary.contains("lossless"));
+        let jsonl = fs::read_to_string(&output).unwrap();
+        assert_eq!(jsonl, "{\"name\":\"Ada\",\"role\":\"engineer\"}");
+
+        let err = execute_convert(&input, &output, false, false).unwrap_err();
+        assert!(err.contains("already exists"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cli_workflow_executes_inspect_and_convert_dag() {
+        let dir = env::temp_dir().join(format!("omniform-cli-wf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("data.csv");
+        let output = dir.join("data.tsv");
+        fs::write(&input, "col1,col2\n1,2\n").unwrap();
+
+        let wf_json = format!(
+            "{{\"id\":\"wf1\",\"name\":\"demo\",\"version\":1,\"steps\":[{{\"id\":\"s1\",\"operation\":\"inspect\",\"depends_on\":[],\"condition\":{{\"type\":\"always\"}},\"arguments\":{{\"input\":\"{}\"}}}},{{\"id\":\"s2\",\"operation\":\"convert\",\"depends_on\":[\"s1\"],\"condition\":{{\"type\":\"previous_succeeded\",\"step\":\"s1\"}},\"arguments\":{{\"input\":\"{}\",\"output\":\"{}\"}}}}]}}",
+            input.display().to_string().replace('\\', "\\\\"),
+            input.display().to_string().replace('\\', "\\\\"),
+            output.display().to_string().replace('\\', "\\\\"),
+        );
+        let wf = Workflow::from_json(&wf_json).unwrap();
+        let mut exec = CliStepExecutor;
+        let report = execute_workflow(&wf, &BTreeMap::new(), &NoCancel, &mut exec).unwrap();
+        assert_eq!(report.statuses.len(), 2);
+        assert_eq!(fs::read_to_string(&output).unwrap(), "col1\tcol2\n1\t2");
+        let _ = fs::remove_dir_all(dir);
+    }
+}

@@ -1,0 +1,2 @@
+# Engineering workflow
+Use focused branches and reviewed pull requests. Run cargo fmt --all -- --check, cargo clippy --workspace --all-targets -- -D warnings, cargo test --workspace and cargo build --workspace --release. Commit Cargo.lock for the application. New providers require pinned version and license review, fixture tests, cancellation and error handling. Document architecture changes in ADRs. Never mark gates closed without commit-specific evidence. No placeholders advertised as features.

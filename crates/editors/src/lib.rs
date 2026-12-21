@@ -1,0 +1,466 @@
+//! Safe, provider-independent editor contracts and job planning.
+//!
+//! This crate deliberately does not decode or rewrite media formats.  It
+//! provides the stable editor model, preview inspection, and execution safety
+//! boundary that concrete providers can implement later.  The only operation
+//! executable without an external library is a byte-preserving, atomic copy.
+
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug)]
+pub enum EditorError {
+    Io(io::Error),
+    InvalidInput(String),
+    UnsafeOperation(String),
+}
+
+impl fmt::Display for EditorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => error.fmt(f),
+            Self::InvalidInput(message) | Self::UnsafeOperation(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for EditorError {}
+impl From<io::Error> for EditorError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorKind {
+    Image,
+    Pdf,
+    Audio,
+    Video,
+    Document,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageOperation {
+    Crop,
+    Resize,
+    Rotate,
+    Compress,
+    Convert,
+    Annotate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PdfOperation {
+    Merge,
+    Split,
+    Rotate,
+    Annotate,
+    Redact,
+    Compress,
+    ExtractPages,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioOperation {
+    Trim,
+    Merge,
+    Normalize,
+    Convert,
+    ExtractMetadata,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VideoOperation {
+    Trim,
+    Merge,
+    Resize,
+    Convert,
+    ExtractAudio,
+    ExtractFrame,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocumentOperation {
+    Convert,
+    ExtractText,
+    Merge,
+    Split,
+    Compress,
+    Annotate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorOperation {
+    Image(ImageOperation),
+    Pdf(PdfOperation),
+    Audio(AudioOperation),
+    Video(VideoOperation),
+    Document(DocumentOperation),
+    /// A lossless operation usable in this crate without an external provider.
+    Copy,
+}
+
+impl EditorOperation {
+    pub fn kind(&self) -> Option<EditorKind> {
+        match self {
+            Self::Image(_) => Some(EditorKind::Image),
+            Self::Pdf(_) => Some(EditorKind::Pdf),
+            Self::Audio(_) => Some(EditorKind::Audio),
+            Self::Video(_) => Some(EditorKind::Video),
+            Self::Document(_) => Some(EditorKind::Document),
+            Self::Copy => None,
+        }
+    }
+
+    pub fn id(&self) -> &'static str {
+        match self {
+            Self::Image(ImageOperation::Crop) => "image.crop",
+            Self::Image(ImageOperation::Resize) => "image.resize",
+            Self::Image(ImageOperation::Rotate) => "image.rotate",
+            Self::Image(ImageOperation::Compress) => "image.compress",
+            Self::Image(ImageOperation::Convert) => "image.convert",
+            Self::Image(ImageOperation::Annotate) => "image.annotate",
+            Self::Pdf(PdfOperation::Merge) => "pdf.merge",
+            Self::Pdf(PdfOperation::Split) => "pdf.split",
+            Self::Pdf(PdfOperation::Rotate) => "pdf.rotate",
+            Self::Pdf(PdfOperation::Annotate) => "pdf.annotate",
+            Self::Pdf(PdfOperation::Redact) => "pdf.redact",
+            Self::Pdf(PdfOperation::Compress) => "pdf.compress",
+            Self::Pdf(PdfOperation::ExtractPages) => "pdf.extract_pages",
+            Self::Audio(AudioOperation::Trim) => "audio.trim",
+            Self::Audio(AudioOperation::Merge) => "audio.merge",
+            Self::Audio(AudioOperation::Normalize) => "audio.normalize",
+            Self::Audio(AudioOperation::Convert) => "audio.convert",
+            Self::Audio(AudioOperation::ExtractMetadata) => "audio.extract_metadata",
+            Self::Video(VideoOperation::Trim) => "video.trim",
+            Self::Video(VideoOperation::Merge) => "video.merge",
+            Self::Video(VideoOperation::Resize) => "video.resize",
+            Self::Video(VideoOperation::Convert) => "video.convert",
+            Self::Video(VideoOperation::ExtractAudio) => "video.extract_audio",
+            Self::Video(VideoOperation::ExtractFrame) => "video.extract_frame",
+            Self::Document(DocumentOperation::Convert) => "document.convert",
+            Self::Document(DocumentOperation::ExtractText) => "document.extract_text",
+            Self::Document(DocumentOperation::Merge) => "document.merge",
+            Self::Document(DocumentOperation::Split) => "document.split",
+            Self::Document(DocumentOperation::Compress) => "document.compress",
+            Self::Document(DocumentOperation::Annotate) => "document.annotate",
+            Self::Copy => "copy",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewMetadata {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub kind: Option<EditorKind>,
+    pub mime: String,
+    pub extension: Option<String>,
+    pub sha256_like_fingerprint: String,
+    pub readable: bool,
+}
+
+impl PreviewMetadata {
+    pub fn inspect(path: impl AsRef<Path>) -> Result<Self, EditorError> {
+        let path = path.as_ref();
+        let metadata = fs::metadata(path)?;
+        if !metadata.is_file() {
+            return Err(EditorError::InvalidInput(format!(
+                "not a regular file: {}",
+                path.display()
+            )));
+        }
+        let mut file = File::open(path)?;
+        let mut buffer = [0_u8; 8192];
+        let mut fingerprint: u64 = 14695981039346656037;
+        let mut first = Vec::new();
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            if first.len() < 512 {
+                first.extend_from_slice(&buffer[..count.min(512 - first.len())]);
+            }
+            for byte in &buffer[..count] {
+                fingerprint = fingerprint.wrapping_mul(1099511628211) ^ u64::from(*byte);
+            }
+        }
+        let extension = path
+            .extension()
+            .and_then(|v| v.to_str())
+            .map(str::to_ascii_lowercase);
+        let (kind, mime) = detect(&first, extension.as_deref());
+        Ok(Self {
+            path: path.to_path_buf(),
+            file_name: path
+                .file_name()
+                .and_then(|v| v.to_str())
+                .unwrap_or_default()
+                .to_string(),
+            size_bytes: metadata.len(),
+            kind,
+            mime: mime.to_string(),
+            extension,
+            sha256_like_fingerprint: format!("{fingerprint:016x}-{}", metadata.len()),
+            readable: true,
+        })
+    }
+}
+
+fn detect(bytes: &[u8], extension: Option<&str>) -> (Option<EditorKind>, &'static str) {
+    if bytes.starts_with(b"%PDF-") {
+        return (Some(EditorKind::Pdf), "application/pdf");
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return (Some(EditorKind::Image), "image/png");
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return (Some(EditorKind::Image), "image/jpeg");
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
+        return (Some(EditorKind::Audio), "audio/wav");
+    }
+    let (kind, mime) = match extension.unwrap_or_default() {
+        "png" => (Some(EditorKind::Image), "image/png"),
+        "jpg" | "jpeg" => (Some(EditorKind::Image), "image/jpeg"),
+        "gif" | "webp" | "bmp" | "tif" | "tiff" => (Some(EditorKind::Image), "image/*"),
+        "pdf" => (Some(EditorKind::Pdf), "application/pdf"),
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" => (Some(EditorKind::Audio), "audio/*"),
+        "mp4" | "mkv" | "mov" | "webm" | "avi" => (Some(EditorKind::Video), "video/*"),
+        "doc" | "docx" | "odt" | "rtf" | "txt" | "md" | "html" => {
+            (Some(EditorKind::Document), "text/document")
+        }
+        _ => (None, "application/octet-stream"),
+    };
+    (kind, mime)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverwritePolicy {
+    Never,
+    BackupThenReplace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoPlan {
+    pub original: PathBuf,
+    pub backup: PathBuf,
+    pub original_fingerprint: String,
+    pub reversible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobPlan {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub operation: EditorOperation,
+    pub preview: PreviewMetadata,
+    pub overwrite: OverwritePolicy,
+    pub undo: UndoPlan,
+}
+
+impl JobPlan {
+    pub fn build(
+        input: impl AsRef<Path>,
+        output: impl AsRef<Path>,
+        operation: EditorOperation,
+        overwrite: OverwritePolicy,
+    ) -> Result<Self, EditorError> {
+        let preview = PreviewMetadata::inspect(&input)?;
+        let input = preview.path.clone();
+        let output = output.as_ref().to_path_buf();
+        if input == output {
+            return Err(EditorError::UnsafeOperation(
+                "input and output must be different paths".into(),
+            ));
+        }
+        if operation.kind().is_some() && operation.kind() != preview.kind {
+            return Err(EditorError::InvalidInput(format!(
+                "{} is incompatible with {}",
+                operation.id(),
+                input.display()
+            )));
+        }
+        if output.exists() && matches!(overwrite, OverwritePolicy::Never) {
+            return Err(EditorError::UnsafeOperation(
+                "refusing to overwrite an existing output".into(),
+            ));
+        }
+        if let Some(parent) = output.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                return Err(EditorError::InvalidInput(format!(
+                    "output directory does not exist: {}",
+                    parent.display()
+                )));
+            }
+        }
+        let backup = output.with_extension(format!(
+            "{}omniform-backup",
+            output
+                .extension()
+                .and_then(|v| v.to_str())
+                .map(|v| format!("{v}."))
+                .unwrap_or_default()
+        ));
+        if backup == input || backup == output {
+            return Err(EditorError::UnsafeOperation(
+                "backup path collides with input or output".into(),
+            ));
+        }
+        Ok(Self {
+            input,
+            output,
+            operation,
+            preview: preview.clone(),
+            overwrite,
+            undo: UndoPlan {
+                original: preview.path,
+                backup,
+                original_fingerprint: preview.sha256_like_fingerprint,
+                reversible: true,
+            },
+        })
+    }
+
+    /// Execute the only provider-independent operation: a lossless atomic copy.
+    pub fn execute_copy(&self) -> Result<(), EditorError> {
+        if self.operation != EditorOperation::Copy {
+            return Err(EditorError::InvalidInput(
+                "execute_copy only accepts the Copy operation".into(),
+            ));
+        }
+        if self.output.exists() && matches!(self.overwrite, OverwritePolicy::Never) {
+            return Err(EditorError::UnsafeOperation(
+                "refusing to overwrite an existing output".into(),
+            ));
+        }
+        if self.output.exists() && matches!(self.overwrite, OverwritePolicy::BackupThenReplace) {
+            atomic_copy(&self.output, &self.undo.backup)?;
+        }
+        atomic_copy(&self.input, &self.output)
+    }
+}
+
+fn atomic_copy(input: &Path, output: &Path) -> Result<(), EditorError> {
+    let parent = output.parent().unwrap_or_else(|| Path::new("."));
+    let name = output
+        .file_name()
+        .and_then(|v| v.to_str())
+        .ok_or_else(|| EditorError::InvalidInput("output path has no file name".into()))?;
+    let temp = parent.join(format!(".{name}.omniform-copy-{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut source = File::open(input)?;
+        let mut target = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        io::copy(&mut source, &mut target)?;
+        target.flush()?;
+        target.sync_all()?;
+        if output.exists() {
+            fs::remove_file(output)?;
+        }
+        fs::rename(&temp, output)?;
+        Ok::<(), io::Error>(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result.map_err(EditorError::Io)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageBounds {
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RedactionRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RedactionTarget {
+    pub page: u32,
+    pub bounds: PageBounds,
+    pub rect: RedactionRect,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PermanentRedactionRequest {
+    pub targets: Vec<RedactionTarget>,
+    pub confirmed: bool,
+    pub flattened_output: bool,
+    pub allow_annotation_only: bool,
+}
+
+pub fn validate_permanent_redaction(
+    request: &PermanentRedactionRequest,
+) -> Result<(), EditorError> {
+    if request.targets.is_empty() {
+        return Err(EditorError::InvalidInput(
+            "at least one redaction target is required".into(),
+        ));
+    }
+    if !request.confirmed {
+        return Err(EditorError::UnsafeOperation(
+            "permanent redaction requires explicit confirmation".into(),
+        ));
+    }
+    if !request.flattened_output {
+        return Err(EditorError::UnsafeOperation(
+            "permanent redaction requires flattened output".into(),
+        ));
+    }
+    if request.allow_annotation_only {
+        return Err(EditorError::UnsafeOperation(
+            "annotation-only marks are not permanent redactions".into(),
+        ));
+    }
+    for target in &request.targets {
+        if target.page == 0 {
+            return Err(EditorError::InvalidInput("PDF pages are one-based".into()));
+        }
+        let b = target.bounds;
+        let r = target.rect;
+        if !b.width.is_finite() || !b.height.is_finite() || b.width <= 0.0 || b.height <= 0.0 {
+            return Err(EditorError::InvalidInput(
+                "page bounds must be finite and positive".into(),
+            ));
+        }
+        if !r.x.is_finite()
+            || !r.y.is_finite()
+            || !r.width.is_finite()
+            || !r.height.is_finite()
+            || r.width <= 0.0
+            || r.height <= 0.0
+        {
+            return Err(EditorError::InvalidInput(
+                "redaction rectangle must be finite and positive".into(),
+            ));
+        }
+        if r.x < 0.0 || r.y < 0.0 || r.x + r.width > b.width || r.y + r.height > b.height {
+            return Err(EditorError::InvalidInput(
+                "redaction rectangle lies outside page bounds".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}

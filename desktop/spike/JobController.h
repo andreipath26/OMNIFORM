@@ -1,0 +1,50 @@
+#pragma once
+
+#include <QObject>
+#include <QProcess>
+#include <QString>
+#include <QStringList>
+
+class JobController : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QString state READ state NOTIFY stateChanged)
+    Q_PROPERTY(int progress READ progress NOTIFY progressChanged)
+    Q_PROPERTY(QString output READ output NOTIFY outputChanged)
+    Q_PROPERTY(QString error READ error NOTIFY errorChanged)
+    Q_PROPERTY(QString providerStatus READ providerStatus NOTIFY providerStatusChanged)
+
+public:
+    explicit JobController(QString coreExecutable, QObject *parent = nullptr);
+
+    QString state() const { return m_state; }
+    int progress() const { return m_progress; }
+    QString output() const { return m_output; }
+    QString error() const { return m_error; }
+    QString providerStatus() const { return m_providerStatus; }
+
+    Q_INVOKABLE bool operationSupported(const QString &operation) const;
+    Q_INVOKABLE QString operationProvider(const QString &operation) const;
+    Q_INVOKABLE void runOperation(const QString &operation, const QStringList &urls);
+
+signals:
+    void stateChanged();
+    void progressChanged();
+    void outputChanged();
+    void errorChanged();
+    void providerStatusChanged();
+
+private:
+    void setState(const QString &state);
+    void setProgress(int progress);
+    void setOutput(const QString &output);
+    void setError(const QString &error);
+    void setProviderStatus(const QString &status);
+
+    QString m_coreExecutable;
+    QProcess *m_process = nullptr;
+    QString m_state = QStringLiteral("idle");
+    int m_progress = 0;
+    QString m_output;
+    QString m_error;
+    QString m_providerStatus = QStringLiteral("omniform-core (local)");
+};

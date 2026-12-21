@@ -1,0 +1,3 @@
+# Qt qualification
+CXX-Qt provides MIT/Apache-2.0 Rust/C++ bindings: https://github.com/KDAB/cxx-qt . Qt itself has module-specific commercial/LGPL/GPL terms: https://doc.qt.io/qt-6/licensing.html . Dynamic linkage alone is insufficient: notices, corresponding source availability and user replacement/relinking rights must be preserved (https://www.qt.io/development/open-source-lgpl-obligations).
+Select a separate Qt Quick process communicating with Rust via QProcess for the initial spike, avoiding binding dependencies. No Qt redistribution approved yet. Actual GUI interaction qualification remains open.
