@@ -43,3 +43,20 @@ omniform workflow pipeline.json
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — Phases P00–P09 and acceptance gates
 - [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md) — Current verified engineering state
 - [`docs/GATES.md`](docs/GATES.md) — Gate-by-gate verification evidence
+
+## Visual reference
+
+The following mockups define the intended OMNIFORM visual direction. They are design references for the finished product and do not claim that every shown screen is already implemented.
+
+### Radial desktop shell
+
+![OMNIFORM radial desktop shell reference](docs/design/omniform-radial-shell-reference.jpg)
+
+This reference follows the current Qt/QML shell: a compact frameless window, contextual radial operations, local file drop, provider-aware availability, and local job status.
+
+### Finished product concept
+
+![OMNIFORM finished product concept board](docs/design/omniform-concept-board.jpg)
+
+This concept board shows the intended evolution of the shell into the complete product: conversion workspace, batch queue, workflow builder, and optional local AI assistance.
+
