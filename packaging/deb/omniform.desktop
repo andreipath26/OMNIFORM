@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=OMNIFORM
+Comment=Offline-first file transformation platform
+Exec=omniform %U
+Terminal=false
+Categories=Utility;FileTools;
+MimeType=application/octet-stream;
