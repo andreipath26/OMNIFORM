@@ -3,6 +3,7 @@ name = "omniform-local-ai"
 version = "0.1.0"
 edition = "2021"
 license.workspace = true
+publish = false
 
 [lib]
 name = "omniform_local_ai"
