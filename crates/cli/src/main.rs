@@ -15,9 +15,10 @@ use omniform_local_ai::{
 };
 use omniform_providers::{
     exiftool, exiftool_inspect, exiftool_strip_metadata, ffmpeg, ffmpeg_extract_audio,
-    ffmpeg_probe, ffmpeg_transcode, imagemagick, imagemagick_convert, libreoffice,
-    libreoffice_document_to_pdf, pandoc, pandoc_convert, qpdf, qpdf_check, qpdf_merge, Provider,
-    SystemCommandRunner,
+    ffmpeg_normalize, ffmpeg_probe, ffmpeg_transcode, ffmpeg_trim, imagemagick,
+    imagemagick_compress, imagemagick_convert, imagemagick_crop, imagemagick_resize,
+    imagemagick_rotate, libreoffice, libreoffice_document_to_pdf, pandoc, pandoc_convert, qpdf,
+    qpdf_check, qpdf_extract_pages, qpdf_merge, qpdf_rotate, Provider, SystemCommandRunner,
 };
 use omniform_workflows::{
     execute as execute_workflow, CancellationToken, PluginManifest, Step, StepExecutor, Workflow,
@@ -38,6 +39,7 @@ fn main() -> ExitCode {
         Some("batch") => batch_convert(args.collect()),
         Some("dedupe") => dedupe_cmd(args.collect()),
         Some("copy") => copy_cmd(args.collect()),
+        Some("edit") => edit_cmd(args.collect()),
         Some("archive") => archive_cmd(args.collect()),
         Some("duplicates") => duplicates_cmd(args.collect()),
         Some("pdf") => pdf_cmd(args.collect()),
@@ -49,6 +51,8 @@ fn main() -> ExitCode {
         Some("hash") => hash_files(args.collect()),
         Some("graph") => query_graph(args.collect()),
         Some("workflow") => run_workflow_cmd(args.collect()),
+        Some("watch") => watch_cmd(args.collect()),
+        Some("presets") => presets_cmd(),
         Some("jobs") => list_jobs(args.collect()),
         Some("--version") | Some("-V") => {
             println!("OMNIFORM {VERSION}");
@@ -126,7 +130,7 @@ fn doctor() -> ExitCode {
         ffmpeg("ffmpeg", runner).discover(),
         libreoffice("soffice", runner).discover(),
         qpdf("qpdf", runner).discover(),
-        imagemagick("magick", runner).discover(),
+        resolve_imagemagick().discover(),
         pandoc("pandoc", runner).discover(),
         exiftool("exiftool", runner).discover(),
     ] {
@@ -346,7 +350,12 @@ fn execute_single_hop(
                 .map_err(|e| e.to_string())
         }
         _ if edge.provider == "imagemagick" => {
-            let provider = imagemagick("magick", SystemCommandRunner);
+            let primary = imagemagick("magick", SystemCommandRunner);
+            let provider = if primary.discover().available {
+                primary
+            } else {
+                imagemagick("convert", SystemCommandRunner)
+            };
             let inv = imagemagick_convert(input, output).map_err(|e| e.to_string())?;
             provider
                 .execute(&inv)
@@ -708,6 +717,166 @@ fn copy_cmd(args: Vec<String>) -> ExitCode {
     }
 }
 
+fn resolve_imagemagick() -> omniform_providers::ImageMagickProvider<SystemCommandRunner> {
+    let primary = imagemagick("magick", SystemCommandRunner);
+    if primary.discover().available {
+        primary
+    } else {
+        imagemagick("convert", SystemCommandRunner)
+    }
+}
+
+fn edit_cmd(args: Vec<String>) -> ExitCode {
+    let runner = SystemCommandRunner;
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["image", "resize", input, output, geom] => {
+            let p = resolve_imagemagick();
+            match imagemagick_resize(input, output, geom)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("resized {input} -> {output} ({geom})");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("edit image resize failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["image", "crop", input, output, geom] => {
+            let p = resolve_imagemagick();
+            match imagemagick_crop(input, output, geom)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("cropped {input} -> {output} ({geom})");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("edit image crop failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["image", "rotate", input, output, deg] => {
+            let Ok(degrees) = deg.parse::<i32>() else {
+                eprintln!("invalid rotation degrees: {deg}");
+                return ExitCode::from(2);
+            };
+            let p = resolve_imagemagick();
+            match imagemagick_rotate(input, output, degrees)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("rotated {input} -> {output} ({degrees}deg)");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("edit image rotate failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["image", "compress", input, output, qual] => {
+            let Ok(quality) = qual.parse::<u8>() else {
+                eprintln!("invalid quality (1-100): {qual}");
+                return ExitCode::from(2);
+            };
+            let p = resolve_imagemagick();
+            match imagemagick_compress(input, output, quality)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("compressed {input} -> {output} (q={quality})");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("edit image compress failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["media", "trim", input, output, start, dur] => {
+            let p = ffmpeg("ffmpeg", runner);
+            match ffmpeg_trim(input, output, start, dur)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("trimmed {input} -> {output} ({start}, +{dur})");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("edit media trim failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["media", "normalize", input, output] => {
+            let p = ffmpeg("ffmpeg", runner);
+            match ffmpeg_normalize(input, output)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("normalized {input} -> {output}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("edit media normalize failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["pdf", "rotate", input, output, angle, pages] => {
+            let p = qpdf("qpdf", runner);
+            match qpdf_rotate(input, output, angle, pages)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("rotated PDF {input} -> {output} ({angle}:{pages})");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("edit pdf rotate failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["pdf", "extract-pages", input, output, pages] => {
+            let p = qpdf("qpdf", runner);
+            match qpdf_extract_pages(input, output, pages)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("extracted PDF pages {pages} -> {output}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("edit pdf extract-pages failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: omniform edit <image <resize|crop|rotate|compress> ... | media <trim|normalize> ... | pdf <rotate|extract-pages> ...>");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn archive_cmd(args: Vec<String>) -> ExitCode {
     match args.first().map(String::as_str) {
         Some("create") if args.len() >= 3 => {
@@ -1058,9 +1227,95 @@ fn bench_cmd() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn watch_cmd(args: Vec<String>) -> ExitCode {
+    let mut dir: Option<PathBuf> = None;
+    let mut to_ext: Option<String> = None;
+    let mut outdir: Option<PathBuf> = None;
+    let mut once = false;
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--to" => to_ext = iter.next(),
+            "--outdir" => outdir = iter.next().map(PathBuf::from),
+            "--once" => once = true,
+            _ if dir.is_none() => dir = Some(PathBuf::from(arg)),
+            _ => {}
+        }
+    }
+    let (Some(watch_dir), Some(ext)) = (dir, to_ext) else {
+        eprintln!("usage: omniform watch <DIR> --to <EXT> [--outdir <DIR>] [--once]");
+        return ExitCode::from(2);
+    };
+    let target_dir = outdir.unwrap_or_else(|| watch_dir.join("out"));
+    loop {
+        match watch_once(&watch_dir, &ext, &target_dir) {
+            Ok(converted) => {
+                for line in converted {
+                    println!("{line}");
+                }
+            }
+            Err(err) => {
+                eprintln!("watch error: {err}");
+                if once {
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        if once {
+            return ExitCode::SUCCESS;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
+fn watch_once(watch_dir: &Path, to_ext: &str, outdir: &Path) -> Result<Vec<String>, String> {
+    if !watch_dir.is_dir() {
+        return Err(format!("not a directory: {}", watch_dir.display()));
+    }
+    fs::create_dir_all(outdir).map_err(|e| e.to_string())?;
+    let ext = to_ext.trim_start_matches('.').to_ascii_lowercase();
+    let graph = ConversionGraph::default_graph();
+    let mut results = Vec::new();
+    for entry in fs::read_dir(watch_dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(from_ext) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+        else {
+            continue;
+        };
+        if from_ext == ext || graph.find_path(&from_ext, &ext).is_none() {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let output = outdir.join(format!("{stem}.{ext}"));
+        if output.exists() {
+            continue;
+        }
+        results.push(execute_convert(&path, &output, false, false)?);
+    }
+    Ok(results)
+}
+
+fn presets_cmd() -> ExitCode {
+    println!("web-image      Convert images to WebP (png -> webp)");
+    println!("lossless-audio Convert WAV audio to FLAC (wav -> flac)");
+    println!("clean-csv      Convert CSV rows to JSON Lines (csv -> jsonl)");
+    println!("markdown-html  Render Markdown to standalone HTML5 (md -> html)");
+    println!("archive-tar    Bundle files into a safe POSIX ustar .tar archive");
+    ExitCode::SUCCESS
+}
+
 fn print_help() {
     println!(
-        "OMNIFORM {VERSION}\n\nUSAGE:\n    omniform inspect <FILE>...\n    omniform convert <INPUT> <OUTPUT> [--force] [--compact]\n    omniform batch <FILE>... --to <EXT> [--outdir <DIR>] [--force]\n    omniform dedupe <INPUT> <OUTPUT> [--force]\n    omniform copy <INPUT> <OUTPUT> [--backup]\n    omniform archive <create|list|extract> ...\n    omniform duplicates <FILE_OR_DIR>...\n    omniform pdf <check|merge> ...\n    omniform media <extract-audio|probe> ...\n    omniform metadata <inspect|strip> ...\n    omniform plugin validate <MANIFEST_JSON>\n    omniform ai check <MODEL_ARTIFACT_PATH>\n    omniform bench\n    omniform hash <FILE>...\n    omniform graph <FROM> [<TO>]\n    omniform workflow <WORKFLOW_JSON>\n    omniform jobs [--dir <STATE_DIR>]\n    omniform doctor\n    omniform --version\n    omniform --help"
+        "OMNIFORM {VERSION}\n\nUSAGE:\n    omniform inspect <FILE>...\n    omniform convert <INPUT> <OUTPUT> [--force] [--compact]\n    omniform batch <FILE>... --to <EXT> [--outdir <DIR>] [--force]\n    omniform watch <DIR> --to <EXT> [--outdir <DIR>] [--once]\n    omniform presets\n    omniform dedupe <INPUT> <OUTPUT> [--force]\n    omniform copy <INPUT> <OUTPUT> [--backup]\n    omniform edit <image|media|pdf> ...\n    omniform archive <create|list|extract> ...\n    omniform duplicates <FILE_OR_DIR>...\n    omniform pdf <check|merge> ...\n    omniform media <extract-audio|probe> ...\n    omniform metadata <inspect|strip> ...\n    omniform plugin validate <MANIFEST_JSON>\n    omniform ai check <MODEL_ARTIFACT_PATH>\n    omniform bench\n    omniform hash <FILE>...\n    omniform graph <FROM> [<TO>]\n    omniform workflow <WORKFLOW_JSON>\n    omniform jobs [--dir <STATE_DIR>]\n    omniform doctor\n    omniform --version\n    omniform --help"
     );
 }
 
@@ -1159,6 +1414,52 @@ mod tests {
         let plain = fs::read_to_string(&txt).unwrap();
         assert!(plain.contains("Hello"));
         assert!(plain.contains("item"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cli_live_providers_execute_real_conversions() {
+        let dir = env::temp_dir().join(format!("omniform-live-p02-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let runner = SystemCommandRunner;
+        if ffmpeg("ffmpeg", runner).discover().available {
+            // Pure-Rust 2x2 PPM -> BMP -> PNG (multi-hop) -> WebP & JPG
+            let ppm = dir.join("sample.ppm");
+            let png = dir.join("sample.png");
+            let webp = dir.join("sample.webp");
+            let jpg = dir.join("sample.jpg");
+            fs::write(
+                &ppm,
+                b"P6\n2 2\n255\n\xff\x00\x00\x00\xff\x00\x00\x00\xff\xff\xff\xff",
+            )
+            .unwrap();
+            execute_convert(&ppm, &png, false, false).unwrap();
+            assert_eq!(inspect_file(&png).unwrap().mime, "image/png");
+
+            execute_convert(&png, &webp, false, false).unwrap();
+            assert_eq!(inspect_file(&webp).unwrap().mime, "image/webp");
+
+            execute_convert(&png, &jpg, false, false).unwrap();
+            assert_eq!(inspect_file(&jpg).unwrap().mime, "image/jpeg");
+
+            if exiftool("exiftool", runner).discover().available {
+                let stripped = dir.join("stripped.png");
+                let inv = exiftool_strip_metadata(&png, &stripped).unwrap();
+                exiftool("exiftool", runner).execute(&inv).unwrap();
+                assert_eq!(inspect_file(&stripped).unwrap().mime, "image/png");
+            }
+        }
+
+        if pandoc("pandoc", runner).discover().available {
+            let md = dir.join("doc.md");
+            let docx = dir.join("doc.docx");
+            fs::write(&md, "# OMNIFORM\n\nLive Pandoc test.\n").unwrap();
+            execute_convert(&md, &docx, false, false).unwrap();
+            assert!(fs::metadata(&docx).unwrap().len() > 100);
+        }
+
         let _ = fs::remove_dir_all(dir);
     }
 }

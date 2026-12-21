@@ -10,10 +10,19 @@ bool JobController::operationSupported(const QString &operation) const {
     return operation == QLatin1String("Metadata")
            || operation == QLatin1String("Convert")
            || operation == QLatin1String("Compress")
-           || operation == QLatin1String("Extract");
+           || operation == QLatin1String("Extract")
+           || operation == QLatin1String("Resize")
+           || operation == QLatin1String("Crop")
+           || operation == QLatin1String("Merge");
 }
 
 QString JobController::operationProvider(const QString &operation) const {
+    if (operation == QLatin1String("Resize") || operation == QLatin1String("Crop")) {
+        return QStringLiteral("imagemagick (local)");
+    }
+    if (operation == QLatin1String("Merge")) {
+        return QStringLiteral("qpdf (local)");
+    }
     if (operation == QLatin1String("Metadata")
         || operation == QLatin1String("Convert")
         || operation == QLatin1String("Compress")
@@ -171,9 +180,26 @@ void JobController::runOperation(const QString &operation, const QStringList &ur
     } else if (operation == QLatin1String("Extract")) {
         const QString first = localPaths.first();
         args << QStringLiteral("archive") << QStringLiteral("extract") << first << (first + QStringLiteral("_extracted"));
+    } else if (operation == QLatin1String("Resize")) {
+        const QString first = localPaths.first();
+        args << QStringLiteral("edit") << QStringLiteral("image") << QStringLiteral("resize")
+             << first << (first + QStringLiteral(".resized.png")) << QStringLiteral("800x800>");
+    } else if (operation == QLatin1String("Crop")) {
+        const QString first = localPaths.first();
+        args << QStringLiteral("edit") << QStringLiteral("image") << QStringLiteral("crop")
+             << first << (first + QStringLiteral(".cropped.png")) << QStringLiteral("512x512+0+0");
+    } else if (operation == QLatin1String("Merge")) {
+        const QString first = localPaths.first();
+        args << QStringLiteral("pdf") << QStringLiteral("merge") << (first + QStringLiteral(".merged.pdf")) << localPaths;
     } else {
         args << QStringLiteral("inspect") << localPaths;
     }
+
+    m_history.prepend(operation + QStringLiteral(": ") + localPaths.first());
+    if (m_history.size() > 20) {
+        m_history.removeLast();
+    }
+    emit historyChanged();
 
     if (m_process) {
         m_process->kill();
@@ -267,4 +293,15 @@ void JobController::cancelJob() {
         setState(QStringLiteral("cancelled"));
         setError(QStringLiteral("Job cancelled by user"));
     }
+}
+
+QString JobController::previewFile(const QString &urlOrPath) const {
+    const QUrl url(urlOrPath);
+    const QString local = url.isLocalFile() ? url.toLocalFile() : urlOrPath;
+    QProcess probe;
+    probe.start(m_coreExecutable, {QStringLiteral("inspect"), local});
+    if (!probe.waitForStarted(2000) || !probe.waitForFinished(2000) || probe.exitCode() != 0) {
+        return QString();
+    }
+    return QString::fromUtf8(probe.readAllStandardOutput()).trimmed();
 }

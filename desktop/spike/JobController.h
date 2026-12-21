@@ -12,6 +12,7 @@ class JobController : public QObject {
     Q_PROPERTY(QString output READ output NOTIFY outputChanged)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(QString providerStatus READ providerStatus NOTIFY providerStatusChanged)
+    Q_PROPERTY(QStringList history READ history NOTIFY historyChanged)
 
 public:
     explicit JobController(QString coreExecutable, QObject *parent = nullptr);
@@ -21,10 +22,12 @@ public:
     QString output() const { return m_output; }
     QString error() const { return m_error; }
     QString providerStatus() const { return m_providerStatus; }
+    QStringList history() const { return m_history; }
 
     Q_INVOKABLE bool operationSupported(const QString &operation) const;
     Q_INVOKABLE QString operationProvider(const QString &operation) const;
     Q_INVOKABLE QStringList availableTargets(const QString &urlOrPath) const;
+    Q_INVOKABLE QString previewFile(const QString &urlOrPath) const;
     Q_INVOKABLE void runOperation(const QString &operation, const QStringList &urls);
     Q_INVOKABLE void runConvert(const QString &url, const QString &targetExt);
     Q_INVOKABLE void cancelJob();
@@ -35,6 +38,7 @@ signals:
     void outputChanged();
     void errorChanged();
     void providerStatusChanged();
+    void historyChanged();
 
 private:
     void setState(const QString &state);
@@ -50,4 +54,5 @@ private:
     QString m_output;
     QString m_error;
     QString m_providerStatus = QStringLiteral("omniform-core (local)");
+    QStringList m_history;
 };
