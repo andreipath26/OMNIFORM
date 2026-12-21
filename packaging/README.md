@@ -1,8 +1,9 @@
-# OMNIFORM release and packaging scaffolding
+# OMNIFORM release and packaging
 
 This directory contains release metadata, packaging templates, validation scripts,
-and safe signing/checksum helpers. It is intentionally scaffolding: it does not
-claim to build or publish DEB, AppImage, MSI, or DMG installers.
+and safe signing/checksum helpers. The release workflow compiles the Rust CLI
+and Qt desktop prototype, stages them as versioned platform artifacts, emits a
+build manifest, and verifies checksums. It does not publish installers.
 
 ## Layout
 
@@ -12,6 +13,7 @@ claim to build or publish DEB, AppImage, MSI, or DMG installers.
 - `windows/` — Windows installer metadata template.
 - `macos/` — macOS bundle metadata template.
 - `scripts/validate_release.py` — validates metadata and template invariants.
+- `scripts/stage_release.py` — stages CLI/desktop binaries and writes a build manifest.
 - `scripts/checksums.sh` — writes SHA-256 checksums for supplied artifacts.
 - `scripts/sign-artifacts.sh` — optional detached signing helper.
 
@@ -20,15 +22,15 @@ tools, invoke package builders, or upload artifacts.
 
 ## Intended release flow
 
-1. Produce platform artifacts in a future, explicitly implemented build job.
-2. Run `python packaging/scripts/validate_release.py`.
-3. Generate checksums with `packaging/scripts/checksums.sh <artifact-dir>`.
+1. Build the CLI and desktop prototype on the target runner.
+2. Stage both binaries with `packaging/scripts/stage_release.py`.
+3. Run `python packaging/scripts/validate_release.py --artifact-dir dist`.
 4. Sign only in a release environment with `OMNIFORM_SIGNING_KEY` configured.
-5. Publish the manifest, checksums, and signatures together.
+5. Publish only after all build, validation, checksum, signing, and smoke jobs pass.
 
-Without a signing key, signing is skipped with an explicit message. CI must use
-`--required` for a release that requires signatures; that mode fails closed when
-the key or signing tool is absent.
+Without a signing key, development signing is skipped with an explicit message.
+Any publishing job must use `--required`; that mode fails closed when the key or
+signing tool is absent. This workflow does not publish or claim a release.
 
 ## Reproducibility
 
