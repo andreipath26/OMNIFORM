@@ -19,14 +19,14 @@ Window {
     readonly property color panelBorder: "#435266"
     readonly property color accent: "#d98545"
     readonly property var operations: [
-        { name: "Convert", icon: "⇄", hint: "Change format" },
-        { name: "Compress", icon: "◌", hint: "Reduce size" },
-        { name: "Resize", icon: "↗", hint: "Scale files" },
-        { name: "Metadata", icon: "ⓘ", hint: "Inspect or clean" },
-        { name: "Merge", icon: "⊕", hint: "Join files" },
-        { name: "Extract", icon: "↓", hint: "Extract content" },
-        { name: "Redact", icon: "▰", hint: "Remove sensitive data" },
-        { name: "Crop", icon: "⌗", hint: "Trim content" }
+        { name: "Convert", icon: "⇄", hint: "Unavailable: conversion provider is not registered", supported: jobController.operationSupported("Convert"), provider: jobController.operationProvider("Convert") },
+        { name: "Compress", icon: "◌", hint: "Unavailable: compression provider is not registered", supported: jobController.operationSupported("Compress"), provider: jobController.operationProvider("Compress") },
+        { name: "Resize", icon: "↗", hint: "Unavailable: resize provider is not registered", supported: jobController.operationSupported("Resize"), provider: jobController.operationProvider("Resize") },
+        { name: "Metadata", icon: "ⓘ", hint: "Inspect file metadata locally", supported: jobController.operationSupported("Metadata"), provider: jobController.operationProvider("Metadata") },
+        { name: "Merge", icon: "⊕", hint: "Unavailable: merge provider is not registered", supported: jobController.operationSupported("Merge"), provider: jobController.operationProvider("Merge") },
+        { name: "Extract", icon: "↓", hint: "Unavailable: extraction provider is not registered", supported: jobController.operationSupported("Extract"), provider: jobController.operationProvider("Extract") },
+        { name: "Redact", icon: "▰", hint: "Unavailable: editor provider is not registered", supported: jobController.operationSupported("Redact"), provider: jobController.operationProvider("Redact") },
+        { name: "Crop", icon: "⌗", hint: "Unavailable: crop provider is not registered", supported: jobController.operationSupported("Crop"), provider: jobController.operationProvider("Crop") }
     ]
 
     ListModel { id: filesModel }
@@ -45,8 +45,31 @@ Window {
     }
 
     function chooseOperation(operation) {
+        if (!operation.supported) {
+            statusMessage = operation.name + " unavailable — " + operation.provider
+            return
+        }
         selectedOperation = operation.name
         statusMessage = operation.name + " selected"
+    }
+
+    function selectedUrls() {
+        let urls = []
+        for (let i = 0; i < filesModel.count; ++i) urls.push(filesModel.get(i).url)
+        return urls
+    }
+
+    function runSelectedOperation() {
+        if (filesModel.count === 0) {
+            statusMessage = "Select at least one file first"
+            return
+        }
+        if (!jobController.operationSupported(selectedOperation)) {
+            statusMessage = selectedOperation + " unavailable — " + jobController.operationProvider(selectedOperation)
+            return
+        }
+        jobController.runOperation(selectedOperation, selectedUrls())
+        statusMessage = "Starting " + selectedOperation.toLowerCase() + " job"
     }
 
     Rectangle {
@@ -116,8 +139,9 @@ Window {
                             radius: 12
                             x: parent.width / 2 + orbit * Math.cos(angle) - width / 2
                             y: parent.height / 2 + orbit * Math.sin(angle) - height / 2
+                            opacity: modelData.supported ? 1.0 : 0.48
                             color: shell.selectedOperation === modelData.name ? shell.accent : "#344354"
-                            border.color: shell.selectedOperation === modelData.name ? "#f2b078" : "#617286"
+                            border.color: modelData.supported ? (shell.selectedOperation === modelData.name ? "#f2b078" : "#617286") : "#4a5663"
                             border.width: 1
 
                             Column {
@@ -125,10 +149,12 @@ Window {
                                 spacing: 1
                                 Label { anchors.horizontalCenter: parent.horizontalCenter; text: modelData.icon; color: "white"; font.pixelSize: 18 }
                                 Label { anchors.horizontalCenter: parent.horizontalCenter; text: modelData.name; color: "white"; font.pixelSize: 11; font.bold: true }
+                                Label { anchors.horizontalCenter: parent.horizontalCenter; text: modelData.supported ? "ready" : "unavailable"; color: modelData.supported ? "#9de0aa" : "#e0a0a0"; font.pixelSize: 8 }
                             }
                             MouseArea {
                                 anchors.fill: parent
                                 hoverEnabled: true
+                                enabled: modelData.supported
                                 onClicked: shell.chooseOperation(modelData)
                                 onEntered: shell.statusMessage = modelData.hint
                                 onExited: shell.statusMessage = shell.selectedOperation + " selected"
@@ -177,6 +203,11 @@ Window {
                         visible: filesModel.count > 0
                         onClicked: { filesModel.clear(); shell.statusMessage = "Selection cleared" }
                     }
+                    Button {
+                        text: "Run"
+                        enabled: filesModel.count > 0 && jobController.operationSupported(shell.selectedOperation) && jobController.state !== "running" && jobController.state !== "queued"
+                        onClicked: shell.runSelectedOperation()
+                    }
                 }
             }
 
@@ -195,6 +226,29 @@ Window {
                     radius: 6
                     color: "#303e4d"
                     Label { anchors.fill: parent; anchors.margins: 8; text: parent.name; color: "#dbe4ed"; font.pixelSize: 11; elide: Text.ElideMiddle; verticalAlignment: Text.AlignVCenter }
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 128
+                radius: 12
+                color: "#17212b"
+                border.color: shell.panelBorder
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.margins: 12
+                    spacing: 5
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Label { text: "LOCAL JOB"; color: "#9ba9b8"; font.pixelSize: 10; font.bold: true }
+                        Label { text: jobController.state.toUpperCase(); color: jobController.state === "succeeded" ? "#9de0aa" : (jobController.state === "failed" || jobController.state === "unavailable" ? "#e0a0a0" : shell.accent); font.pixelSize: 11; font.bold: true }
+                        Item { Layout.fillWidth: true }
+                        Label { text: jobController.progress + "%"; color: "white"; font.pixelSize: 11 }
+                    }
+                    ProgressBar { Layout.fillWidth: true; from: 0; to: 100; value: jobController.progress }
+                    Label { Layout.fillWidth: true; text: jobController.error.trim().length > 0 ? jobController.error.trim() : (jobController.output.trim().length > 0 ? jobController.output.trim() : "No job has run yet"); color: jobController.error.trim().length > 0 ? "#e0a0a0" : "#aebaca"; font.pixelSize: 10; wrapMode: Text.Wrap; maximumLineCount: 3; elide: Text.ElideRight }
+                    Label { Layout.fillWidth: true; text: "Provider: " + jobController.providerStatus; color: "#718294"; font.pixelSize: 9; elide: Text.ElideRight }
                 }
             }
         }
