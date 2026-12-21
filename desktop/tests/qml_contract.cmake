@@ -21,9 +21,15 @@ foreach(contract IN ITEMS
     "editorInputPath"
     "runEditorOperation"
     "saveMetadata"
+    "previewPageCount"
+    "previewKind"
+    "playbackTimer"
     "validateWorkflow"
     "saveWorkflow"
     "installPlugin"
+    "removePlugin"
+    "pluginIdField"
+    "rebuildWorkflowEdges"
 )
     string(FIND "${qml}" "${contract}" found)
     if(found EQUAL -1)

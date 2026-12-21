@@ -13,6 +13,22 @@ env:
   OMNIFORM_VERSION: "0.1.0"
 
 jobs:
+  sbom:
+    name: Generate and validate SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Generate CycloneDX SBOM
+        run: python3 packaging/scripts/generate_sbom.py --output dist/omniform.cdx.json --source-revision "$GITHUB_SHA"
+      - name: Validate CycloneDX SBOM
+        run: python3 packaging/scripts/validate_sbom.py dist/omniform.cdx.json --source-revision "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: omniform-sbom
+          path: dist/omniform.cdx.json
+          if-no-files-found: error
+
   desktop-packaging-contract:
     name: Desktop packaging contract
     runs-on: ubuntu-latest
@@ -77,13 +93,32 @@ jobs:
           files=(dist/*)
           ((${#files[@]} > 0))
           case "${{ matrix.format }}" in
-            deb) dpkg-deb --info dist/*.deb; dpkg-deb --contents dist/*.deb ;;
-            rpm) rpm --checksig dist/*.rpm; rpm -qip dist/*.rpm ;;
-            appimage) test -x dist/*.AppImage; dist/*.AppImage --appimage-version ;;
-            flatpak) test -s dist/*.flatpak ;;
+            deb) dpkg-deb --info dist/*.deb; dpkg-deb --contents dist/*.deb; python3 packaging/scripts/validate_package_payload.py --format deb dist/*.deb ;;
+            rpm) rpm --checksig dist/*.rpm; rpm -qip dist/*.rpm; python3 packaging/scripts/validate_package_payload.py --format rpm dist/*.rpm ;;
+            appimage) test -x dist/*.AppImage; dist/*.AppImage --appimage-version; python3 packaging/scripts/validate_package_payload.py --format appimage dist/*.AppImage ;;
+            flatpak) test -s dist/*.flatpak; python3 packaging/scripts/validate_package_payload.py --format flatpak packaging/flatpak/org.omniform.OMNIFORM.yml.in ;;
           esac
+      - name: Clean install, upgrade and uninstall smoke
+        if: matrix.format == 'deb' || matrix.format == 'rpm'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.format }}" == deb ]]; then
+            old_root="$(mktemp -d)"
+            trap 'rm -rf "$old_root"' EXIT
+            dpkg-deb -R dist/*.deb "$old_root"
+            sed -i 's/^Version:.*/Version: 0.0.1/' "$old_root/DEBIAN/control"
+            dpkg-deb --build --root-owner-group "$old_root" /tmp/omniform-old.deb >/dev/null
+            packaging/scripts/smoke_install.sh deb dist/*.deb --upgrade-from /tmp/omniform-old.deb
+          else
+            packaging/scripts/smoke_install.sh rpm dist/*.rpm --upgrade-from dist/*.rpm
+          fi
       - name: Validate release metadata
-        run: python3 packaging/scripts/validate_release.py
+        run: |
+          python3 packaging/scripts/create_artifact_manifest.py --artifact-dir dist --platform linux --format "${{ matrix.format }}" --version "$OMNIFORM_VERSION" --source-revision "$GITHUB_SHA"
+          bash packaging/scripts/checksums.sh dist
+          bash packaging/scripts/verify-checksums.sh dist
+          python3 packaging/scripts/validate_release.py --artifact-dir dist
       - name: Checksums and required signatures
         shell: bash
         env:
@@ -92,6 +127,7 @@ jobs:
         run: |
           set -euo pipefail
           bash packaging/scripts/checksums.sh dist
+          bash packaging/scripts/verify-checksums.sh dist
           if [[ -z "${OMNIFORM_SIGNING_KEY:-}" || -z "${OMNIFORM_SIGNING_PRIVATE_KEY:-}" ]]; then echo 'release signing key is required' >&2; exit 78; fi
           printf '%s' "$OMNIFORM_SIGNING_PRIVATE_KEY" | gpg --batch --import
           bash packaging/scripts/sign-artifacts.sh --required dist
@@ -133,7 +169,11 @@ jobs:
           OMNIFORM_SIGNING_PRIVATE_KEY: ${{ secrets.OMNIFORM_SIGNING_PRIVATE_KEY }}
         run: |
           set -euo pipefail
+          python3 packaging/scripts/validate_package_payload.py --format arch dist/*.pkg.tar.*
+          python3 packaging/scripts/create_artifact_manifest.py --artifact-dir dist --platform linux --format arch --version "$OMNIFORM_VERSION" --source-revision "$GITHUB_SHA"
           bash packaging/scripts/checksums.sh dist
+          bash packaging/scripts/verify-checksums.sh dist
+          python3 packaging/scripts/validate_release.py --artifact-dir dist
           [[ -n "${OMNIFORM_SIGNING_KEY:-}" && -n "${OMNIFORM_SIGNING_PRIVATE_KEY:-}" ]] || { echo 'release signing key is required' >&2; exit 78; }
           printf '%s' "$OMNIFORM_SIGNING_PRIVATE_KEY" | gpg --batch --import
           bash packaging/scripts/sign-artifacts.sh --required dist
@@ -204,6 +244,12 @@ jobs:
           $link = $shell.CreateShortcut($shortcut)
           if ([IO.Path]::GetFullPath($link.TargetPath) -ne [IO.Path]::GetFullPath($desktop)) { throw 'Start Menu shortcut does not target omniform-desktop.exe' }
           if ($link.Arguments -notmatch 'omniform\.exe') { throw 'Start Menu shortcut does not pass the bundled CLI' }
+          if ('${{ matrix.format }}' -eq 'msi') {
+            $upgrade = Start-Process msiexec.exe -ArgumentList @('/i', $package.FullName, '/qn', '/norestart') -Wait -PassThru
+          } else {
+            $upgrade = Start-Process $package.FullName -ArgumentList '/S', "/D=$installRoot" -Wait -PassThru
+          }
+          if ($upgrade.ExitCode -ne 0) { throw "Upgrade/reinstall exited with code $($upgrade.ExitCode)" }
           Push-Location $installRoot
           try {
             $env:OMNIFORM_SMOKE = '1'
@@ -213,6 +259,14 @@ jobs:
             Remove-Item Env:OMNIFORM_SMOKE -ErrorAction SilentlyContinue
             Pop-Location
           }
+          if ('${{ matrix.format }}' -eq 'msi') {
+            $uninstall = Start-Process msiexec.exe -ArgumentList @('/x', $package.FullName, '/qn', '/norestart') -Wait -PassThru
+          } else {
+            $uninstall = Start-Process (Join-Path $installRoot 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
+          }
+          if ($uninstall.ExitCode -ne 0) { throw "Uninstaller exited with code $($uninstall.ExitCode)" }
+          if (Test-Path -LiteralPath $desktop) { throw 'GUI remained after uninstall' }
+          if (Test-Path -LiteralPath $cli) { throw 'CLI remained after uninstall' }
       - name: Checksums, signatures and verification
         shell: bash
         env:
@@ -220,7 +274,10 @@ jobs:
           OMNIFORM_SIGNING_PRIVATE_KEY: ${{ secrets.OMNIFORM_SIGNING_PRIVATE_KEY }}
         run: |
           set -euo pipefail
+          python3 packaging/scripts/create_artifact_manifest.py --artifact-dir dist --platform windows --format "${{ matrix.format }}" --version "$OMNIFORM_VERSION" --source-revision "$GITHUB_SHA"
           bash packaging/scripts/checksums.sh dist
+          bash packaging/scripts/verify-checksums.sh dist
+          python3 packaging/scripts/validate_release.py --artifact-dir dist
           [[ -n "${OMNIFORM_SIGNING_KEY:-}" && -n "${OMNIFORM_SIGNING_PRIVATE_KEY:-}" ]] || { echo 'release signing key is required' >&2; exit 78; }
           printf '%s' "$OMNIFORM_SIGNING_PRIVATE_KEY" | gpg --batch --import
           bash packaging/scripts/sign-artifacts.sh --required dist
@@ -289,7 +346,10 @@ jobs:
           OMNIFORM_MACOS_INSTALLER_IDENTITY: ${{ secrets.OMNIFORM_MACOS_INSTALLER_IDENTITY }}
         run: |
           set -euo pipefail
+          python3 packaging/scripts/create_artifact_manifest.py --artifact-dir dist --platform macos --format "${{ matrix.format }}" --version "$OMNIFORM_VERSION" --source-revision "$GITHUB_SHA"
           bash packaging/scripts/checksums.sh dist
+          bash packaging/scripts/verify-checksums.sh dist
+          python3 packaging/scripts/validate_release.py --artifact-dir dist
           [[ -n "${OMNIFORM_SIGNING_KEY:-}" && -n "${OMNIFORM_SIGNING_PRIVATE_KEY:-}" ]] || { echo 'release signing key is required' >&2; exit 78; }
           printf '%s' "$OMNIFORM_SIGNING_PRIVATE_KEY" | gpg --batch --import
           bash packaging/scripts/sign-artifacts.sh --required dist
@@ -302,19 +362,23 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    needs: [desktop-packaging-contract, linux, arch, windows, macos]
+    needs: [sbom, desktop-packaging-contract, linux, arch, windows, macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: release
-          merge-multiple: true
+          merge-multiple: false
       - name: Verify release payload
         run: |
           set -euo pipefail
           test -n "$(find release -type f -print -quit)"
           find release -type f -maxdepth 2 -print
-          test -n "$(find release -type f -name '*.sig' -print -quit)"
+          test -s "$(find release -type f -name 'omniform.cdx.json' -print -quit)"
+          for pattern in '*.deb' '*.rpm' '*.AppImage' '*.flatpak' '*.pkg.tar.*' '*.msi' '*-setup.exe' '*.dmg' '*.pkg'; do
+            test -n "$(find release -type f -name "$pattern" -print -quit)" || { echo "missing release artifact: $pattern" >&2; exit 65; }
+          done
+          test "$(find release -type f -name '*.sig' | wc -l)" -ge 9
       - name: Publish tag release
         env:
           GH_TOKEN: ${{ github.token }}

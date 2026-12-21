@@ -52,7 +52,7 @@ fn compressed_tar_codecs_round_trip_through_safe_validator() {
     let src = dir.join("payload.txt");
     fs::write(&src, b"safe provider archive").unwrap();
     let raw = dir.join("payload.tar");
-    create_tar(&raw, &[src]).unwrap();
+    create_tar(&raw, &[src.clone()]).unwrap();
     for (codec, ext, args) in [
         ("gzip", "gz", vec!["-c"]),
         ("bzip2", "bz2", vec!["-c"]),
@@ -127,6 +127,12 @@ fn image_format_matrix_converts_and_preserves_valid_output() {
         assert!(out.is_file() && fs::metadata(&out).unwrap().len() > 0);
         assert!(inspect_file(&out).unwrap().readable);
     }
+    let gray = dir.join("sample-gray.png");
+    invoke(
+        &magick,
+        imagemagick_convert_colorspace(&source, &gray, "Gray").unwrap(),
+    );
+    assert!(gray.is_file() && inspect_file(&gray).unwrap().readable);
     let svg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/p02/sample.svg");
     let svg_out = dir.join("sample-from-svg.png");
     if tool("rsvg-convert").is_some() {
@@ -167,6 +173,12 @@ fn seven_zip_and_pdf_hooks_execute_when_their_dependencies_exist() {
             fs::read(out.join("payload.txt")).unwrap(),
             b"P02 safe extraction"
         );
+        let created = dir.join("created.7z");
+        invoke(
+            &sevenz,
+            seven_zip_create(&[src.as_path()], &created).unwrap(),
+        );
+        assert!(created.is_file() && fs::metadata(&created).unwrap().len() > 0);
     } else {
         eprintln!("skip: 7z absent");
     }
@@ -418,6 +430,21 @@ fn font_and_mesh_matrix_is_inspection_or_conversion_not_a_false_positive() {
         }
     } else {
         eprintln!("skip: fontforge absent");
+    }
+    if let Some(_python) = tool("python3") {
+        let font = Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+        if font.is_file() {
+            let dir = temp("woff2");
+            if let Ok(inv) = fonttools_woff2_compress(font, &dir) {
+                let result = Command::new("python3").args(inv.args).output().unwrap();
+                if result.status.success() {
+                    assert!(dir.read_dir().unwrap().next().is_some());
+                } else {
+                    eprintln!("skip WOFF2 compression: fontTools command failed");
+                }
+            }
+            let _ = fs::remove_dir_all(dir);
+        }
     }
     if let Some(assimp) = tool("assimp") {
         let dir = temp("mesh");

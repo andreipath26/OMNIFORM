@@ -58,9 +58,16 @@ impl PluginStore {
             )));
         }
         let dest = self.root.join(&manifest.id);
-        fs::create_dir_all(&dest).map_err(|e| WorkflowError::InvalidManifest(e.to_string()))?;
-        atomic(&dest.join("manifest.json"), manifest.to_json().as_bytes())?;
-        let installed_entry = dest.join(relative);
+        let staging = self
+            .root
+            .join(format!(".{}.staging-{}", manifest.id, std::process::id()));
+        let _ = fs::remove_dir_all(&staging);
+        fs::create_dir_all(&staging).map_err(|e| WorkflowError::InvalidManifest(e.to_string()))?;
+        atomic(
+            &staging.join("manifest.json"),
+            manifest.to_json().as_bytes(),
+        )?;
+        let installed_entry = staging.join(relative);
         if let Some(parent) = installed_entry.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| WorkflowError::InvalidManifest(e.to_string()))?;
@@ -68,13 +75,15 @@ impl PluginStore {
         fs::copy(&entry, installed_entry)
             .map_err(|e| WorkflowError::InvalidManifest(e.to_string()))?;
         atomic(
-            &dest.join("permissions.approved"),
+            &staging.join("permissions.approved"),
             approved
                 .iter()
                 .map(|p| format!("{}\n", p))
                 .collect::<String>()
                 .as_bytes(),
         )?;
+        let _ = fs::remove_dir_all(&dest);
+        fs::rename(&staging, &dest).map_err(|e| WorkflowError::InvalidManifest(e.to_string()))?;
         Ok(dest)
     }
     pub fn discover(&self) -> Result<Vec<PluginManifest>, WorkflowError> {
@@ -108,6 +117,16 @@ impl PluginStore {
         };
         fs::remove_dir_all(p).map_err(|e| WorkflowError::InvalidManifest(e.to_string()))?;
         Ok(true)
+    }
+
+    pub fn installed(&self, id: &str) -> Result<Option<PluginManifest>, WorkflowError> {
+        let path = self.root.join(id).join("manifest.json");
+        if !path.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(PluginManifest::from_json(
+            &fs::read_to_string(path).map_err(|e| WorkflowError::InvalidManifest(e.to_string()))?,
+        )?))
     }
 }
 
@@ -236,6 +255,19 @@ impl WasmRuntime {
             });
         }
         Ok(String::from_utf8_lossy(&stdout.0).into())
+    }
+
+    pub fn execute_plugin(
+        &self,
+        store: &PluginStore,
+        manifest: &PluginManifest,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<String, WorkflowError> {
+        manifest.validate()?;
+        manifest.authorize(Permission::ExecuteProcesses, "WASM plugin execution")?;
+        let module = store.root.join(&manifest.id).join(&manifest.entrypoint);
+        self.execute(&module, args, timeout)
     }
 }
 const MAX_WASM_OUTPUT_BYTES: usize = 8 * 1024 * 1024;

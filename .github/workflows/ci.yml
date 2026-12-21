@@ -75,7 +75,7 @@ jobs:
         run: rustup toolchain install nightly --profile minimal
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
-      - name: Run bounded fuzz harness
+      - name: Run bounded fuzz harnesses
         run: |
           set -euo pipefail
           isolated="$(mktemp -d)"
@@ -92,7 +92,16 @@ jobs:
           edition = "2021"
           license = "Apache-2.0"
           EOF
-          LSAN_OPTIONS=detect_leaks=0 cargo +nightly fuzz run fuzz_archive_and_inspect --fuzz-dir "$isolated/fuzz" -- -max_total_time=120 -timeout=10 -rss_limit_mb=2048
+          for target in fuzz_archive_and_inspect fuzz_text_transforms; do
+            LSAN_OPTIONS=detect_leaks=0 cargo +nightly fuzz run "$target" --fuzz-dir "$isolated/fuzz" -- -max_total_time=60 -timeout=10 -rss_limit_mb=2048
+          done
+          tar -czf "$GITHUB_WORKSPACE/fuzz-corpus.tgz" -C "$isolated/fuzz" .
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fuzz-smoke-corpus
+          path: fuzz-corpus.tgz
+          if-no-files-found: error
   reference-telemetry:
     name: Reference hardware telemetry
     runs-on: ubuntu-latest
@@ -102,7 +111,7 @@ jobs:
       - name: Build release CLI
         run: cargo build --locked --release -p omniform
       - name: Capture benchmark telemetry
-        run: python3 benchmarks/run_reference.py
+        run: python3 benchmarks/run_reference.py --iterations 3 --max-wall-ms 120000 --max-rss-kib 262144
       - name: Validate benchmark telemetry
         run: python3 benchmarks/validate_result.py benchmarks/latest.json
       - uses: actions/upload-artifact@v4

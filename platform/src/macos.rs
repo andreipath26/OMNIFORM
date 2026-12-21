@@ -66,6 +66,10 @@ fn write(path: &Path, content: &str) -> Result<(), IntegrationError> {
     Ok(())
 }
 
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
 pub fn install(options: &IntegrationOptions) -> Result<IntegrationReport, IntegrationError> {
     let root = service_root(options);
     let executable = options.executable.to_string_lossy();
@@ -81,12 +85,12 @@ pub fn install(options: &IntegrationOptions) -> Result<IntegrationReport, Integr
     let info = root.join("Contents/Info.plist");
     let script = root.join("Contents/Resources/omniform-run.sh");
     let workflow = root.join("Contents/document.wflow");
-    write(&info, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.omniform.quick-action</string><key>CFBundleName</key><string>OMNIFORM Quick Action</string><key>CFBundlePackageType</key><string>WWRK</string></dict></plist>")?;
+    write(&info, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.omniform.quick-action</string><key>CFBundleName</key><string>OMNIFORM Quick Action</string><key>CFBundlePackageType</key><string>WWRK</string><key>X-OMNIFORM-Managed</key><true/></dict></plist>")?;
     write(
         &script,
         &format!(
-            "#!/bin/sh\n# X-OMNIFORM-Managed=true\nexec \"{}\" \"$@\"\n",
-            executable
+            "#!/bin/sh\n# X-OMNIFORM-Managed=true\nexec {} \"$@\"\n",
+            shell_quote(&executable)
         ),
     )?;
     #[cfg(unix)]
@@ -94,12 +98,12 @@ pub fn install(options: &IntegrationOptions) -> Result<IntegrationReport, Integr
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
     }
-    write(&workflow, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><workflow><action>com.omniform.quick-action</action><script>Contents/Resources/omniform-run.sh</script></workflow>")?;
+    write(&workflow, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><workflow><key>X-OMNIFORM-Managed</key><true/><action>com.omniform.quick-action</action><script>Contents/Resources/omniform-run.sh</script></workflow>")?;
     if options.root.is_none() {
         let _ = Command::new("/System/Library/CoreServices/pbs")
             .arg("-update")
             .status();
-        if let Some(lsregister) = ["/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"].first() {
+        if let Some(lsregister) = ["/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"].first() {
             let _ = Command::new(lsregister).arg(&root).status();
         }
     }
@@ -138,7 +142,13 @@ pub fn uninstall(options: &IntegrationOptions) -> Result<IntegrationReport, Inte
 }
 
 pub fn notify(title: &str, body: &str) -> Result<(), IntegrationError> {
-    let escape = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
+    let escape = |value: &str| {
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', " ")
+            .replace('\r', " ")
+    };
     let script = format!(
         "display notification \"{}\" with title \"{}\"",
         escape(body),

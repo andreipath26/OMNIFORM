@@ -10,14 +10,30 @@ command -v gpg >/dev/null 2>&1 || { echo "gpg is required for signature verifica
 
 count=0
 shopt -s nullglob
+expected=0
 for signature in "$dir"/*.sig; do
   artifact=${signature%.sig}
   [[ -f "$artifact" ]] || { echo "signature has no artifact: $signature" >&2; exit 65; }
   gpg --batch --verify "$signature" "$artifact"
   count=$((count + 1))
 done
-if (( count == 0 )); then
-  echo "no detached signatures found in $dir" >&2
+for artifact in "$dir"/*; do
+  [[ -f "$artifact" ]] || continue
+  case "$artifact" in
+    *.sig|*/SHA256SUMS) continue ;;
+  esac
+  expected=$((expected + 1))
+  [[ -f "$artifact.sig" ]] || {
+    echo "missing detached signature for $(basename "$artifact")" >&2
+    (( required )) && exit 78
+  }
+done
+if (( expected == 0 )); then
+  echo "no signable artifacts found in $dir" >&2
   (( required )) && exit 78
+fi
+if (( required && count != expected )); then
+  echo "verified $count of $expected required detached signatures" >&2
+  exit 78
 fi
 echo "verified $count detached signature(s)"

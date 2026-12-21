@@ -84,6 +84,13 @@ impl ScheduleStore {
                 enabled,
             });
         }
+        let mut ids = std::collections::BTreeSet::new();
+        for entry in &out {
+            entry.validate()?;
+            if !ids.insert(entry.id.clone()) {
+                return Err(WorkflowError::DuplicateId(entry.id.clone()));
+            }
+        }
         Ok(out)
     }
 
@@ -105,6 +112,16 @@ impl ScheduleStore {
         if list.len() == before {
             return Ok(false);
         }
+        self.save_all(&list)?;
+        Ok(true)
+    }
+
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<bool, WorkflowError> {
+        let mut list = self.load_all()?;
+        let Some(entry) = list.iter_mut().find(|e| e.id == id) else {
+            return Ok(false);
+        };
+        entry.enabled = enabled;
         self.save_all(&list)?;
         Ok(true)
     }

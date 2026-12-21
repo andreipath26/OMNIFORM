@@ -580,6 +580,54 @@ pub fn imagemagick_strip_profile(
     Ok(Invocation::new(vec![input, "-strip".to_owned(), output]))
 }
 
+/// Apply an ICC profile to an image and write a derived output.
+pub fn imagemagick_apply_profile(
+    input: impl AsRef<Path>,
+    profile: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("imagemagick", input.as_ref())?;
+    let profile = validate_input("imagemagick", profile.as_ref())?;
+    let output = validate_output(
+        "imagemagick",
+        output.as_ref(),
+        &[input.clone(), profile.clone()],
+    )?;
+    Ok(Invocation::new(vec![
+        input,
+        "-profile".into(),
+        profile,
+        output,
+    ]))
+}
+
+/// Convert an image into an explicitly selected ImageMagick colorspace.
+pub fn imagemagick_convert_colorspace(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    colorspace: &str,
+) -> Result<Invocation, ProviderError> {
+    if colorspace.trim().is_empty()
+        || colorspace
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(ProviderError::InvalidPath {
+            provider: "imagemagick",
+            path: output.as_ref().to_path_buf(),
+            message: "invalid colorspace",
+        });
+    }
+    let input = validate_input("imagemagick", input.as_ref())?;
+    let output = validate_output("imagemagick", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        input,
+        "-colorspace".into(),
+        colorspace.to_owned(),
+        output,
+    ]))
+}
+
 /// Build an FFmpeg single-frame extraction invocation at timestamp `ts`.
 pub fn ffmpeg_extract_frame(
     input: impl AsRef<Path>,
@@ -823,6 +871,28 @@ pub fn seven_zip_extract(
     ]))
 }
 
+/// Build a deterministic 7-Zip archive creation invocation.
+pub fn seven_zip_create(
+    inputs: &[impl AsRef<Path>],
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    if inputs.is_empty() {
+        return Err(ProviderError::InvalidPath {
+            provider: "7z",
+            path: output.as_ref().to_path_buf(),
+            message: "archive creation requires at least one input",
+        });
+    }
+    let inputs: Vec<String> = inputs
+        .iter()
+        .map(|path| validate_input("7z", path.as_ref()))
+        .collect::<Result<_, _>>()?;
+    let output = validate_output("7z", output.as_ref(), &inputs)?;
+    let mut args = vec!["a".into(), "-bd".into(), "-y".into(), output];
+    args.extend(inputs);
+    Ok(Invocation::new(args))
+}
+
 /// Build a RAR extraction invocation. The caller must validate extracted paths
 /// against the core archive policy before committing them.
 pub fn unrar_extract(
@@ -902,6 +972,26 @@ pub fn fonttools_woff2_decompress(
     Ok(Invocation::new(vec![
         "ttLib.woff2".into(),
         "decompress".into(),
+        input,
+        "--output-dir".into(),
+        output_dir,
+    ]))
+}
+
+/// Build the fontTools WOFF2 compression invocation.
+pub fn fonttools_woff2_compress(
+    input: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("fonttools", input.as_ref())?;
+    let output_dir = validate_path(
+        "fonttools",
+        output_dir.as_ref(),
+        "output directory must not be empty",
+    )?;
+    Ok(Invocation::new(vec![
+        "ttLib.woff2".into(),
+        "compress".into(),
         input,
         "--output-dir".into(),
         output_dir,
@@ -1039,6 +1129,10 @@ const IMAGEMAGICK_CAPABILITIES: &[Capability] = &[
         id: "image-compress",
         description: "Re-encode and compress images",
     },
+    Capability {
+        id: "image-color-profile",
+        description: "Apply ICC profiles and convert colorspaces",
+    },
 ];
 const PANDOC_CAPABILITIES: &[Capability] = &[Capability {
     id: "markup-convert",
@@ -1052,6 +1146,10 @@ const EXIFTOOL_CAPABILITIES: &[Capability] = &[
     Capability {
         id: "metadata-strip",
         description: "Remove embedded metadata into a new file",
+    },
+    Capability {
+        id: "metadata-write",
+        description: "Write basic title, author, and description metadata",
     },
 ];
 const OCRPDF_CAPABILITIES: &[Capability] = &[Capability {

@@ -9,7 +9,8 @@ The compiled `integration` module provides explicit, user-scoped
 
 - Linux: managed Nautilus script, KDE/Dolphin service menu, XFCE Thunar custom
   action, and per-user autostart entry.
-- Windows: per-user Explorer registry verb and Start-menu ShellLink shortcut.
+- Windows: per-user Explorer registry verb, `.omniform` job-file association,
+  and Start-menu ShellLink shortcut.
 - macOS: per-user Finder Quick Action workflow and Services/Launch Services
   refresh.
 - All target adapters expose a compiled native notification helper (`notify`)

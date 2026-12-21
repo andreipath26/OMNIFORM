@@ -35,6 +35,18 @@ int main(int argc, char **argv) {
     if (ctrl.autoRename()) {
         return fail("setAutoRename(false) did not update property");
     }
+    ctrl.setPrivacyMode(false);
+    if (ctrl.privacyMode()) {
+        return fail("setPrivacyMode(false) did not update property");
+    }
+    ctrl.setTrayEnabled(false);
+    if (ctrl.trayEnabled()) {
+        return fail("setTrayEnabled(false) did not update property");
+    }
+    ctrl.setDarkTheme(true);
+    if (!ctrl.darkTheme()) {
+        return fail("setDarkTheme(true) did not update property");
+    }
 
     ctrl.runOperation(QStringLiteral("NonExistentOp"), {QStringLiteral("sample.txt")});
     if (ctrl.state() != QLatin1String("unavailable")) {
@@ -64,8 +76,8 @@ int main(int argc, char **argv) {
     const QString metadataResult = ctrl.saveMetadata(input, QStringLiteral("Title"),
                                                      QStringLiteral("Author"), QStringLiteral("Body"));
     if (!metadataResult.startsWith(QStringLiteral("metadata saved:"))
-        || !QFile::exists(input + QStringLiteral(".omniform-metadata.json"))) {
-        return fail("metadata save must create a durable sidecar");
+        || !QFile::exists(temp.filePath(QStringLiteral("source.metadata.bin")))) {
+        return fail("metadata save must create a derived output");
     }
     if (!ctrl.validateWorkflow({QStringLiteral("Input"), QStringLiteral("Output")})
              .startsWith(QStringLiteral("workflow valid"))) {

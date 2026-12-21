@@ -67,15 +67,33 @@ impl WatchStore {
                 if p.len() != 5 {
                     return Err(WorkflowError::InvalidJson("invalid watch record".into()));
                 }
+                let recursive = match p[3] {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(WorkflowError::InvalidJson(
+                            "watch recursive must be boolean".into(),
+                        ))
+                    }
+                };
+                let enabled = match p[4] {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(WorkflowError::InvalidJson(
+                            "watch enabled must be boolean".into(),
+                        ))
+                    }
+                };
                 Ok(WatchEntry {
                     id: p[0].into(),
                     folder: p[1].into(),
                     workflow_path: p[2].into(),
-                    recursive: p[3] == "true",
-                    enabled: p[4] == "true",
+                    recursive,
+                    enabled,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()
     }
     pub fn upsert(&self, entry: WatchEntry) -> Result<(), WorkflowError> {
         entry.validate()?;
@@ -94,6 +112,16 @@ impl WatchStore {
         if n == all.len() {
             return Ok(false);
         }
+        self.save(&all)?;
+        Ok(true)
+    }
+
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<bool, WorkflowError> {
+        let mut all = self.load_all()?;
+        let Some(entry) = all.iter_mut().find(|x| x.id == id) else {
+            return Ok(false);
+        };
+        entry.enabled = enabled;
         self.save(&all)?;
         Ok(true)
     }

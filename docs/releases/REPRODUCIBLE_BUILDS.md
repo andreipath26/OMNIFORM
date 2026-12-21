@@ -37,3 +37,22 @@ Signing is a release control, not a build fallback. The helper in
 development runs. Publishing jobs must invoke it with `--required`, causing a
 failure when the key or GPG is unavailable. No private key belongs in the
 repository or workflow source.
+
+## Qualification artifacts
+
+Every package job writes a `build-manifest.json` containing the source revision,
+platform, format, byte size, and SHA-256 digest of the installer.
+`verify-checksums.sh` rejects missing, extra, malformed, or altered entries.
+`verify-signatures.sh` rejects any release artifact without a valid detached
+signature.
+
+The release also contains a CycloneDX 1.5 SBOM generated from locked Cargo
+metadata. `validate_sbom.py` requires a non-empty component set and the exact
+checked-out revision in the SBOM metadata.
+
+Linux DEB/RPM jobs exercise install, same-package upgrade/reinstall, CLI launch,
+and removal. Windows MSI/EXE jobs exercise silent install, GUI/CLI payload and
+shortcut checks, upgrade/reinstall, GUI smoke launch, and silent removal. DMG,
+PKG, AppImage, Flatpak, and Arch jobs perform native payload validation; their
+host package managers do not expose a common uninstall transaction in the
+shared runner contract.

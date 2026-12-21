@@ -2,8 +2,8 @@
 //!
 //! This crate is intentionally dependency-free.  It describes capabilities and
 //! safe fallback behavior without taking ownership of the processing engine,
-//! CLI, or desktop UI.  Native integrations can replace these stubs later while
-//! keeping the same contract.
+//! CLI, or desktop UI. Native integrations and their portable fallback scripts
+//! share the same lifecycle contract.
 
 pub mod capabilities;
 pub mod integration;

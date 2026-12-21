@@ -4,8 +4,11 @@ use libfuzzer_sys::fuzz_target;
 use omniform_core::archive::{
     extract_tar, extract_zip, validate_member_name, DEFAULT_MAX_EXTRACT_BYTES,
 };
-use omniform_core::data::{format_json, format_xml, inspect_font_header, toml_to_json, yaml_to_json};
+use omniform_core::data::{
+    format_json, format_xml, inspect_font_header, toml_to_json, yaml_to_json,
+};
 use std::fs;
+use std::process;
 
 fuzz_target!(|data: &[u8]| {
     let _ = inspect_font_header(data);
@@ -16,7 +19,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = yaml_to_json(text);
         let _ = toml_to_json(text);
     }
-    let dir = std::env::temp_dir().join("omniform-fuzz-tmp");
+    let dir = std::env::temp_dir().join(format!("omniform-fuzz-tmp-{}", process::id()));
     let _ = fs::create_dir_all(&dir);
     let archive = dir.join("fuzz.bin");
     let out = dir.join("out");

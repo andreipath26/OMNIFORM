@@ -41,8 +41,8 @@ code, tests, cross-platform verification, and the acceptance evidence in
 - Multi-GB memory regression evidence for all advertised P01 built-ins; live runner evidence for the complete P02 matrix, including RAR, PDF OCR/forms/PDF-A, and 3D mesh conversion.
 - Clean Windows/macOS runner execution and native-host evidence for the compiled platform adapters; tray icon, visual workflow DAG editor, and multi-page PDF/video previewer remain separate roadmap work.
 - P06 workflow services are implemented: versioned schedule migration/due tracking, persistent recursive watches, loopback worker IPC, plugin lifecycle/permission approvals, and a fail-closed `wasmtime` runtime adapter. `wasmtime` remains an explicit target-host capability rather than a vendored dependency.
-- Signed GUI-capable OS installer artifacts (RPM/AppImage/Flatpak/MSI/DMG/PKG)
-  remain open: the current release workflow builds the CLI for those formats,
-  while the desktop payload/launcher contract is complete only for the DEB path.
-  Clean-target install, upgrade, uninstall, and protected-key/tag evidence are
-  still required before publication.
+- GUI-capable OS installer builders now include the desktop executable and its
+  runtime strategy for DEB/RPM/AppImage/Flatpak/Arch/MSI/EXE/DMG/PKG. The
+  remaining release work is evidence, not the launcher contract: successful
+  target-host builds, clean-target install/upgrade/uninstall, protected-key
+  signing, and an actual version-tag publication are still required.

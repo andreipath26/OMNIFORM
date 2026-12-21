@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 import argparse
+import statistics
 from pathlib import Path
 
 
@@ -25,29 +26,42 @@ def main() -> int:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--max-wall-ms", type=float)
     parser.add_argument("--max-rss-kib", type=int)
+    parser.add_argument("--iterations", type=int, default=3)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     binary = root / "target" / "release" / ("omniform.exe" if os.name == "nt" else "omniform")
     if not binary.exists():
         print(f"missing release binary: {binary}", file=sys.stderr)
         return 2
+    if args.iterations < 1:
+        parser.error("--iterations must be at least 1")
     command = [str(binary), "bench"]
-    time_wrapper = shutil.which("/usr/bin/time")
+    time_wrapper = "/usr/bin/time" if Path("/usr/bin/time").is_file() else shutil.which("time")
     if time_wrapper and os.name != "nt":
         command = [time_wrapper, "-v", *command]
-    started = time.monotonic()
-    process = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
-    elapsed_ms = round((time.monotonic() - started) * 1000, 3)
+    samples = []
+    processes = []
+    for _ in range(args.iterations):
+        started = time.monotonic()
+        process = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
+        elapsed_ms = round((time.monotonic() - started) * 1000, 3)
+        rss = None
+        for line in process.stderr.splitlines():
+            if "Maximum resident set size" in line:
+                try:
+                    rss = int(line.rsplit(":", 1)[1].strip())
+                except ValueError:
+                    pass
+        samples.append({"wall_ms": elapsed_ms, "max_rss_kib": rss})
+        processes.append(process)
+    process = processes[-1]
+    exit_code = next((item.returncode for item in processes if item.returncode != 0), 0)
     stderr = process.stderr
-    max_rss_kib = None
-    for line in stderr.splitlines():
-        if "Maximum resident set size" in line:
-            try:
-                max_rss_kib = int(line.rsplit(":", 1)[1].strip())
-            except ValueError:
-                pass
+    elapsed_ms = round(statistics.median(item["wall_ms"] for item in samples), 3)
+    rss_values = [item["max_rss_kib"] for item in samples if item["max_rss_kib"] is not None]
+    max_rss_kib = max(rss_values) if rss_values else None
     record = {
-        "schema_version": 2,
+        "schema_version": 3,
         "host": {
             "hostname": socket.gethostname(),
             "platform": platform.platform(),
@@ -61,9 +75,10 @@ def main() -> int:
         "platform": platform.platform(),
         "python": platform.python_version(),
         "command": command,
-        "exit_code": process.returncode,
+        "exit_code": exit_code,
         "wall_ms": elapsed_ms,
         "max_rss_kib": max_rss_kib,
+        "samples": samples,
         "stdout": process.stdout,
         "stderr": stderr if max_rss_kib is None else "",
     }
@@ -73,7 +88,7 @@ def main() -> int:
     from validate_result import validate
     validate(output, args.max_wall_ms, args.max_rss_kib)
     print(json.dumps({k: record[k] for k in ("exit_code", "wall_ms", "max_rss_kib")}))
-    return process.returncode
+    return exit_code
 
 
 def _linux_meminfo(field: str) -> int | None:

@@ -21,6 +21,7 @@ fi
 output="$artifact_dir/SHA256SUMS"
 : > "$output"
 for artifact in "${artifacts[@]}"; do
-  sha256sum "$artifact" >> "$output"
+  relative=${artifact#"$artifact_dir"/}
+  (cd "$artifact_dir" && sha256sum -- "$relative") >> "$output"
 done
 echo "wrote $output"
