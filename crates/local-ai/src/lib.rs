@@ -8,6 +8,11 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub mod catalog;
+pub mod plan;
+pub mod providers;
+pub mod runtimes;
+
 pub const API_VERSION: &str = "omniform.local-ai/v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -217,13 +222,37 @@ impl ModelAvailability for LocalArtifactChecker {
             return Err(LocalAiError::OnlineModelRejected);
         }
         let artifact = &manifest.artifact;
+        if artifact
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(LocalAiError::InvalidManifest(
+                "model artifact path must not contain '..'",
+            ));
+        }
         match fs::metadata(artifact) {
-            Ok(meta) if meta.is_file() => Ok(Availability {
-                model_id: manifest.id.clone(),
-                available: true,
-                artifact: artifact.clone(),
-                detail: "local model artifact is available".into(),
-            }),
+            Ok(meta) if meta.is_file() => {
+                if let Some(expected) = &manifest.sha256 {
+                    let actual = omniform_core::data::sha256_file(artifact)
+                        .map_err(|e| LocalAiError::Io(e.to_string()))?;
+                    if !actual.eq_ignore_ascii_case(expected) {
+                        return Err(LocalAiError::ChecksumMismatch {
+                            expected: expected.clone(),
+                            actual,
+                        });
+                    }
+                }
+                Ok(Availability {
+                    model_id: manifest.id.clone(),
+                    available: true,
+                    artifact: artifact.clone(),
+                    detail: if manifest.sha256.is_some() {
+                        "local model artifact is available (sha256 verified)".into()
+                    } else {
+                        "local model artifact is available".into()
+                    },
+                })
+            }
             Ok(_) => Ok(unavailable(
                 manifest,
                 "model artifact is not a regular file",
@@ -359,6 +388,11 @@ pub enum LocalAiError {
         model_id: String,
         task: Task,
     },
+    ChecksumMismatch {
+        expected: String,
+        actual: String,
+    },
+    RuntimeUnavailable(String),
     Io(String),
 }
 
@@ -370,6 +404,8 @@ impl fmt::Display for LocalAiError {
             Self::Unavailable { model_id, task, reason } => write!(f, "local-AI capability {task} unavailable for {model_id}: {reason}"),
             Self::ResourceLimitExceeded { resource, requested, limit } => write!(f, "local-AI resource limit exceeded for {resource}: requested {requested}, limit {limit}"),
             Self::UnsupportedCapability { model_id, task } => write!(f, "model {model_id} does not support {task}"),
+            Self::ChecksumMismatch { expected, actual } => write!(f, "local-AI artifact SHA-256 mismatch: expected {expected}, got {actual}"),
+            Self::RuntimeUnavailable(detail) => write!(f, "local-AI {detail}"),
             Self::Io(message) => write!(f, "local-AI availability check failed: {message}"),
         }
     }

@@ -353,3 +353,21 @@ QString JobController::previewFile(const QString &urlOrPath) const {
     }
     return QString::fromUtf8(probe.readAllStandardOutput()).trimmed();
 }
+
+QString JobController::aiModelsSummary() const {
+    QProcess probe;
+    probe.start(m_coreExecutable, {QStringLiteral("ai"), QStringLiteral("models")});
+    if (!probe.waitForStarted(2000) || !probe.waitForFinished(3000) || probe.exitCode() != 0) {
+        return QString();
+    }
+    return QString::fromUtf8(probe.readAllStandardOutput()).trimmed();
+}
+
+QString JobController::aiProvidersSummary() const {
+    QProcess probe;
+    probe.start(m_coreExecutable, {QStringLiteral("ai"), QStringLiteral("providers")});
+    if (!probe.waitForStarted(2000) || !probe.waitForFinished(3000) || probe.exitCode() != 0) {
+        return QString();
+    }
+    return QString::fromUtf8(probe.readAllStandardOutput()).trimmed();
+}

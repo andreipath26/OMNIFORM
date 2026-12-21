@@ -8,3 +8,6 @@ license.workspace = true
 name = "omniform_local_ai"
 path = "src/lib.rs"
 
+[dependencies]
+omniform-core = { path = "../core" }
+
