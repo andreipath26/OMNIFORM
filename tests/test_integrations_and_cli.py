@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,9 +13,17 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class IntegrationScriptTests(unittest.TestCase):
+    def test_os_integration_scripts_exist(self) -> None:
+        for rel in (
+            "integrations/linux/omniform-linux-integration.sh",
+            "integrations/windows/omniform-windows-integration.ps1",
+            "integrations/macos/omniform-macos-integration.sh",
+        ):
+            self.assertTrue((ROOT / rel).exists(), f"Missing {rel}")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux shell integration test requires Linux")
     def test_linux_integration_script_check_render_and_install_in_temp_home(self) -> None:
         script = ROOT / "integrations" / "linux" / "omniform-linux-integration.sh"
-        self.assertTrue(script.exists(), f"Missing {script}")
         syntax = subprocess.run(
             ["bash", "-n", str(script)],
             capture_output=True,
