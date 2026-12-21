@@ -114,6 +114,9 @@ install() {
     write_file "$data/nautilus/scripts/omniform" "$(sed -n '1,$p' "$render_dir/omniform-nautilus-script")"
     chmod 0755 "$data/nautilus/scripts/omniform"
     printf 'installed=true\nconfig=%s\ndata=%s\n' "$config" "$data"
+    if command -v omniform >/dev/null 2>&1; then
+        omniform setup --check || true
+    fi
 }
 
 mode=${1:---check}

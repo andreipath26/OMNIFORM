@@ -41,7 +41,8 @@ fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
         Some("inspect") => inspect(args.collect()),
-        Some("doctor") => doctor(),
+        Some("doctor") => doctor_cmd(args.collect()),
+        Some("setup") => setup_cmd(args.collect()),
         Some("convert") => convert(args.collect()),
         Some("batch") => batch_convert(args.collect()),
         Some("dedupe") => dedupe_cmd(args.collect()),
@@ -195,6 +196,269 @@ fn doctor() -> ExitCode {
     if temp_ok {
         ExitCode::SUCCESS
     } else {
+        ExitCode::from(1)
+    }
+}
+
+fn doctor_cmd(args: Vec<String>) -> ExitCode {
+    if args.iter().any(|a| a == "--fix" || a == "--install") {
+        let forwarded: Vec<String> = args
+            .into_iter()
+            .filter(|a| a != "--fix" && a != "--install")
+            .collect();
+        return setup_cmd(forwarded);
+    }
+    doctor()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackageManager {
+    AptGet,
+    Dnf,
+    Pacman,
+    Brew,
+    Winget,
+    Choco,
+}
+
+impl PackageManager {
+    fn detect(runner: impl CommandRunner) -> Option<Self> {
+        let candidates: &[(&str, Self)] = &[
+            ("apt-get", Self::AptGet),
+            ("dnf", Self::Dnf),
+            ("pacman", Self::Pacman),
+            ("brew", Self::Brew),
+            ("winget", Self::Winget),
+            ("choco", Self::Choco),
+        ];
+        for (bin, pm) in candidates {
+            if let Ok(out) = runner.run(&CommandSpec::new(bin).arg("--version")) {
+                if out.status == Some(0) {
+                    return Some(*pm);
+                }
+            }
+        }
+        None
+    }
+
+    fn package_for(self, provider_id: &str) -> Option<&'static str> {
+        match (self, provider_id) {
+            (Self::AptGet, "ffmpeg") => Some("ffmpeg"),
+            (Self::AptGet, "libreoffice") => Some("libreoffice"),
+            (Self::AptGet, "qpdf") => Some("qpdf"),
+            (Self::AptGet, "imagemagick") => Some("imagemagick"),
+            (Self::AptGet, "pandoc") => Some("pandoc"),
+            (Self::AptGet, "exiftool") => Some("libimage-exiftool-perl"),
+
+            (Self::Dnf, "ffmpeg") => Some("ffmpeg"),
+            (Self::Dnf, "libreoffice") => Some("libreoffice"),
+            (Self::Dnf, "qpdf") => Some("qpdf"),
+            (Self::Dnf, "imagemagick") => Some("ImageMagick"),
+            (Self::Dnf, "pandoc") => Some("pandoc"),
+            (Self::Dnf, "exiftool") => Some("perl-Image-ExifTool"),
+
+            (Self::Pacman, "ffmpeg") => Some("ffmpeg"),
+            (Self::Pacman, "libreoffice") => Some("libreoffice-fresh"),
+            (Self::Pacman, "qpdf") => Some("qpdf"),
+            (Self::Pacman, "imagemagick") => Some("imagemagick"),
+            (Self::Pacman, "pandoc") => Some("pandoc"),
+            (Self::Pacman, "exiftool") => Some("perl-image-exiftool"),
+
+            (Self::Brew, "ffmpeg") => Some("ffmpeg"),
+            (Self::Brew, "libreoffice") => Some("libreoffice"),
+            (Self::Brew, "qpdf") => Some("qpdf"),
+            (Self::Brew, "imagemagick") => Some("imagemagick"),
+            (Self::Brew, "pandoc") => Some("pandoc"),
+            (Self::Brew, "exiftool") => Some("exiftool"),
+
+            (Self::Winget, "ffmpeg") => Some("Gyan.FFmpeg"),
+            (Self::Winget, "libreoffice") => Some("TheDocumentFoundation.LibreOffice"),
+            (Self::Winget, "qpdf") => Some("QPDF.QPDF"),
+            (Self::Winget, "imagemagick") => Some("ImageMagick.ImageMagick"),
+            (Self::Winget, "pandoc") => Some("JohnMacFarlane.Pandoc"),
+            (Self::Winget, "exiftool") => Some("OliverBetz.ExifTool"),
+
+            (Self::Choco, "ffmpeg") => Some("ffmpeg"),
+            (Self::Choco, "libreoffice") => Some("libreoffice-fresh"),
+            (Self::Choco, "qpdf") => Some("qpdf"),
+            (Self::Choco, "imagemagick") => Some("imagemagick"),
+            (Self::Choco, "pandoc") => Some("pandoc"),
+            (Self::Choco, "exiftool") => Some("exiftool"),
+
+            _ => None,
+        }
+    }
+
+    fn build_install_commands(self, packages: &[&str]) -> Vec<Vec<String>> {
+        if packages.is_empty() {
+            return Vec::new();
+        }
+        match self {
+            Self::AptGet => {
+                let mut cmd = vec![
+                    "sudo".into(),
+                    "apt-get".into(),
+                    "install".into(),
+                    "-y".into(),
+                ];
+                cmd.extend(packages.iter().map(|p| (*p).to_string()));
+                vec![cmd]
+            }
+            Self::Dnf => {
+                let mut cmd = vec!["sudo".into(), "dnf".into(), "install".into(), "-y".into()];
+                cmd.extend(packages.iter().map(|p| (*p).to_string()));
+                vec![cmd]
+            }
+            Self::Pacman => {
+                let mut cmd = vec![
+                    "sudo".into(),
+                    "pacman".into(),
+                    "-S".into(),
+                    "--noconfirm".into(),
+                ];
+                cmd.extend(packages.iter().map(|p| (*p).to_string()));
+                vec![cmd]
+            }
+            Self::Brew => {
+                let mut cmd = vec!["brew".into(), "install".into()];
+                cmd.extend(packages.iter().map(|p| (*p).to_string()));
+                vec![cmd]
+            }
+            Self::Winget => packages
+                .iter()
+                .map(|p| {
+                    vec![
+                        "winget".into(),
+                        "install".into(),
+                        "--id".into(),
+                        (*p).to_string(),
+                        "-e".into(),
+                    ]
+                })
+                .collect(),
+            Self::Choco => {
+                let mut cmd = vec!["choco".into(), "install".into(), "-y".into()];
+                cmd.extend(packages.iter().map(|p| (*p).to_string()));
+                vec![cmd]
+            }
+        }
+    }
+}
+
+fn discover_missing_providers(runner: SystemCommandRunner) -> Vec<&'static str> {
+    [
+        ffmpeg("ffmpeg", runner).discover(),
+        libreoffice("soffice", runner).discover(),
+        qpdf("qpdf", runner).discover(),
+        resolve_imagemagick().discover(),
+        pandoc("pandoc", runner).discover(),
+        exiftool("exiftool", runner).discover(),
+    ]
+    .into_iter()
+    .filter(|s| !s.available)
+    .map(|s| s.descriptor.id)
+    .collect()
+}
+
+fn setup_cmd(args: Vec<String>) -> ExitCode {
+    use std::io::{IsTerminal, Write};
+
+    let mut check_only = false;
+    let mut dry_run = false;
+    let mut auto_yes = false;
+    for arg in &args {
+        match arg.as_str() {
+            "--check" => check_only = true,
+            "--dry-run" => dry_run = true,
+            "--yes" | "-y" => auto_yes = true,
+            other => {
+                eprintln!("unknown setup option: {other}");
+                eprintln!("usage: omniform setup [--check] [--dry-run] [--yes]");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let _ = doctor();
+    let runner = SystemCommandRunner;
+    let missing = discover_missing_providers(runner);
+    if missing.is_empty() {
+        println!("\nsetup: all external providers are already installed.");
+        return ExitCode::SUCCESS;
+    }
+
+    println!(
+        "\nsetup: missing external provider(s): {}",
+        missing.join(", ")
+    );
+    let Some(pm) = PackageManager::detect(runner) else {
+        println!(
+            "setup: no supported package manager detected; install {} manually and re-run `omniform doctor`.",
+            missing.join(", ")
+        );
+        return ExitCode::SUCCESS;
+    };
+
+    let packages: Vec<&str> = missing.iter().filter_map(|id| pm.package_for(id)).collect();
+    let commands = pm.build_install_commands(&packages);
+    for cmd in &commands {
+        println!("setup: install command: {}", cmd.join(" "));
+    }
+
+    if check_only || dry_run {
+        println!("setup: run `omniform setup` (or `omniform setup --yes`) to install missing dependencies.");
+        return ExitCode::SUCCESS;
+    }
+
+    let approved = if auto_yes {
+        true
+    } else if std::io::stdin().is_terminal() {
+        print!("Install missing dependencies now? [y/N]: ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_ok() {
+            matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        } else {
+            false
+        }
+    } else {
+        println!("setup: non-interactive stdin; pass `--yes` to install automatically.");
+        false
+    };
+
+    if !approved {
+        println!("setup: skipped installation; existing system left unchanged.");
+        return ExitCode::SUCCESS;
+    }
+
+    for cmd in &commands {
+        let mut proc = std::process::Command::new(&cmd[0]);
+        proc.args(&cmd[1..]);
+        match proc.status() {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                eprintln!(
+                    "setup: command exited with status {status}: {}",
+                    cmd.join(" ")
+                );
+                return ExitCode::from(1);
+            }
+            Err(err) => {
+                eprintln!("setup: failed to run {}: {err}", cmd[0]);
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    let remaining = discover_missing_providers(runner);
+    if remaining.is_empty() {
+        println!("setup: all missing dependencies installed and verified.");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!(
+            "setup: still missing after install: {}",
+            remaining.join(", ")
+        );
         ExitCode::from(1)
     }
 }
@@ -1720,7 +1984,7 @@ fn filter_csv_cmd(args: Vec<String>) -> ExitCode {
 
 fn print_help() {
     println!(
-        "OMNIFORM {VERSION}\n\nUSAGE:\n    omniform inspect <FILE>...\n    omniform convert <INPUT> <OUTPUT> [--force] [--compact] [--auto-rename]\n    omniform batch <FILE>... --to <EXT> [--outdir <DIR>] [--force]\n    omniform watch <DIR> --to <EXT> [--outdir <DIR>] [--once]\n    omniform presets\n    omniform dedupe <INPUT> <OUTPUT> [--force]\n    omniform copy <INPUT> <OUTPUT> [--backup]\n    omniform edit <image|media|pdf> ...\n    omniform archive <create|list|extract> ...\n    omniform duplicates <FILE_OR_DIR>...\n    omniform pdf <check|merge|compress|encrypt|decrypt> ...\n    omniform media <extract-audio|probe> ...\n    omniform metadata <inspect|strip> ...\n    omniform font <FONT_FILE>\n    omniform filter-csv <INPUT.csv> <OUTPUT.csv> <NEEDLE>\n    omniform plugin validate <MANIFEST_JSON>\n    omniform ai check <MODEL_ARTIFACT_PATH>\n    omniform bench\n    omniform hash <FILE>...\n    omniform graph <FROM> [<TO>]\n    omniform workflow <WORKFLOW_JSON>\n    omniform jobs [retry <ID>|clear] [--dir <STATE_DIR>]\n    omniform doctor\n    omniform --version\n    omniform --help"
+        "OMNIFORM {VERSION}\n\nUSAGE:\n    omniform inspect <FILE>...\n    omniform convert <INPUT> <OUTPUT> [--force] [--compact] [--auto-rename]\n    omniform batch <FILE>... --to <EXT> [--outdir <DIR>] [--force]\n    omniform watch <DIR> --to <EXT> [--outdir <DIR>] [--once]\n    omniform presets\n    omniform dedupe <INPUT> <OUTPUT> [--force]\n    omniform copy <INPUT> <OUTPUT> [--backup]\n    omniform edit <image|media|pdf> ...\n    omniform archive <create|list|extract> ...\n    omniform duplicates <FILE_OR_DIR>...\n    omniform pdf <check|merge|compress|encrypt|decrypt> ...\n    omniform media <extract-audio|probe> ...\n    omniform metadata <inspect|strip> ...\n    omniform font <FONT_FILE>\n    omniform filter-csv <INPUT.csv> <OUTPUT.csv> <NEEDLE>\n    omniform plugin validate <MANIFEST_JSON>\n    omniform ai check <MODEL_ARTIFACT_PATH>\n    omniform bench\n    omniform hash <FILE>...\n    omniform graph <FROM> [<TO>]\n    omniform workflow <WORKFLOW_JSON>\n    omniform jobs [retry <ID>|clear] [--dir <STATE_DIR>]\n    omniform doctor [--fix]\n    omniform setup [--check] [--dry-run] [--yes]\n    omniform --version\n    omniform --help"
     );
 }
 
@@ -2081,5 +2345,34 @@ mod tests {
         assert_eq!(reloaded[0].state, omniform_core::JobState::Queued);
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn setup_checks_missing_dependencies_and_builds_package_manager_commands() {
+        assert_eq!(
+            PackageManager::AptGet.package_for("exiftool"),
+            Some("libimage-exiftool-perl")
+        );
+        assert_eq!(
+            PackageManager::Brew.package_for("exiftool"),
+            Some("exiftool")
+        );
+        assert_eq!(
+            PackageManager::Winget.package_for("ffmpeg"),
+            Some("Gyan.FFmpeg")
+        );
+        let apt_cmds = PackageManager::AptGet.build_install_commands(&["ffmpeg", "qpdf"]);
+        assert_eq!(
+            apt_cmds,
+            vec![vec!["sudo", "apt-get", "install", "-y", "ffmpeg", "qpdf"]]
+        );
+        let winget_cmds =
+            PackageManager::Winget.build_install_commands(&["Gyan.FFmpeg", "QPDF.QPDF"]);
+        assert_eq!(winget_cmds.len(), 2);
+        assert_eq!(setup_cmd(vec!["--dry-run".into()]), ExitCode::SUCCESS);
+        assert_eq!(
+            doctor_cmd(vec!["--fix".into(), "--check".into()]),
+            ExitCode::SUCCESS
+        );
     }
 }
