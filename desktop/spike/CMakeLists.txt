@@ -3,7 +3,7 @@ project(OmniformDesktop LANGUAGES CXX)
 include(CTest)
 find_package(Qt6 REQUIRED COMPONENTS Quick QuickControls2)
 qt_standard_project_setup()
-qt_add_executable(omniform-spike main.cpp)
+qt_add_executable(omniform-spike main.cpp JobController.cpp JobController.h)
 qt_add_resources(omniform-spike "qml" PREFIX "/" FILES Main.qml)
 target_link_libraries(omniform-spike PRIVATE Qt6::Quick Qt6::QuickControls2)
 
@@ -21,5 +21,15 @@ if(BUILD_TESTING)
     set_tests_properties(omniform-desktop-qml-smoke PROPERTIES
         TIMEOUT 20
         LABELS "desktop;qml;smoke"
+    )
+    add_test(
+        NAME omniform-desktop-qprocess-arguments-smoke
+        COMMAND $<TARGET_FILE:omniform-desktop-smoke-core>
+            inspect
+            "${CMAKE_CURRENT_SOURCE_DIR}/fixture with spaces.txt"
+            "${CMAKE_CURRENT_SOURCE_DIR}/second-fixture.bin"
+    )
+    set_tests_properties(omniform-desktop-qprocess-arguments-smoke PROPERTIES
+        LABELS "desktop;qprocess;smoke"
     )
 endif()
