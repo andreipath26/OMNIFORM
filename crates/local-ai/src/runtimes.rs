@@ -64,3 +64,72 @@ pub fn ensure_runtime_available(format: ModelFormat) -> Result<RuntimeStatus, Lo
         Err(LocalAiError::RuntimeUnavailable(status.detail))
     }
 }
+
+/// Capability-gated whisper.cpp transcription adapter.
+/// Fails with `RuntimeUnavailable` if `whisper-cli` / `whisper` is not installed.
+pub fn run_whisper_cpp(
+    model_path: &std::path::Path,
+    audio_input: &std::path::Path,
+) -> Result<String, LocalAiError> {
+    ensure_runtime_available(ModelFormat::Other)?;
+    for bin in ["whisper-cli", "whisper"] {
+        if let Ok(out) = Command::new(bin)
+            .args([
+                "-m",
+                &model_path.to_string_lossy(),
+                "-f",
+                &audio_input.to_string_lossy(),
+                "--no-prints",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+            }
+            return Err(LocalAiError::Io(
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ));
+        }
+    }
+    Err(LocalAiError::RuntimeUnavailable(
+        "whisper.cpp binary not found on PATH".into(),
+    ))
+}
+
+/// Capability-gated llama.cpp action-plan generation adapter.
+/// Validates any returned JSON through `ActionPlan::from_json` and `validate`.
+pub fn run_llama_cpp_plan(
+    model_path: &std::path::Path,
+    prompt: &str,
+    approved_root: Option<&std::path::Path>,
+) -> Result<crate::plan::ActionPlan, LocalAiError> {
+    ensure_runtime_available(ModelFormat::Gguf)?;
+    for bin in ["llama-cli", "main"] {
+        if let Ok(out) = Command::new(bin)
+            .args([
+                "-m",
+                &model_path.to_string_lossy(),
+                "-p",
+                prompt,
+                "-n",
+                "256",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                let plan = crate::plan::ActionPlan::from_json(&raw)
+                    .map_err(|e| LocalAiError::Io(e.to_string()))?;
+                plan.validate(approved_root, false)
+                    .map_err(|e| LocalAiError::Io(e.to_string()))?;
+                return Ok(plan);
+            }
+            return Err(LocalAiError::Io(
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ));
+        }
+    }
+    Err(LocalAiError::RuntimeUnavailable(
+        "llama.cpp binary not found on PATH".into(),
+    ))
+}

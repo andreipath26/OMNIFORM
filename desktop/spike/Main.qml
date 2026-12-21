@@ -252,6 +252,52 @@ Window {
                         Accessible.name: "Check local provider availability"
                     }
                     Button {
+                        text: "AI"
+                        onClicked: aiDialog.open()
+                        Accessible.name: "Open local AI models and remote provider settings"
+                    }
+                    Popup {
+                        id: aiDialog
+                        modal: true
+                        focus: true
+                        width: 520
+                        height: 360
+                        anchors.centerIn: Overlay.overlay
+                        property string modelsText: ""
+                        property string providersText: ""
+                        property string runtimesText: ""
+                        onOpened: {
+                            modelsText = jobController.aiModelsSummary()
+                            providersText = jobController.aiProvidersSummary()
+                            runtimesText = jobController.aiRuntimesSummary()
+                        }
+                        background: Rectangle { color: "#1b2430"; border.color: "#435266"; radius: 12 }
+                        ColumnLayout {
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            spacing: 8
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Label { text: "Local AI & User-Owned Providers (Offline-First)"; color: "white"; font.bold: true; Layout.fillWidth: true }
+                                Button { text: "Refresh"; onClicked: aiDialog.opened() }
+                                Button { text: "Close"; onClicked: aiDialog.close() }
+                            }
+                            ScrollView {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                TextArea {
+                                    readOnly: true
+                                    color: "#dbe4ed"
+                                    background: Rectangle { color: "#131a23"; radius: 6 }
+                                    font.pixelSize: 10
+                                    text: "RUNTIMES:\n" + (aiDialog.runtimesText || "(unavailable)") +
+                                          "\n\nPROVIDERS:\n" + (aiDialog.providersText || "(none configured)") +
+                                          "\n\nLOCAL CATALOG:\n" + (aiDialog.modelsText || "(unavailable)")
+                                }
+                            }
+                        }
+                    }
+                    Button {
                         text: "Clear"
                         visible: filesModel.count > 0
                         onClicked: { filesModel.clear(); shell.refreshTargets(); shell.statusMessage = "Selection cleared" }

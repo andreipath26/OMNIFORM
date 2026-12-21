@@ -1824,30 +1824,34 @@ fn ai_cmd(args: Vec<String>) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 "test" => {
-                    if !cfg.enabled || !cfg.network_permitted {
-                        eprintln!(
-                            "provider '{}' network access is disabled; enable explicit network consent first",
-                            cfg.provider_id
-                        );
-                        return ExitCode::from(1);
-                    }
-                    match NativeCredentialStore.exists(&cfg.credential_ref) {
-                        Ok(true) => {
-                            println!(
-                                "provider '{}' ready (endpoint={}, model={}, credential=present)",
-                                cfg.provider_id, cfg.endpoint, cfg.model_id
-                            );
+                    use omniform_local_ai::providers::{
+                        probe_remote_endpoint, ConsentLedger, ConsentPrompt,
+                    };
+                    let prompt = ConsentPrompt {
+                        provider_id: cfg.provider_id.clone(),
+                        model_id: cfg.model_id.clone(),
+                        endpoint: cfg.endpoint.clone(),
+                        locality: cfg.locality,
+                        possible_cost: if matches!(
+                            cfg.locality,
+                            omniform_local_ai::providers::Locality::Local
+                        ) {
+                            "local (no API fee)".into()
+                        } else {
+                            "metered by user API key".into()
+                        },
+                        data_summary: "models endpoint metadata probe only (no file upload)".into(),
+                        network_permitted: cfg.network_permitted,
+                    };
+                    println!("{}", prompt.format_summary());
+                    let ledger = ConsentLedger::default();
+                    match probe_remote_endpoint(&cfg, &NativeCredentialStore, &ledger, true) {
+                        Ok(msg) => {
+                            println!("provider '{}' {msg}", cfg.provider_id);
                             ExitCode::SUCCESS
                         }
-                        Ok(false) => {
-                            eprintln!(
-                                "provider '{}' missing credential in OS keyring",
-                                cfg.provider_id
-                            );
-                            ExitCode::from(1)
-                        }
                         Err(err) => {
-                            eprintln!("credential check failed: {err}");
+                            eprintln!("provider '{}' test failed: {err}", cfg.provider_id);
                             ExitCode::from(1)
                         }
                     }

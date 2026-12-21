@@ -219,6 +219,7 @@ impl ProviderStore {
 
 pub trait CredentialBackend {
     fn store(&self, reference: &str, secret: &str) -> Result<(), ProviderConfigError>;
+    fn retrieve(&self, reference: &str) -> Result<String, ProviderConfigError>;
     fn exists(&self, reference: &str) -> Result<bool, ProviderConfigError>;
     fn delete(&self, reference: &str) -> Result<(), ProviderConfigError>;
 }
@@ -374,6 +375,55 @@ impl CredentialBackend for NativeCredentialStore {
         }
     }
 
+    fn retrieve(&self, reference: &str) -> Result<String, ProviderConfigError> {
+        #[cfg(target_os = "linux")]
+        {
+            let out = Command::new("secret-tool")
+                .args(["lookup", "omniform-ref", reference])
+                .stdin(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| {
+                    ProviderConfigError::CredentialUnavailable(format!(
+                        "secret-tool (libsecret) unavailable: {e}"
+                    ))
+                })?;
+            if out.status.success() {
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            } else {
+                Err(ProviderConfigError::NotFound(reference.to_string()))
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let out = Command::new("security")
+                .args([
+                    "find-generic-password",
+                    "-w",
+                    "-a",
+                    reference,
+                    "-s",
+                    "omniform-ai",
+                ])
+                .stdin(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| ProviderConfigError::CredentialUnavailable(e.to_string()))?;
+            if out.status.success() {
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            } else {
+                Err(ProviderConfigError::NotFound(reference.to_string()))
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = reference;
+            Err(ProviderConfigError::CredentialUnavailable(
+                "non-interactive secret retrieval not supported on this backend".into(),
+            ))
+        }
+    }
+
     fn delete(&self, reference: &str) -> Result<(), ProviderConfigError> {
         #[cfg(target_os = "linux")]
         {
@@ -461,6 +511,15 @@ impl CredentialBackend for InMemoryCredentialStore {
         Ok(())
     }
 
+    fn retrieve(&self, reference: &str) -> Result<String, ProviderConfigError> {
+        self.entries
+            .lock()
+            .expect("lock")
+            .get(reference)
+            .cloned()
+            .ok_or_else(|| ProviderConfigError::NotFound(reference.to_string()))
+    }
+
     fn exists(&self, reference: &str) -> Result<bool, ProviderConfigError> {
         Ok(self.entries.lock().expect("lock").contains_key(reference))
     }
@@ -468,6 +527,78 @@ impl CredentialBackend for InMemoryCredentialStore {
     fn delete(&self, reference: &str) -> Result<(), ProviderConfigError> {
         self.entries.lock().expect("lock").remove(reference);
         Ok(())
+    }
+}
+
+/// Probe a configured AI provider endpoint using `curl -K -` so auth headers
+/// are passed over stdin and never appear in process arguments, disk, or logs.
+pub fn probe_remote_endpoint(
+    cfg: &RemoteProviderConfig,
+    backend: &dyn CredentialBackend,
+    ledger: &ConsentLedger,
+    one_time_consent: bool,
+) -> Result<String, ProviderConfigError> {
+    cfg.validate()?;
+    if !ledger.is_permitted(cfg, one_time_consent) {
+        return Err(ProviderConfigError::NetworkDenied(cfg.provider_id.clone()));
+    }
+    let secret = if matches!(cfg.locality, Locality::Local) {
+        backend.retrieve(&cfg.credential_ref).ok()
+    } else {
+        Some(backend.retrieve(&cfg.credential_ref)?)
+    };
+    let probe_url = match cfg.api_type {
+        ApiCompatibility::Ollama => format!("{}/api/tags", cfg.endpoint.trim_end_matches('/')),
+        ApiCompatibility::Anthropic => format!("{}/v1/models", cfg.endpoint.trim_end_matches('/')),
+        _ => format!("{}/models", cfg.endpoint.trim_end_matches('/')),
+    };
+
+    let mut curl_cfg = format!("url = \"{}\"\n", esc(&probe_url));
+    if let Some(ref key) = secret {
+        match cfg.api_type {
+            ApiCompatibility::Anthropic => {
+                curl_cfg.push_str(&format!("header = \"x-api-key: {}\"\n", esc(key)));
+            }
+            _ => {
+                curl_cfg.push_str(&format!(
+                    "header = \"Authorization: Bearer {}\"\n",
+                    esc(key)
+                ));
+            }
+        }
+    }
+
+    let mut child = Command::new("curl")
+        .args(["-sS", "--fail-with-body", "--max-time", "10", "-K", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ProviderConfigError::Io(format!("curl unavailable: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(curl_cfg.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| ProviderConfigError::Io(e.to_string()))?;
+    let secret_slice: Vec<&str> = secret.iter().map(String::as_str).collect();
+    let stdout = redact_secrets(&String::from_utf8_lossy(&out.stdout), &secret_slice);
+    let stderr = redact_secrets(&String::from_utf8_lossy(&out.stderr), &secret_slice);
+    if out.status.success() {
+        Ok(format!(
+            "connected to {} ({} bytes)",
+            cfg.endpoint,
+            stdout.len()
+        ))
+    } else {
+        Err(ProviderConfigError::Io(format!(
+            "endpoint probe failed: {}",
+            if stderr.trim().is_empty() {
+                stdout.trim().to_string()
+            } else {
+                stderr.trim().to_string()
+            }
+        )))
     }
 }
 

@@ -229,6 +229,10 @@ fn remote_provider_store_never_persists_secrets_and_enforces_consent() {
     };
     assert!(prompt.format_summary().contains("remote"));
 
+    let err = omniform_local_ai::providers::probe_remote_endpoint(&net_cfg, &creds, &ledger, false)
+        .unwrap_err();
+    assert_eq!(err, ProviderConfigError::NetworkDenied("my-openai".into()));
+
     creds.delete(&cred_ref).unwrap();
     assert!(!creds.exists(&cred_ref).unwrap());
     let _ = fs::remove_dir_all(dir);
