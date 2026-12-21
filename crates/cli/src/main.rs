@@ -617,10 +617,9 @@ fn execute_single_hop(
             let xml = format_xml(&text).map_err(|e| e.to_string())?;
             atomic_write(output, xml.as_bytes()).map_err(|e| e.to_string())
         }
-        ("csv", "tsv") => {
-            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
-            atomic_write(output, csv_to_tsv(&text).as_bytes()).map_err(|e| e.to_string())
-        }
+        ("csv", "tsv") => omniform_core::data::stream_csv_to_tsv(input, output)
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
         ("tsv", "csv") => {
             let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
             atomic_write(output, tsv_to_csv(&text).as_bytes()).map_err(|e| e.to_string())
@@ -1423,11 +1422,83 @@ fn edit_cmd(args: Vec<String>) -> ExitCode {
     }
 }
 
+fn archive_compressor(path: &Path) -> Option<&'static str> {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        Some("gzip")
+    } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
+        Some("bzip2")
+    } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+        Some("xz")
+    } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
+        Some("zstd")
+    } else {
+        None
+    }
+}
+
+fn decompress_to_temp_tar(archive: &Path, tool: &str) -> Result<PathBuf, String> {
+    let tmp_tar = env::temp_dir().join(format!(
+        "omniform-arc-{}-{}.tar",
+        std::process::id(),
+        archive
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("archive")
+    ));
+    let out = std::process::Command::new(tool)
+        .arg("-dc")
+        .arg(archive)
+        .output()
+        .map_err(|e| format!("{tool} unavailable: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{tool} decompression failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    atomic_write(&tmp_tar, &out.stdout).map_err(|e| e.to_string())?;
+    Ok(tmp_tar)
+}
+
+fn compress_temp_tar(tmp_tar: &Path, out_archive: &Path, tool: &str) -> Result<(), String> {
+    let out = std::process::Command::new(tool)
+        .arg("-c")
+        .arg(tmp_tar)
+        .output()
+        .map_err(|e| format!("{tool} unavailable: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{tool} compression failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    atomic_write(out_archive, &out.stdout).map_err(|e| e.to_string())
+}
+
 fn archive_cmd(args: Vec<String>) -> ExitCode {
     match args.first().map(String::as_str) {
         Some("create") if args.len() >= 3 => {
             let out = Path::new(&args[1]);
             let inputs: Vec<PathBuf> = args[2..].iter().map(PathBuf::from).collect();
+            if let Some(tool) = archive_compressor(out) {
+                let tmp_tar =
+                    env::temp_dir().join(format!("omniform-crt-{}.tar", std::process::id()));
+                let res = create_tar(&tmp_tar, &inputs)
+                    .map_err(|e| e.to_string())
+                    .and_then(|n| compress_temp_tar(&tmp_tar, out, tool).map(|()| n));
+                let _ = fs::remove_file(&tmp_tar);
+                return match res {
+                    Ok(n) => {
+                        println!("archived {n} file(s) -> {}", out.display());
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("archive create failed: {err}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
             let ext = out
                 .extension()
                 .and_then(|e| e.to_str())
@@ -1438,7 +1509,7 @@ fn archive_cmd(args: Vec<String>) -> ExitCode {
                 "zip" => create_zip(out, &inputs),
                 _ => {
                     eprintln!(
-                        "unsupported archive format (use .tar or .zip): {}",
+                        "unsupported archive format (use .tar, .zip, .tar.gz, .tar.bz2, .tar.xz, .tar.zst): {}",
                         out.display()
                     );
                     return ExitCode::from(2);
@@ -1457,6 +1528,28 @@ fn archive_cmd(args: Vec<String>) -> ExitCode {
         }
         Some("list") if args.len() == 2 => {
             let archive = Path::new(&args[1]);
+            if let Some(tool) = archive_compressor(archive) {
+                let res = decompress_to_temp_tar(archive, tool).and_then(|tmp| {
+                    let entries = list_tar(&tmp).map_err(|e| e.to_string());
+                    let _ = fs::remove_file(&tmp);
+                    entries
+                });
+                return match res {
+                    Ok(entries) => {
+                        for e in entries {
+                            println!(
+                                "{:?}\t{} bytes\tsafe={}\t{}",
+                                e.kind, e.size, e.safe, e.name
+                            );
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("archive list failed: {err}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
             let ext = archive
                 .extension()
                 .and_then(|e| e.to_str())
@@ -1489,6 +1582,24 @@ fn archive_cmd(args: Vec<String>) -> ExitCode {
         Some("extract") if args.len() == 3 => {
             let archive = Path::new(&args[1]);
             let dest = Path::new(&args[2]);
+            if let Some(tool) = archive_compressor(archive) {
+                let res = decompress_to_temp_tar(archive, tool).and_then(|tmp| {
+                    let files = extract_tar(&tmp, dest, DEFAULT_MAX_EXTRACT_BYTES)
+                        .map_err(|e| e.to_string());
+                    let _ = fs::remove_file(&tmp);
+                    files
+                });
+                return match res {
+                    Ok(files) => {
+                        println!("extracted {} file(s) -> {}", files.len(), dest.display());
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("archive extract failed: {err}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
             let ext = archive
                 .extension()
                 .and_then(|e| e.to_str())
@@ -1513,8 +1624,79 @@ fn archive_cmd(args: Vec<String>) -> ExitCode {
                 }
             }
         }
+        Some("add") if args.len() >= 3 => {
+            let archive = Path::new(&args[1]);
+            let staging = env::temp_dir().join(format!("omniform-arc-add-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&staging);
+            let res = extract_tar(archive, &staging, DEFAULT_MAX_EXTRACT_BYTES).and_then(
+                |mut existing| {
+                    for raw in &args[2..] {
+                        let p = PathBuf::from(raw);
+                        if !p.is_file() {
+                            return Err(omniform_core::CoreError::InvalidInput(format!(
+                                "not a file: {}",
+                                p.display()
+                            )));
+                        }
+                        existing.push(p);
+                    }
+                    let parent = archive.parent().unwrap_or_else(|| Path::new("."));
+                    let tmp_out =
+                        parent.join(format!(".omniform-arc-new-{}.tar", std::process::id()));
+                    let _ = fs::remove_file(&tmp_out);
+                    let n = create_tar(&tmp_out, &existing)?;
+                    fs::rename(&tmp_out, archive)?;
+                    Ok(n)
+                },
+            );
+            let _ = fs::remove_dir_all(&staging);
+            match res {
+                Ok(n) => {
+                    println!("rewrote archive {} ({n} member(s))", archive.display());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("archive add failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("remove") if args.len() == 3 => {
+            let archive = Path::new(&args[1]);
+            let target = &args[2];
+            let staging = env::temp_dir().join(format!("omniform-arc-rm-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&staging);
+            let res =
+                extract_tar(archive, &staging, DEFAULT_MAX_EXTRACT_BYTES).and_then(|existing| {
+                    let kept: Vec<PathBuf> = existing
+                        .into_iter()
+                        .filter(|p| p.file_name().and_then(|n| n.to_str()) != Some(target.as_str()))
+                        .collect();
+                    let parent = archive.parent().unwrap_or_else(|| Path::new("."));
+                    let tmp_out =
+                        parent.join(format!(".omniform-arc-rm-{}.tar", std::process::id()));
+                    let _ = fs::remove_file(&tmp_out);
+                    let n = create_tar(&tmp_out, &kept)?;
+                    fs::rename(&tmp_out, archive)?;
+                    Ok(n)
+                });
+            let _ = fs::remove_dir_all(&staging);
+            match res {
+                Ok(n) => {
+                    println!(
+                        "removed '{target}' from {} ({n} member(s) left)",
+                        archive.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("archive remove failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: omniform archive <create <OUT.(tar|zip)> <FILE>... | list <ARCHIVE> | extract <ARCHIVE> <DIR>>");
+            eprintln!("usage: omniform archive <create <OUT.(tar|zip|tar.gz|tar.bz2|tar.xz|tar.zst)> <FILE>... | list <ARCHIVE> | extract <ARCHIVE> <DIR> | add <ARCHIVE.tar> <FILE>... | remove <ARCHIVE.tar> <MEMBER>>");
             ExitCode::from(2)
         }
     }
@@ -1750,9 +1932,16 @@ fn metadata_cmd(args: Vec<String>) -> ExitCode {
     }
 }
 
+fn default_plugins_dir() -> PathBuf {
+    env::var_os("OMNIFORM_PLUGINS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env::temp_dir().join("omniform-plugins"))
+}
+
 fn plugin_cmd(args: Vec<String>) -> ExitCode {
-    match args.as_slice() {
-        [sub, path] if sub == "validate" => {
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        ["validate", path] => {
             let raw = match fs::read_to_string(path) {
                 Ok(s) => s,
                 Err(err) => {
@@ -1776,8 +1965,115 @@ fn plugin_cmd(args: Vec<String>) -> ExitCode {
                 }
             }
         }
+        ["install", path, rest @ ..] => {
+            let dir = match rest {
+                ["--dir", d] => PathBuf::from(d),
+                [] => default_plugins_dir(),
+                _ => {
+                    eprintln!("usage: omniform plugin install <MANIFEST_JSON> [--dir <DIR>]");
+                    return ExitCode::from(2);
+                }
+            };
+            let raw = match fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("failed to read plugin manifest: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let manifest = match PluginManifest::from_json(&raw) {
+                Ok(m) => m,
+                Err(err) => {
+                    eprintln!("invalid plugin manifest: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            if manifest.api_version != "1" {
+                eprintln!(
+                    "incompatible plugin api_version '{}' (expected '1')",
+                    manifest.api_version
+                );
+                return ExitCode::from(1);
+            }
+            let dest_dir = dir.join(&manifest.id);
+            if let Err(err) = fs::create_dir_all(&dest_dir) {
+                eprintln!("failed to create plugin directory: {err}");
+                return ExitCode::from(1);
+            }
+            let dest_file = dest_dir.join("manifest.json");
+            if let Err(err) = atomic_write(&dest_file, manifest.to_json().as_bytes()) {
+                eprintln!("failed to install plugin manifest: {err}");
+                return ExitCode::from(1);
+            }
+            println!(
+                "installed plugin {} v{} -> {}",
+                manifest.id,
+                manifest.version,
+                dest_file.display()
+            );
+            ExitCode::SUCCESS
+        }
+        ["list", rest @ ..] => {
+            let dir = match rest {
+                ["--dir", d] => PathBuf::from(d),
+                [] => default_plugins_dir(),
+                _ => {
+                    eprintln!("usage: omniform plugin list [--dir <DIR>]");
+                    return ExitCode::from(2);
+                }
+            };
+            let Ok(entries) = fs::read_dir(&dir) else {
+                println!("no plugins installed in {}", dir.display());
+                return ExitCode::SUCCESS;
+            };
+            let mut count = 0usize;
+            for entry in entries.flatten() {
+                let manifest_path = entry.path().join("manifest.json");
+                if let Ok(raw) = fs::read_to_string(&manifest_path) {
+                    if let Ok(m) = PluginManifest::from_json(&raw) {
+                        println!(
+                            "{}  v{}  api={}  perms={}",
+                            m.id,
+                            m.version,
+                            m.api_version,
+                            m.permissions.len()
+                        );
+                        count += 1;
+                    }
+                }
+            }
+            if count == 0 {
+                println!("no plugins installed in {}", dir.display());
+            }
+            ExitCode::SUCCESS
+        }
+        ["remove", id, rest @ ..] => {
+            let dir = match rest {
+                ["--dir", d] => PathBuf::from(d),
+                [] => default_plugins_dir(),
+                _ => {
+                    eprintln!("usage: omniform plugin remove <PLUGIN_ID> [--dir <DIR>]");
+                    return ExitCode::from(2);
+                }
+            };
+            let target = dir.join(id);
+            if !target.exists() {
+                eprintln!("plugin not installed: {id}");
+                return ExitCode::from(1);
+            }
+            match fs::remove_dir_all(&target) {
+                Ok(()) => {
+                    println!("removed plugin {id}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("failed to remove plugin {id}: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: omniform plugin validate <MANIFEST_JSON>");
+            eprintln!("usage: omniform plugin <validate <JSON> | install <JSON> [--dir <DIR>] | list [--dir <DIR>] | remove <ID> [--dir <DIR>]>");
             ExitCode::from(2)
         }
     }
@@ -2374,5 +2670,157 @@ mod tests {
             doctor_cmd(vec!["--fix".into(), "--check".into()]),
             ExitCode::SUCCESS
         );
+    }
+
+    #[test]
+    fn compressed_archives_and_tar_rewriting_work() {
+        let dir = env::temp_dir().join(format!("omniform-arc-ext-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, b"alpha").unwrap();
+        fs::write(&b, b"beta").unwrap();
+
+        let tar_path = dir.join("bundle.tar");
+        assert_eq!(
+            archive_cmd(vec![
+                "create".into(),
+                tar_path.display().to_string(),
+                a.display().to_string()
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            archive_cmd(vec![
+                "add".into(),
+                tar_path.display().to_string(),
+                b.display().to_string()
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(list_tar(&tar_path).unwrap().len(), 2);
+        assert_eq!(
+            archive_cmd(vec![
+                "remove".into(),
+                tar_path.display().to_string(),
+                "a.txt".into()
+            ]),
+            ExitCode::SUCCESS
+        );
+        let remaining = list_tar(&tar_path).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].name, "b.txt");
+
+        if std::process::Command::new("gzip")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            let tgz = dir.join("bundle.tar.gz");
+            let out_dir = dir.join("out_tgz");
+            assert_eq!(
+                archive_cmd(vec![
+                    "create".into(),
+                    tgz.display().to_string(),
+                    a.display().to_string()
+                ]),
+                ExitCode::SUCCESS
+            );
+            assert_eq!(
+                archive_cmd(vec!["list".into(), tgz.display().to_string()]),
+                ExitCode::SUCCESS
+            );
+            assert_eq!(
+                archive_cmd(vec![
+                    "extract".into(),
+                    tgz.display().to_string(),
+                    out_dir.display().to_string()
+                ]),
+                ExitCode::SUCCESS
+            );
+            assert_eq!(fs::read(out_dir.join("a.txt")).unwrap(), b"alpha");
+        }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plugin_install_list_and_remove_lifecycle() {
+        let dir = env::temp_dir().join(format!("omniform-plug-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest_path = dir.join("plugin.json");
+        let plugins_dir = dir.join("installed");
+        fs::write(
+            &manifest_path,
+            r#"{"id":"demo.plugin","name":"Demo","version":"1.0.0","api_version":"1","entrypoint":"run.wasm","permissions":["read_files"]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            plugin_cmd(vec![
+                "install".into(),
+                manifest_path.display().to_string(),
+                "--dir".into(),
+                plugins_dir.display().to_string(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert!(plugins_dir
+            .join("demo.plugin")
+            .join("manifest.json")
+            .is_file());
+        assert_eq!(
+            plugin_cmd(vec![
+                "list".into(),
+                "--dir".into(),
+                plugins_dir.display().to_string()
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            plugin_cmd(vec![
+                "remove".into(),
+                "demo.plugin".into(),
+                "--dir".into(),
+                plugins_dir.display().to_string(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert!(!plugins_dir.join("demo.plugin").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_subprocess_job_recovers_and_retries() {
+        let dir = env::temp_dir().join(format!("omniform-crash-rec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = JobStore::new(&dir).unwrap();
+        let mut job = Job::new("convert", vec![dir.join("a.png")], Some(dir.join("a.webp")));
+        job.start();
+        store.save(&job).unwrap();
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(store.recover_interrupted().unwrap(), 1);
+        assert_eq!(
+            list_jobs(vec![
+                "retry".into(),
+                job.id.clone(),
+                "--dir".into(),
+                dir.display().to_string(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        let jobs = store.load_all().unwrap();
+        assert_eq!(jobs[0].state, omniform_core::JobState::Queued);
+        let _ = fs::remove_dir_all(dir);
     }
 }
