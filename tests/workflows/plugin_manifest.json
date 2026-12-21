@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "id": "org.example.omniform-demo",
+  "name": "Demo provider",
+  "version": "0.1.0",
+  "entrypoint": "demo.wasm",
+  "permissions": ["file_read"]
+}
