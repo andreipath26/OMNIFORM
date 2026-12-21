@@ -8,7 +8,10 @@ use omniform_core::data::{
 use omniform_core::graph::{ConversionEdge, ConversionGraph};
 use omniform_core::store::JobStore;
 use omniform_core::{atomic_write, inspect_file, Job, VERSION};
-use omniform_editors::{EditorOperation, JobPlan, OverwritePolicy};
+use omniform_editors::{
+    validate_permanent_redaction, EditorOperation, JobPlan, OverwritePolicy, PageBounds,
+    PermanentRedactionRequest, RedactionRect, RedactionTarget,
+};
 use omniform_local_ai::{
     LocalArtifactChecker, ModelAvailability, ModelCapability, ModelFormat, ModelManifest,
     OfflinePolicy, ResourceLimits, Task,
@@ -16,9 +19,10 @@ use omniform_local_ai::{
 use omniform_providers::{
     exiftool, exiftool_inspect, exiftool_strip_metadata, ffmpeg, ffmpeg_extract_audio,
     ffmpeg_normalize, ffmpeg_probe, ffmpeg_transcode, ffmpeg_trim, imagemagick,
-    imagemagick_compress, imagemagick_convert, imagemagick_crop, imagemagick_resize,
-    imagemagick_rotate, libreoffice, libreoffice_document_to_pdf, pandoc, pandoc_convert, qpdf,
-    qpdf_check, qpdf_extract_pages, qpdf_merge, qpdf_rotate, Provider, SystemCommandRunner,
+    imagemagick_compress, imagemagick_convert, imagemagick_crop, imagemagick_redact_flattened,
+    imagemagick_resize, imagemagick_rotate, libreoffice, libreoffice_document_to_pdf, pandoc,
+    pandoc_convert, qpdf, qpdf_check, qpdf_extract_pages, qpdf_merge, qpdf_rotate, Provider,
+    SystemCommandRunner,
 };
 use omniform_workflows::{
     execute as execute_workflow, CancellationToken, PluginManifest, Step, StepExecutor, Workflow,
@@ -870,8 +874,58 @@ fn edit_cmd(args: Vec<String>) -> ExitCode {
                 }
             }
         }
+        ["pdf", "redact", input, output, page, x, y, w, h, confirm] if *confirm == "--confirm" => {
+            let (Ok(page), Ok(x), Ok(y), Ok(w), Ok(h)) = (
+                page.parse::<u32>(),
+                x.parse::<f64>(),
+                y.parse::<f64>(),
+                w.parse::<f64>(),
+                h.parse::<f64>(),
+            ) else {
+                eprintln!("invalid redaction geometry (expected numeric page x y w h)");
+                return ExitCode::from(2);
+            };
+            let req = PermanentRedactionRequest {
+                targets: vec![RedactionTarget {
+                    page,
+                    bounds: PageBounds {
+                        width: 612.0_f64.max(x + w),
+                        height: 792.0_f64.max(y + h),
+                    },
+                    rect: RedactionRect {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                    },
+                }],
+                confirmed: true,
+                flattened_output: true,
+                allow_annotation_only: false,
+            };
+            if let Err(err) = validate_permanent_redaction(&req) {
+                eprintln!("redaction policy rejected request: {err}");
+                return ExitCode::from(1);
+            }
+            let p = resolve_imagemagick();
+            match imagemagick_redact_flattened(
+                input, output, x as f32, y as f32, w as f32, h as f32,
+            )
+            .map_err(|e| e.to_string())
+            .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("permanently redacted {input} -> {output} (page {page})");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("edit pdf redact failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: omniform edit <image <resize|crop|rotate|compress> ... | media <trim|normalize> ... | pdf <rotate|extract-pages> ...>");
+            eprintln!("usage: omniform edit <image <resize|crop|rotate|compress> ... | media <trim|normalize> ... | pdf <rotate|extract-pages|redact> ...>");
             ExitCode::from(2)
         }
     }
@@ -1460,6 +1514,53 @@ mod tests {
             assert!(fs::metadata(&docx).unwrap().len() > 100);
         }
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cli_watch_once_converts_and_skips_existing() {
+        let dir = env::temp_dir().join(format!("omniform-watch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let outdir = dir.join("out");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("one.csv"), "a,b\n1,2\n").unwrap();
+
+        let first = watch_once(&dir, "tsv", &outdir).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            fs::read_to_string(outdir.join("one.tsv")).unwrap(),
+            "a\tb\n1\t2"
+        );
+
+        let second = watch_once(&dir, "tsv", &outdir).unwrap();
+        assert!(second.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cli_live_imagemagick_edit_works() {
+        let im = resolve_imagemagick();
+        if !im.discover().available {
+            return;
+        }
+        let dir = env::temp_dir().join(format!("omniform-im-edit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ppm = dir.join("in.ppm");
+        let resized = dir.join("out.png");
+        fs::write(
+            &ppm,
+            b"P6\n4 4\n255\n\
+            \xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\
+            \x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\
+            \x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\
+            \xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
+        )
+        .unwrap();
+
+        let inv = imagemagick_resize(&ppm, &resized, "8x8").unwrap();
+        im.execute(&inv).unwrap();
+        assert_eq!(inspect_file(&resized).unwrap().mime, "image/png");
         let _ = fs::remove_dir_all(dir);
     }
 }

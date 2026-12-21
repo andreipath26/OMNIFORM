@@ -13,11 +13,14 @@ bool JobController::operationSupported(const QString &operation) const {
            || operation == QLatin1String("Extract")
            || operation == QLatin1String("Resize")
            || operation == QLatin1String("Crop")
-           || operation == QLatin1String("Merge");
+           || operation == QLatin1String("Merge")
+           || operation == QLatin1String("Redact");
 }
 
 QString JobController::operationProvider(const QString &operation) const {
-    if (operation == QLatin1String("Resize") || operation == QLatin1String("Crop")) {
+    if (operation == QLatin1String("Resize")
+        || operation == QLatin1String("Crop")
+        || operation == QLatin1String("Redact")) {
         return QStringLiteral("imagemagick (local)");
     }
     if (operation == QLatin1String("Merge")) {
@@ -191,6 +194,12 @@ void JobController::runOperation(const QString &operation, const QStringList &ur
     } else if (operation == QLatin1String("Merge")) {
         const QString first = localPaths.first();
         args << QStringLiteral("pdf") << QStringLiteral("merge") << (first + QStringLiteral(".merged.pdf")) << localPaths;
+    } else if (operation == QLatin1String("Redact")) {
+        const QString first = localPaths.first();
+        args << QStringLiteral("edit") << QStringLiteral("pdf") << QStringLiteral("redact")
+             << first << (first + QStringLiteral(".redacted.pdf"))
+             << QStringLiteral("1") << QStringLiteral("40") << QStringLiteral("40")
+             << QStringLiteral("200") << QStringLiteral("60") << QStringLiteral("--confirm");
     } else {
         args << QStringLiteral("inspect") << localPaths;
     }
