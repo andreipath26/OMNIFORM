@@ -130,7 +130,11 @@ ApplicationWindow {
                 Label { text: shell.notice; opacity: 0.75; Layout.fillWidth: true }
                 Label { text: jobController.error.length > 0 ? jobController.error : "Ready for a desktop job."; color: jobController.error.length > 0 ? "#E05252" : "#20B981"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
                 Item { Layout.fillHeight: true }
-                RowLayout { Button { text: "Open history"; onClicked: shell.activate("History") }; Button { text: "Open workflow builder"; onClicked: shell.activate("Workflows") }; Button { text: "Provider check"; onClicked: { jobController.refreshProviders(); shell.settingsText = jobController.doctorSummary } } }
+                RowLayout {
+                    Button { text: "Open history"; onClicked: shell.activate("History") }
+                    Button { text: "Open workflow builder"; onClicked: shell.activate("Workflows") }
+                    Button { text: "Provider check"; onClicked: { jobController.refreshProviders(); shell.settingsText = jobController.doctorSummary } }
+                }
             } }
         }
     }
@@ -142,7 +146,10 @@ ApplicationWindow {
             ProgressBar { Layout.fillWidth: true; value: jobController.progress / 100 }
             Label { text: jobController.state; opacity: 0.75 }
             Frame { Layout.fillWidth: true; Layout.fillHeight: true; ScrollView { anchors.fill: parent; TextArea { text: jobController.history.join("\n"); readOnly: true } } }
-            RowLayout { Button { text: "Retry last"; onClicked: jobController.retryLastJob() }; Button { text: "Cancel"; onClicked: jobController.cancelJob() } }
+            RowLayout {
+                Button { text: "Retry last"; onClicked: jobController.retryLastJob() }
+                Button { text: "Cancel"; onClicked: jobController.cancelJob() }
+            }
         }
     }
 
@@ -161,6 +168,10 @@ ApplicationWindow {
         property string label: ""
         property string value: ""
         Layout.fillWidth: true
-        ColumnLayout { anchors.fill: parent; anchors.margins: 14; Label { text: parent.parent.value; font.bold: true; font.pixelSize: 20 }; Label { text: parent.parent.label; opacity: 0.65; font.pixelSize: 11 } }
+        ColumnLayout {
+            anchors.fill: parent; anchors.margins: 14
+            Label { text: parent.parent.value; font.bold: true; font.pixelSize: 20 }
+            Label { text: parent.parent.label; opacity: 0.65; font.pixelSize: 11 }
+        }
     }
 }

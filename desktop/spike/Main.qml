@@ -215,11 +215,22 @@ Window {
                                 x: parent.width / 2 + orbit * Math.cos(angle) - width / 2
                                 y: parent.height / 2 + orbit * Math.sin(angle) - height / 2
                                 color: "#19172D"; border.color: modelData.c
-                                Column { anchors.centerIn: parent; spacing: 3; Label { anchors.horizontalCenter: parent.horizontalCenter; text: modelData.icon; color: modelData.c; font.pixelSize: 23 }; Label { anchors.horizontalCenter: parent.horizontalCenter; text: modelData.label; color: shell.ink; font.family: "Geist"; font.pixelSize: 10; font.bold: true } }
+                                Column {
+                                    anchors.centerIn: parent; spacing: 3
+                                    Label { anchors.horizontalCenter: parent.horizontalCenter; text: modelData.icon; color: modelData.c; font.pixelSize: 23 }
+                                    Label { anchors.horizontalCenter: parent.horizontalCenter; text: modelData.label; color: shell.ink; font.family: "Geist"; font.pixelSize: 10; font.bold: true }
+                                }
                                 MouseArea { anchors.fill: parent; onClicked: openView(modelData.view) }
                             }
                         }
-                        Rectangle { anchors.centerIn: parent; width: 178; height: 178; radius: 89; color: "#10111E"; border.color: shell.primaryBright; border.width: 2; Column { anchors.centerIn: parent; spacing: 4; Label { anchors.horizontalCenter: parent.horizontalCenter; text: "OMNIFORM"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 18; font.bold: true }; Label { anchors.horizontalCenter: parent.horizontalCenter; text: "Ready"; color: shell.success; font.family: "Geist"; font.pixelSize: 10 } } }
+                        Rectangle {
+                            anchors.centerIn: parent; width: 178; height: 178; radius: 89; color: "#10111E"; border.color: shell.primaryBright; border.width: 2
+                            Column {
+                                anchors.centerIn: parent; spacing: 4
+                                Label { anchors.horizontalCenter: parent.horizontalCenter; text: "OMNIFORM"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 18; font.bold: true }
+                                Label { anchors.horizontalCenter: parent.horizontalCenter; text: "Ready"; color: shell.success; font.family: "Geist"; font.pixelSize: 10 }
+                            }
+                        }
                     }
                 }
             }
@@ -229,7 +240,12 @@ Window {
                     Layout.fillWidth: true; Layout.preferredHeight: 286; color: shell.panel; radius: 8; border.color: shell.border
                     ColumnLayout {
                         anchors.fill: parent; anchors.margins: 14; spacing: 9
-                        RowLayout { Layout.fillWidth: true; Label { text: "Recent Files"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 14; font.bold: true }; Item { Layout.fillWidth: true }; Label { text: "View All"; color: shell.primaryBright; font.family: "Geist"; font.pixelSize: 9 } }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Label { text: "Recent Files"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 14; font.bold: true }
+                            Item { Layout.fillWidth: true }
+                            Label { text: "View All"; color: shell.primaryBright; font.family: "Geist"; font.pixelSize: 9 }
+                        }
                         Repeater {
                             model: [
                                 {name:"Project_Brief.pdf", detail:"Converted to DOCX • 2 min ago", icon:"▣"},
