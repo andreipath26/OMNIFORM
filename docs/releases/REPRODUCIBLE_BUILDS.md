@@ -1,7 +1,8 @@
 # Reproducible-build notes
 
-OMNIFORM does not currently build installers. These requirements define the
-release contract for future DEB, AppImage, MSI, and DMG builders.
+The release workflow currently builds unsigned CLI and desktop prototype
+artifacts. These requirements also define the release contract for future DEB,
+AppImage, MSI, and DMG builders.
 
 ## Required inputs
 
@@ -22,7 +23,7 @@ release contract for future DEB, AppImage, MSI, and DMG builders.
 
 ## Verification
 
-Future release CI must build the same tag twice in clean environments and compare
+Release CI should build the same tag twice in clean environments and compare
 the resulting payloads byte-for-byte, or document and test an approved exception
 for platform signing metadata. Code signing may make the final container
 non-reproducible; the unsigned payload must remain reproducible and be retained
