@@ -24,6 +24,13 @@ pub enum ProviderError {
         path: PathBuf,
         message: &'static str,
     },
+    /// The provider process was cancelled and terminated.
+    Cancelled { program: PathBuf },
+    /// The provider process exceeded its timeout and was terminated.
+    TimedOut {
+        program: PathBuf,
+        timeout: std::time::Duration,
+    },
 }
 
 impl fmt::Display for ProviderError {
@@ -52,6 +59,17 @@ impl fmt::Display for ProviderError {
                 message,
             } => {
                 write!(f, "{provider} invalid path {}: {message}", path.display())
+            }
+            Self::Cancelled { program } => {
+                write!(f, "{} cancelled and terminated", program.display())
+            }
+            Self::TimedOut { program, timeout } => {
+                write!(
+                    f,
+                    "{} timed out after {:.1}s",
+                    program.display(),
+                    timeout.as_secs_f64()
+                )
             }
         }
     }

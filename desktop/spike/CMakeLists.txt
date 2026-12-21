@@ -48,4 +48,15 @@ if(BUILD_TESTING)
     set_tests_properties(omniform-desktop-qprocess-arguments-smoke PROPERTIES
         LABELS "desktop;qprocess;smoke"
     )
+    add_executable(omniform-desktop-controller-test controller_test.cpp JobController.cpp JobController.h)
+    target_link_libraries(omniform-desktop-controller-test PRIVATE Qt6::Core)
+    add_test(
+        NAME omniform-desktop-controller-test
+        COMMAND $<TARGET_FILE:omniform-desktop-controller-test>
+            $<TARGET_FILE:omniform-desktop-smoke-core>
+    )
+    set_tests_properties(omniform-desktop-controller-test PROPERTIES
+        TIMEOUT 20
+        LABELS "desktop;controller;unit"
+    )
 endif()
