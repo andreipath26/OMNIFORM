@@ -27,7 +27,7 @@ Window {
         { name: "Metadata", icon: "ⓘ", hint: "Inspect file metadata locally", supported: jobController.operationSupported("Metadata"), provider: jobController.operationProvider("Metadata") },
         { name: "Merge", icon: "⊕", hint: "Merge multiple PDFs via QPDF", supported: jobController.operationSupported("Merge"), provider: jobController.operationProvider("Merge") },
         { name: "Extract", icon: "↓", hint: "Safely extract .tar or .zip archive", supported: jobController.operationSupported("Extract"), provider: jobController.operationProvider("Extract") },
-        { name: "Redact", icon: "▰", hint: "Unavailable: visual redaction UI not registered", supported: jobController.operationSupported("Redact"), provider: jobController.operationProvider("Redact") },
+        { name: "Redact", icon: "▰", hint: "Permanently redact region (flattened output)", supported: jobController.operationSupported("Redact"), provider: jobController.operationProvider("Redact") },
         { name: "Crop", icon: "⌗", hint: "Crop image to 512x512 via ImageMagick", supported: jobController.operationSupported("Crop"), provider: jobController.operationProvider("Crop") }
     ]
 
@@ -305,7 +305,7 @@ Window {
                     }
                     ProgressBar { Layout.fillWidth: true; from: 0; to: 100; value: jobController.progress }
                     Label { Layout.fillWidth: true; text: jobController.error.trim().length > 0 ? jobController.error.trim() : (jobController.output.trim().length > 0 ? jobController.output.trim() : "No job has run yet"); color: jobController.error.trim().length > 0 ? "#e0a0a0" : "#aebaca"; font.pixelSize: 10; wrapMode: Text.Wrap; maximumLineCount: 3; elide: Text.ElideRight }
-                    Label { Layout.fillWidth: true; text: "Provider: " + jobController.providerStatus; color: "#718294"; font.pixelSize: 9; elide: Text.ElideRight }
+                    Label { Layout.fillWidth: true; text: "Provider: " + jobController.providerStatus + (jobController.history.length > 0 ? "  •  History (" + jobController.history.length + "): " + jobController.history[0] : ""); color: "#718294"; font.pixelSize: 9; elide: Text.ElideRight }
                 }
             }
         }

@@ -12,10 +12,11 @@ mod runner;
 pub use adapters::{
     exiftool, exiftool_inspect, exiftool_strip_metadata, ffmpeg, ffmpeg_extract_audio,
     ffmpeg_normalize, ffmpeg_probe, ffmpeg_transcode, ffmpeg_trim, imagemagick,
-    imagemagick_compress, imagemagick_convert, imagemagick_crop, imagemagick_resize,
-    imagemagick_rotate, libreoffice, libreoffice_document_to_pdf, pandoc, pandoc_convert, qpdf,
-    qpdf_check, qpdf_extract_pages, qpdf_merge, qpdf_rotate, ExifToolProvider, ExternalProvider,
-    FfmpegProvider, ImageMagickProvider, LibreOfficeProvider, PandocProvider, QpdfProvider,
+    imagemagick_compress, imagemagick_convert, imagemagick_crop, imagemagick_redact_flattened,
+    imagemagick_resize, imagemagick_rotate, libreoffice, libreoffice_document_to_pdf, pandoc,
+    pandoc_convert, qpdf, qpdf_check, qpdf_extract_pages, qpdf_merge, qpdf_rotate,
+    ExifToolProvider, ExternalProvider, FfmpegProvider, ImageMagickProvider, LibreOfficeProvider,
+    PandocProvider, QpdfProvider,
 };
 pub use error::ProviderError;
 pub use model::{Capability, Invocation, Provider, ProviderDescriptor, ProviderStatus};

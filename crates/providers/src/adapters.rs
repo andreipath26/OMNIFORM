@@ -229,6 +229,30 @@ pub fn imagemagick_compress(
     ]))
 }
 
+/// Build a flattened permanent redaction invocation using ImageMagick.
+pub fn imagemagick_redact_flattened(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("imagemagick", input.as_ref())?;
+    let output = validate_output("imagemagick", output.as_ref(), std::slice::from_ref(&input))?;
+    let rect = format!("rectangle {x},{y} {},{}", x + width, y + height);
+    Ok(Invocation::new(vec![
+        "-density".to_owned(),
+        "150".to_owned(),
+        input,
+        "-fill".to_owned(),
+        "black".to_owned(),
+        "-draw".to_owned(),
+        rect,
+        output,
+    ]))
+}
+
 /// Build an FFmpeg trim invocation (`start` and `duration` as seconds or `HH:MM:SS`).
 pub fn ffmpeg_trim(
     input: impl AsRef<Path>,
