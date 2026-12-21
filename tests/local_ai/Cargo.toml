@@ -1,0 +1,8 @@
+[package]
+name = "omniform-local-ai-contract-tests"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+omniform-local-ai = { path = "../../crates/local-ai" }
+
