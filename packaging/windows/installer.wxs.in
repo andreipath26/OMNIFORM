@@ -1,0 +1,11 @@
+<!-- WiX metadata template. A future packaging job must substitute version,
+     architecture, and source paths before invoking a pinned WiX toolchain. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="OMNIFORM"
+           Manufacturer="OMNIFORM contributors"
+           Version="{{VERSION}}"
+           UpgradeCode="{{UPGRADE_CODE}}"
+           Scope="perMachine">
+    <SummaryInformation Description="Offline-first file transformation platform" />
+  </Package>
+</Wix>
