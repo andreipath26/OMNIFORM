@@ -1,0 +1,15 @@
+pkgname=omniform
+pkgver={{VERSION}}
+pkgrel=1
+pkgdesc='Offline-first, cross-platform file transformation platform'
+arch=('x86_64' 'aarch64')
+url='https://github.com/andreipath26/OMNIFORM'
+license=('Apache-2.0')
+depends=('gcc-libs')
+optdepends=('ffmpeg: audio/video transformations' 'qpdf: PDF operations' 'imagemagick: image editing' 'pandoc: document conversion' 'libreoffice-fresh: office conversion' 'perl-image-exiftool: metadata inspection')
+source=('omniform')
+sha256sums=('SKIP')
+package() {
+  install -Dm755 "$srcdir/omniform" "$pkgdir/usr/bin/omniform"
+  install -Dm644 "$startdir/omniform.desktop" "$pkgdir/usr/share/applications/omniform.desktop"
+}

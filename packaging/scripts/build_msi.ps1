@@ -1,19 +1,11 @@
-param(
-    [string]$OutDir = "dist",
-    [string]$Version = "0.1.0"
-)
-$ErrorActionPreference = "Stop"
-
-$Root = Resolve-Path (Join-Path $PSScriptRoot "..\..")
-Push-Location $Root
-try {
-    cargo build -p omniform --release --locked
-    if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
-        Write-Error "WiX Toolset ('wix') not found on PATH; install WiX v4+ to build .msi packages."
-        exit 1
-    }
-    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-    Write-Output "Staged release binary at target\release\omniform.exe for MSI $Version in $OutDir"
-} finally {
-    Pop-Location
-}
+param([string]$Cli = $env:OMNIFORM_CLI, [string]$Output = "dist", [string]$Version = $(if ($env:OMNIFORM_VERSION) {$env:OMNIFORM_VERSION} else {"0.1.0"}))
+$ErrorActionPreference = 'Stop'
+if (-not $Cli) { $Cli = 'target/release/omniform.exe' }
+if (-not (Test-Path -LiteralPath $Cli -PathType Leaf)) { throw "Missing CLI: $Cli" }
+$wix = Get-Command wix -ErrorAction SilentlyContinue
+if (-not $wix) { throw 'WiX v4 (wix) is required' }
+New-Item -ItemType Directory -Force -Path $Output | Out-Null
+$template = Join-Path $PSScriptRoot '..\windows\installer.wxs.in'
+$content = (Get-Content -Raw $template).Replace('{{VERSION}}', $Version).Replace('{{UPGRADE_CODE}}', '7D4E6F3C-2E5A-4F85-9D53-4EAF6D2C0F01').Replace('{{CLI}}', (Resolve-Path $Cli))
+$work = Join-Path ([IO.Path]::GetTempPath()) ("omniform-wix-" + [guid]::NewGuid()); New-Item -ItemType Directory $work | Out-Null
+try { $wxs = Join-Path $work 'installer.wxs'; Set-Content -LiteralPath $wxs -Value $content -Encoding UTF8; & $wix.Source build $wxs -o (Join-Path (Resolve-Path $Output) "OMNIFORM-$Version.msi"); if ($LASTEXITCODE) { exit $LASTEXITCODE } } finally { Remove-Item -LiteralPath $work -Recurse -Force }

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="1">
+  <title>OMNIFORM</title>
+  <options customize="never" require-scripts="false"/>
+  <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false"/>
+  <choices-outline><line choice="default"/></choices-outline>
+  <choice id="default" title="OMNIFORM"><pkg-ref id="org.omniform.pkg"/></choice>
+  <pkg-ref id="org.omniform.pkg" version="{{VERSION}}" onConclusion="none">omniform-component.pkg</pkg-ref>
+</installer-gui-script>

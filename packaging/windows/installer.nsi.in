@@ -1,0 +1,20 @@
+Unicode true
+Name "OMNIFORM"
+OutFile "{{OUTPUT}}"
+InstallDir "$PROGRAMFILES64\OMNIFORM"
+RequestExecutionLevel admin
+VIProductVersion "{{VERSION}}.0"
+VIAddVersionKey ProductName "OMNIFORM"
+VIAddVersionKey FileDescription "OMNIFORM file transformation platform"
+Section
+  SetOutPath "$INSTDIR"
+  File "{{CLI}}"
+  CreateDirectory "$SMPROGRAMS\OMNIFORM"
+  CreateShortCut "$SMPROGRAMS\OMNIFORM\OMNIFORM.lnk" "$INSTDIR\omniform.exe"
+  WriteUninstaller "$INSTDIR\uninstall.exe"
+SectionEnd
+Section "Uninstall"
+  Delete "$INSTDIR\omniform.exe"
+  Delete "$INSTDIR\uninstall.exe"
+  RMDir "$INSTDIR"
+SectionEnd

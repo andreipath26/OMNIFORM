@@ -8,7 +8,7 @@ use omniform_core::data::{
 };
 use omniform_core::graph::{ConversionEdge, ConversionGraph};
 use omniform_core::store::JobStore;
-use omniform_core::{atomic_write, collision_safe_output, inspect_file, Job, VERSION};
+use omniform_core::{atomic_write, collision_safe_output, inspect_file, AtomicOutput, Job, VERSION};
 use omniform_editors::{
     validate_permanent_redaction, EditorOperation, JobPlan, OverwritePolicy, PageBounds,
     PermanentRedactionRequest, RedactionRect, RedactionTarget,
@@ -34,6 +34,7 @@ use omniform_workflows::{
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -1448,34 +1449,87 @@ fn decompress_to_temp_tar(archive: &Path, tool: &str) -> Result<PathBuf, String>
             .and_then(|n| n.to_str())
             .unwrap_or("archive")
     ));
-    let out = std::process::Command::new(tool)
+    let mut child = std::process::Command::new(tool)
         .arg("-dc")
         .arg(archive)
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| format!("{tool} unavailable: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{tool} decompression failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+    let mut output = fs::File::create(&tmp_tar).map_err(|e| e.to_string())?;
+    if let Some(mut stdout) = child.stdout.take() {
+        io::copy(&mut stdout, &mut output).map_err(|e| e.to_string())?;
     }
-    atomic_write(&tmp_tar, &out.stdout).map_err(|e| e.to_string())?;
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() {
+        let _ = fs::remove_file(&tmp_tar);
+        return Err(format!("{tool} decompression failed"));
+    }
     Ok(tmp_tar)
 }
 
 fn compress_temp_tar(tmp_tar: &Path, out_archive: &Path, tool: &str) -> Result<(), String> {
-    let out = std::process::Command::new(tool)
+    let mut child = std::process::Command::new(tool)
         .arg("-c")
         .arg(tmp_tar)
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| format!("{tool} unavailable: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{tool} compression failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+    let mut output = AtomicOutput::create(out_archive).map_err(|e| e.to_string())?;
+    if let Some(mut stdout) = child.stdout.take() {
+        io::copy(&mut stdout, &mut output).map_err(|e| e.to_string())?;
     }
-    atomic_write(out_archive, &out.stdout).map_err(|e| e.to_string())
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("{tool} compression failed"));
+    }
+    output.commit().map_err(|e| e.to_string())
+}
+
+fn rewrite_tar_archive(
+    archive: &Path,
+    additions: &[PathBuf],
+    remove_name: Option<&str>,
+) -> Result<usize, String> {
+    let staging = env::temp_dir().join(format!("omniform-arc-rewrite-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let source_tar = if let Some(tool) = archive_compressor(archive) {
+        decompress_to_temp_tar(archive, tool)?
+    } else {
+        archive.to_path_buf()
+    };
+    let result = (|| {
+        let mut members = extract_tar(&source_tar, &staging, DEFAULT_MAX_EXTRACT_BYTES)
+            .map_err(|e| e.to_string())?;
+        if let Some(target) = remove_name {
+            members.retain(|p| p.file_name().and_then(|n| n.to_str()) != Some(target));
+        }
+        for path in additions {
+            if !path.is_file() {
+                return Err(format!("not a file: {}", path.display()));
+            }
+            members.push(path.clone());
+        }
+        let temp_tar = archive.with_file_name(format!(
+            ".omniform-rewrite-{}-{}.tar",
+            std::process::id(),
+            archive.file_name().and_then(|n| n.to_str()).unwrap_or("archive")
+        ));
+        let _ = fs::remove_file(&temp_tar);
+        let count = create_tar(&temp_tar, &members).map_err(|e| e.to_string())?;
+        if let Some(tool) = archive_compressor(archive) {
+            compress_temp_tar(&temp_tar, archive, tool)?;
+            let _ = fs::remove_file(&temp_tar);
+        } else {
+            fs::rename(&temp_tar, archive).map_err(|e| e.to_string())?;
+        }
+        Ok(count)
+    })();
+    if source_tar != archive {
+        let _ = fs::remove_file(source_tar);
+    }
+    let _ = fs::remove_dir_all(&staging);
+    result
 }
 
 fn archive_cmd(args: Vec<String>) -> ExitCode {
@@ -1644,30 +1698,8 @@ fn archive_cmd(args: Vec<String>) -> ExitCode {
         }
         Some("add") if args.len() >= 3 => {
             let archive = Path::new(&args[1]);
-            let staging = env::temp_dir().join(format!("omniform-arc-add-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&staging);
-            let res = extract_tar(archive, &staging, DEFAULT_MAX_EXTRACT_BYTES).and_then(
-                |mut existing| {
-                    for raw in &args[2..] {
-                        let p = PathBuf::from(raw);
-                        if !p.is_file() {
-                            return Err(omniform_core::CoreError::InvalidInput(format!(
-                                "not a file: {}",
-                                p.display()
-                            )));
-                        }
-                        existing.push(p);
-                    }
-                    let parent = archive.parent().unwrap_or_else(|| Path::new("."));
-                    let tmp_out =
-                        parent.join(format!(".omniform-arc-new-{}.tar", std::process::id()));
-                    let _ = fs::remove_file(&tmp_out);
-                    let n = create_tar(&tmp_out, &existing)?;
-                    fs::rename(&tmp_out, archive)?;
-                    Ok(n)
-                },
-            );
-            let _ = fs::remove_dir_all(&staging);
+            let additions: Vec<PathBuf> = args[2..].iter().map(PathBuf::from).collect();
+            let res = rewrite_tar_archive(archive, &additions, None);
             match res {
                 Ok(n) => {
                     println!("rewrote archive {} ({n} member(s))", archive.display());
@@ -1682,23 +1714,7 @@ fn archive_cmd(args: Vec<String>) -> ExitCode {
         Some("remove") if args.len() == 3 => {
             let archive = Path::new(&args[1]);
             let target = &args[2];
-            let staging = env::temp_dir().join(format!("omniform-arc-rm-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&staging);
-            let res =
-                extract_tar(archive, &staging, DEFAULT_MAX_EXTRACT_BYTES).and_then(|existing| {
-                    let kept: Vec<PathBuf> = existing
-                        .into_iter()
-                        .filter(|p| p.file_name().and_then(|n| n.to_str()) != Some(target.as_str()))
-                        .collect();
-                    let parent = archive.parent().unwrap_or_else(|| Path::new("."));
-                    let tmp_out =
-                        parent.join(format!(".omniform-arc-rm-{}.tar", std::process::id()));
-                    let _ = fs::remove_file(&tmp_out);
-                    let n = create_tar(&tmp_out, &kept)?;
-                    fs::rename(&tmp_out, archive)?;
-                    Ok(n)
-                });
-            let _ = fs::remove_dir_all(&staging);
+            let res = rewrite_tar_archive(archive, &[], Some(target));
             match res {
                 Ok(n) => {
                     println!(
@@ -2139,16 +2155,390 @@ fn plugin_cmd(args: Vec<String>) -> ExitCode {
     }
 }
 
+fn ai_config_dir() -> PathBuf {
+    env::var_os("OMNIFORM_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env::temp_dir().join("omniform-ai-config"))
+}
+
+fn ai_models_dir() -> PathBuf {
+    env::var_os("OMNIFORM_MODELS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ai_config_dir().join("models"))
+}
+
 fn ai_cmd(args: Vec<String>) -> ExitCode {
-    match args.as_slice() {
-        [sub, artifact] if sub == "check" => {
+    use omniform_local_ai::catalog::{builtin_catalog, find_model, is_model_installed};
+    use omniform_local_ai::plan::ActionPlan;
+    use omniform_local_ai::providers::{
+        ApiCompatibility, CredentialBackend, Locality, NativeCredentialStore, ProviderStore,
+        RemoteProviderConfig,
+    };
+    use omniform_local_ai::runtimes::probe_all_runtimes;
+    use std::io::Read;
+
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        ["models"] => {
+            let models_dir = ai_models_dir();
+            for m in builtin_catalog() {
+                let installed = is_model_installed(&m, &models_dir);
+                println!(
+                    "{:<22} {:<20} {:<15} {:<12} installed={}  {}",
+                    m.id,
+                    m.display_name,
+                    m.runtime.as_str(),
+                    m.tier.as_str(),
+                    installed,
+                    m.role
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        ["models", "--installed"] => {
+            let models_dir = ai_models_dir();
+            let mut count = 0usize;
+            for m in builtin_catalog() {
+                if is_model_installed(&m, &models_dir) {
+                    println!("{}  {}  {}", m.id, m.display_name, m.runtime.as_str());
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                println!("no local models installed in {}", models_dir.display());
+            }
+            ExitCode::SUCCESS
+        }
+        ["models", "inspect", id] => match find_model(id) {
+            Some(m) => {
+                let installed = is_model_installed(&m, &ai_models_dir());
+                println!(
+                    "id: {}\ndisplay_name: {}\nfamily: {}\nrole: {}\nruntime: {}\ntier: {}\nlicense: {}\nsource_url: {}\nmin_memory_mb: {}\ncpu: {}\ngpu: {}\ncontext_limit: {}\noffline_policy: {}\ninstalled: {}",
+                    m.id,
+                    m.display_name,
+                    m.family,
+                    m.role,
+                    m.runtime.as_str(),
+                    m.tier.as_str(),
+                    m.license,
+                    m.source_url,
+                    m.min_memory_mb,
+                    m.cpu_requirements,
+                    m.gpu_requirements,
+                    m.context_limit.map(|c| c.to_string()).unwrap_or_else(|| "n/a".into()),
+                    m.offline_policy,
+                    installed
+                );
+                ExitCode::SUCCESS
+            }
+            None => {
+                eprintln!("unknown model id: {id}");
+                ExitCode::from(1)
+            }
+        },
+        ["runtimes"] => {
+            for rt in probe_all_runtimes() {
+                println!(
+                    "{:<14} available={}  {}",
+                    rt.runtime_id, rt.available, rt.detail
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        ["plan", sub @ ("validate" | "explain"), path] => {
+            let raw = match fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("failed to read action plan: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let plan = match ActionPlan::from_json(&raw) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("invalid action plan: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            if let Err(err) = plan.validate(None, false) {
+                eprintln!("action plan rejected: {err}");
+                return ExitCode::from(1);
+            }
+            if *sub == "explain" {
+                println!("{}", plan.explain());
+            } else {
+                println!("action plan valid: {} ({})", plan.operation, plan.input);
+            }
+            ExitCode::SUCCESS
+        }
+        ["providers"] => {
+            let store = match ProviderStore::new(ai_config_dir()) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("failed to open AI provider store: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            match store.load_all() {
+                Ok(list) if list.is_empty() => {
+                    println!("no AI providers configured");
+                    ExitCode::SUCCESS
+                }
+                Ok(list) => {
+                    for p in list {
+                        println!(
+                            "{}  {}  {}  model={}  enabled={}  network_permitted={}  cred_ref={}",
+                            p.provider_id,
+                            p.api_type.as_str(),
+                            p.locality.as_str(),
+                            p.model_id,
+                            p.enabled,
+                            p.network_permitted,
+                            p.credential_ref
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("failed to load AI providers: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["provider", "add", rest @ ..] => {
+            if rest
+                .iter()
+                .any(|a| *a == "--api-key" || a.starts_with("--api-key="))
+            {
+                eprintln!(
+                    "refusing API key on command line; use OMNIFORM_AI_API_KEY env var or --stdin"
+                );
+                return ExitCode::from(2);
+            }
+            let mut id = None;
+            let mut name = None;
+            let mut endpoint = None;
+            let mut model = None;
+            let mut api_type = ApiCompatibility::OpenAiCompatible;
+            let mut network_permitted = false;
+            let mut use_stdin = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i] {
+                    "--id" if i + 1 < rest.len() => {
+                        id = Some(rest[i + 1].to_string());
+                        i += 2;
+                    }
+                    "--name" if i + 1 < rest.len() => {
+                        name = Some(rest[i + 1].to_string());
+                        i += 2;
+                    }
+                    "--endpoint" if i + 1 < rest.len() => {
+                        endpoint = Some(rest[i + 1].to_string());
+                        i += 2;
+                    }
+                    "--model" if i + 1 < rest.len() => {
+                        model = Some(rest[i + 1].to_string());
+                        i += 2;
+                    }
+                    "--api-type" if i + 1 < rest.len() => {
+                        let Some(parsed) = ApiCompatibility::parse(rest[i + 1]) else {
+                            eprintln!("unsupported api-type: {}", rest[i + 1]);
+                            return ExitCode::from(2);
+                        };
+                        api_type = parsed;
+                        i += 2;
+                    }
+                    "--network-permitted" => {
+                        network_permitted = true;
+                        i += 1;
+                    }
+                    "--stdin" => {
+                        use_stdin = true;
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("unknown option: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let (Some(provider_id), Some(endpoint), Some(model_id)) = (id, endpoint, model) else {
+                eprintln!("usage: omniform ai provider add --id <ID> --endpoint <URL> --model <MODEL> [--name <NAME>] [--api-type <TYPE>] [--network-permitted] [--stdin]");
+                return ExitCode::from(2);
+            };
+            let locality = if matches!(
+                api_type,
+                ApiCompatibility::Ollama | ApiCompatibility::LmStudio
+            ) {
+                Locality::Local
+            } else {
+                Locality::Remote
+            };
+            let cred_ref = RemoteProviderConfig::credential_ref_for(api_type, &provider_id);
+            let secret = if use_stdin {
+                let mut buf = String::new();
+                if let Err(err) = std::io::stdin().read_to_string(&mut buf) {
+                    eprintln!("failed to read API key from stdin: {err}");
+                    return ExitCode::from(1);
+                }
+                Some(buf.trim().to_string())
+            } else {
+                env::var("OMNIFORM_AI_API_KEY")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            };
+            if let Some(key) = secret {
+                if let Err(err) = NativeCredentialStore.store(&cred_ref, &key) {
+                    eprintln!("failed to store credential in OS keyring: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+            let cfg = RemoteProviderConfig {
+                display_name: name.unwrap_or_else(|| provider_id.clone()),
+                provider_id,
+                endpoint,
+                model_id,
+                api_type,
+                credential_ref: cred_ref,
+                locality,
+                enabled: true,
+                network_permitted,
+                max_requests_per_min: None,
+            };
+            let store = match ProviderStore::new(ai_config_dir()) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("failed to open AI provider store: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            match store.upsert(cfg) {
+                Ok(()) => {
+                    println!("saved AI provider configuration (credential stored securely)");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("failed to save AI provider: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["provider", sub @ ("status" | "test" | "remove" | "revoke"), id] => {
+            let store = match ProviderStore::new(ai_config_dir()) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("failed to open AI provider store: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let list = match store.load_all() {
+                Ok(l) => l,
+                Err(err) => {
+                    eprintln!("failed to load AI providers: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let Some(cfg) = list.into_iter().find(|p| p.provider_id == *id) else {
+                eprintln!("unknown AI provider: {id}");
+                return ExitCode::from(1);
+            };
+            match *sub {
+                "status" => {
+                    let cred_present = NativeCredentialStore
+                        .exists(&cfg.credential_ref)
+                        .unwrap_or(false);
+                    println!(
+                        "id={} api={} locality={} enabled={} network_permitted={} credential_present={}",
+                        cfg.provider_id,
+                        cfg.api_type.as_str(),
+                        cfg.locality.as_str(),
+                        cfg.enabled,
+                        cfg.network_permitted,
+                        cred_present
+                    );
+                    ExitCode::SUCCESS
+                }
+                "test" => {
+                    use omniform_local_ai::providers::{
+                        probe_remote_endpoint, ConsentLedger, ConsentPrompt,
+                    };
+                    let prompt = ConsentPrompt {
+                        provider_id: cfg.provider_id.clone(),
+                        model_id: cfg.model_id.clone(),
+                        endpoint: cfg.endpoint.clone(),
+                        locality: cfg.locality,
+                        possible_cost: if matches!(
+                            cfg.locality,
+                            omniform_local_ai::providers::Locality::Local
+                        ) {
+                            "local (no API fee)".into()
+                        } else {
+                            "metered by user API key".into()
+                        },
+                        data_summary: "models endpoint metadata probe only (no file upload)".into(),
+                        network_permitted: cfg.network_permitted,
+                    };
+                    println!("{}", prompt.format_summary());
+                    let ledger = ConsentLedger::default();
+                    match probe_remote_endpoint(&cfg, &NativeCredentialStore, &ledger, true) {
+                        Ok(msg) => {
+                            println!("provider '{}' {msg}", cfg.provider_id);
+                            ExitCode::SUCCESS
+                        }
+                        Err(err) => {
+                            eprintln!("provider '{}' test failed: {err}", cfg.provider_id);
+                            ExitCode::from(1)
+                        }
+                    }
+                }
+                "revoke" => {
+                    let _ = NativeCredentialStore.delete(&cfg.credential_ref);
+                    let mut updated = cfg;
+                    updated.network_permitted = false;
+                    if let Err(err) = store.upsert(updated) {
+                        eprintln!("failed to revoke provider: {err}");
+                        return ExitCode::from(1);
+                    }
+                    println!("revoked credential and network consent for '{id}'");
+                    ExitCode::SUCCESS
+                }
+                "remove" => {
+                    let _ = NativeCredentialStore.delete(&cfg.credential_ref);
+                    match store.remove(id) {
+                        Ok(true) => {
+                            println!("removed AI provider '{id}'");
+                            ExitCode::SUCCESS
+                        }
+                        Ok(false) => {
+                            eprintln!("unknown AI provider: {id}");
+                            ExitCode::from(1)
+                        }
+                        Err(err) => {
+                            eprintln!("failed to remove AI provider: {err}");
+                            ExitCode::from(1)
+                        }
+                    }
+                }
+                _ => ExitCode::from(2),
+            }
+        }
+        ["check", artifact, rest @ ..] => {
+            let sha256 = match rest {
+                ["--sha256", hex] => Some((*hex).to_string()),
+                [] => None,
+                _ => {
+                    eprintln!("usage: omniform ai check <MODEL_ARTIFACT_PATH> [--sha256 <HEX>]");
+                    return ExitCode::from(2);
+                }
+            };
             let manifest = ModelManifest {
                 id: "local-check".into(),
                 display_name: "Local Model Artifact".into(),
                 version: "1.0.0".into(),
                 format: ModelFormat::Onnx,
                 artifact: PathBuf::from(artifact),
-                sha256: None,
+                sha256,
                 capabilities: vec![ModelCapability {
                     task: Task::Classification,
                     input_mime: "application/octet-stream",
@@ -2173,7 +2563,7 @@ fn ai_cmd(args: Vec<String>) -> ExitCode {
             }
         }
         _ => {
-            eprintln!("usage: omniform ai check <MODEL_ARTIFACT_PATH>");
+            eprintln!("usage: omniform ai <models [--installed|inspect <ID>] | runtimes | check <PATH> [--sha256 <HEX>] | plan <validate|explain> <JSON> | providers | provider <add|status|test|revoke|remove> ...>");
             ExitCode::from(2)
         }
     }

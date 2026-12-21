@@ -2,7 +2,7 @@
 
 use crate::{AtomicOutput, CoreError};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 pub const DEFAULT_MAX_EXTRACT_BYTES: u64 = 256 * 1024 * 1024;
@@ -80,10 +80,21 @@ pub fn create_tar(output: impl AsRef<Path>, inputs: &[PathBuf]) -> Result<usize,
             .and_then(|n| n.to_str())
             .ok_or_else(|| CoreError::InvalidInput("input file has invalid name".into()))?;
         validate_member_name(name)?;
-        let data = fs::read(input)?;
-        write_tar_header(&mut out, name, data.len() as u64)?;
-        out.write_all(&data)?;
-        let rem = data.len() % 512;
+        let mut file = fs::File::open(input)?;
+        let size = file.metadata()?.len();
+        write_tar_header(&mut out, name, size)?;
+        let mut buffer = [0_u8; 1024 * 1024];
+        let mut written = 0_u64;
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            out.write_all(&buffer[..count])?;
+            written += count as u64;
+        }
+        debug_assert_eq!(written, size);
+        let rem = (size as usize) % 512;
         if rem != 0 {
             let pad = vec![0u8; 512 - rem];
             out.write_all(&pad)?;

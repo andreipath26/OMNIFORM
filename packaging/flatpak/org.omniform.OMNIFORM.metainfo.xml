@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.omniform.OMNIFORM</id>
+  <name>OMNIFORM</name>
+  <summary>Offline-first file transformation platform</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <description><p>Cross-platform file transformation tools with local-first operation.</p></description>
+  <launchable type="desktop-id">org.omniform.OMNIFORM.desktop</launchable>
+</component>

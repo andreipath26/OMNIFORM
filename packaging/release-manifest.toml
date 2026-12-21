@@ -14,17 +14,18 @@ signature_extension = ".sig"
 required_artifacts = false
 installers_built = false
 build_outputs = ["cli", "desktop"]
+installer_formats = ["deb", "rpm", "appimage", "flatpak", "arch", "msi", "exe", "dmg", "pkg"]
 
 [platforms.linux]
-formats = ["deb", "appimage"]
+formats = ["deb", "rpm", "appimage", "flatpak", "arch"]
 architecture_policy = "x86_64 and arm64 when provider availability permits"
 
 [platforms.windows]
-formats = ["msi"]
+formats = ["msi", "exe"]
 architecture_policy = "x86_64 initially; arm64 requires a qualified build"
 
 [platforms.macos]
-formats = ["dmg"]
+formats = ["dmg", "pkg"]
 architecture_policy = "universal2 only after native qualification"
 
 [signing]
@@ -32,3 +33,4 @@ required_for_publishing = true
 environment_variable = "OMNIFORM_SIGNING_KEY"
 tool = "gpg"
 mode = "detached-signature"
+verification_command = "gpg --batch --verify ARTIFACT.sig ARTIFACT"

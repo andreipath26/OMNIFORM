@@ -31,7 +31,11 @@ def main() -> int:
         ROOT / "packaging/appimage/AppRun.in",
         ROOT / "packaging/appimage/omniform.desktop",
         ROOT / "packaging/windows/installer.wxs.in",
+        ROOT / "packaging/windows/installer.nsi.in",
         ROOT / "packaging/macos/Info.plist.in",
+        ROOT / "packaging/macos/distribution.xml.in",
+        ROOT / "packaging/flatpak/org.omniform.OMNIFORM.yml.in",
+        ROOT / "packaging/arch/PKGBUILD.in",
     ]
     for path in required:
         if not path.is_file():
@@ -53,6 +57,16 @@ def main() -> int:
         fail("signing must be required for publishing")
     if "{{VERSION}}" not in (ROOT / "packaging/windows/installer.wxs.in").read_text(encoding="utf-8"):
         fail("Windows template lacks a version marker")
+    for template in (
+        ROOT / "packaging/windows/installer.nsi.in",
+        ROOT / "packaging/macos/distribution.xml.in",
+        ROOT / "packaging/arch/PKGBUILD.in",
+    ):
+        if "{{VERSION}}" not in template.read_text(encoding="utf-8"):
+            fail(f"{template.relative_to(ROOT)} lacks a version marker")
+    flatpak = ROOT / "packaging/flatpak/org.omniform.OMNIFORM.yml.in"
+    if "org.omniform.OMNIFORM" not in flatpak.read_text(encoding="utf-8"):
+        fail("Flatpak manifest has an invalid app id")
 
     artifact_dir = args.artifact_dir
     if artifact_dir is not None:
