@@ -1,8 +1,22 @@
-# macOS integration fallback
+# macOS integration
 
-Finder Quick Actions, Launch Services registration and menu-bar notifications
-are not enabled by this scaffold. The portable fallback is to invoke the
-OMNIFORM CLI or desktop launcher directly.
+The shell integration provides real macOS/architecture diagnostics and an
+explicit per-user Quick Action template under `~/Library/Services`. The
+default mode is diagnostic-only and does not touch Launch Services, Finder
+preferences or user settings.
 
-`omniform-macos-integration.sh --check` is diagnostic-only and does not modify
-Launch Services or user preferences.
+```sh
+./omniform-macos-integration.sh
+./omniform-macos-integration.sh --mode diagnose --json
+```
+
+Install or remove only when explicitly requested:
+
+```sh
+./omniform-macos-integration.sh --mode install --app-path /Applications/OMNIFORM.app/Contents/MacOS/omniform
+./omniform-macos-integration.sh --mode uninstall
+```
+
+The installer writes only the current user's Quick Action bundle and refreshes
+the per-user Services cache. It does not use `sudo`, modify system bundles or
+change global preferences.
