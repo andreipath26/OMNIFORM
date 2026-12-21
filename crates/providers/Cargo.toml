@@ -1,0 +1,8 @@
+[package]
+name = "omniform-providers"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "omniform_providers"
+path = "src/lib.rs"
