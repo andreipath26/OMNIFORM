@@ -321,9 +321,9 @@ void JobController::retryLastJob() {
 
 void JobController::refreshProviders() {
     QProcess probe;
-    probe.start(m_coreExecutable, {QStringLiteral("doctor")});
+    probe.start(m_coreExecutable, {QStringLiteral("setup"), QStringLiteral("--check")});
     if (!probe.waitForStarted(2000) || !probe.waitForFinished(4000)) {
-        m_doctorSummary = QStringLiteral("doctor probe failed to start");
+        m_doctorSummary = QStringLiteral("setup check failed to start");
         emit doctorSummaryChanged();
         return;
     }
