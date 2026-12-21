@@ -1,0 +1,42 @@
+name: QA and security smoke tests
+
+on:
+  push:
+    branches: [main, "**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Smoke tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run repository smoke tests
+        run: python scripts/smoke_test.py
+
+  repository-hygiene:
+    name: Repository hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Compile QA scripts and tests
+        run: python -m compileall -q tests scripts
+      - name: Reject generated or executable fixture payloads
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -z "$(find fixtures -type f -perm /111 -print)"
+          test -z "$(find fixtures -type f \( -name '*.exe' -o -name '*.dll' -o -name '*.so' -o -name '*.dylib' \) -print)"
