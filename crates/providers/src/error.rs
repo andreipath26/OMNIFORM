@@ -15,6 +15,8 @@ pub enum ProviderError {
     },
     /// A capability discovery command returned an unusable result.
     Discovery { provider: &'static str, message: String },
+    /// An operation contains an unsafe or unusable file path.
+    InvalidPath { provider: &'static str, path: PathBuf, message: &'static str },
 }
 
 impl fmt::Display for ProviderError {
@@ -29,6 +31,9 @@ impl fmt::Display for ProviderError {
                 Ok(())
             }
             Self::Discovery { provider, message } => write!(f, "{provider} discovery failed: {message}"),
+            Self::InvalidPath { provider, path, message } => {
+                write!(f, "{provider} invalid path {}: {message}", path.display())
+            }
         }
     }
 }
