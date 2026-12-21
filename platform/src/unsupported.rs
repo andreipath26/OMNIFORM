@@ -3,12 +3,30 @@
 use super::capabilities::{Capability, CapabilityEntry, CapabilityStatus, PlatformCapabilities};
 
 const CAPABILITIES: &[CapabilityEntry] = &[
-    CapabilityEntry { capability: Capability::FileManagerContextMenu, status: CapabilityStatus::Unsupported },
-    CapabilityEntry { capability: Capability::DragAndDrop, status: CapabilityStatus::Unsupported },
-    CapabilityEntry { capability: Capability::GlobalShortcut, status: CapabilityStatus::Unsupported },
-    CapabilityEntry { capability: Capability::Notifications, status: CapabilityStatus::Unsupported },
-    CapabilityEntry { capability: Capability::BackgroundService, status: CapabilityStatus::Unsupported },
-    CapabilityEntry { capability: Capability::SystemTray, status: CapabilityStatus::Unsupported },
+    CapabilityEntry {
+        capability: Capability::FileManagerContextMenu,
+        status: CapabilityStatus::Unsupported,
+    },
+    CapabilityEntry {
+        capability: Capability::DragAndDrop,
+        status: CapabilityStatus::Unsupported,
+    },
+    CapabilityEntry {
+        capability: Capability::GlobalShortcut,
+        status: CapabilityStatus::Unsupported,
+    },
+    CapabilityEntry {
+        capability: Capability::Notifications,
+        status: CapabilityStatus::Unsupported,
+    },
+    CapabilityEntry {
+        capability: Capability::BackgroundService,
+        status: CapabilityStatus::Unsupported,
+    },
+    CapabilityEntry {
+        capability: Capability::SystemTray,
+        status: CapabilityStatus::Unsupported,
+    },
 ];
 
 pub fn capabilities() -> PlatformCapabilities {

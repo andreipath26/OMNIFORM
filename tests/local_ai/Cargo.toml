@@ -4,5 +4,9 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-omniform-local-ai = { path = "../../crates/local-ai" }
+omniform-local-ai = { version = "0.1.0", path = "../../crates/local-ai" }
+
+[[test]]
+name = "contracts"
+path = "contracts.rs"
 

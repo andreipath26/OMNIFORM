@@ -1,5 +1,8 @@
 use crate::runner::{build_spec, CommandRunner};
-use crate::{Capability, CommandSpec, Invocation, ProcessOutput, Provider, ProviderDescriptor, ProviderError, ProviderStatus, SystemCommandRunner};
+use crate::{
+    Capability, CommandSpec, Invocation, ProcessOutput, Provider, ProviderDescriptor,
+    ProviderError, ProviderStatus, SystemCommandRunner,
+};
 use std::path::{Path, PathBuf};
 
 /// Build an FFmpeg transcode invocation.
@@ -7,23 +10,50 @@ use std::path::{Path, PathBuf};
 /// The returned values are kept as separate arguments and are never passed
 /// through a shell. `-y` is intentional: callers should choose a distinct
 /// output path or explicitly use the operation's overwrite semantics.
-pub fn ffmpeg_transcode(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<Invocation, ProviderError> {
+pub fn ffmpeg_transcode(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
     let input = validate_input("ffmpeg", input.as_ref())?;
-    let output = validate_output("ffmpeg", output.as_ref(), &[input])?;
-    Ok(Invocation::new(vec!["-nostdin".to_owned(), "-y".to_owned(), "-i".to_owned(), input, output]))
+    let output = validate_output("ffmpeg", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        "-nostdin".to_owned(),
+        "-y".to_owned(),
+        "-i".to_owned(),
+        input,
+        output,
+    ]))
 }
 
 /// Build an FFmpeg metadata/stream probe invocation producing JSON on stdout.
 pub fn ffmpeg_probe(input: impl AsRef<Path>) -> Result<Invocation, ProviderError> {
     let input = validate_input("ffmpeg", input.as_ref())?;
-    Ok(Invocation::new(vec!["-v", "error", "-show_format", "-show_streams", "-of", "json", &input]))
+    Ok(Invocation::new(vec![
+        "-v",
+        "error",
+        "-show_format",
+        "-show_streams",
+        "-of",
+        "json",
+        &input,
+    ]))
 }
 
 /// Build an FFmpeg invocation that removes video and writes the audio stream.
-pub fn ffmpeg_extract_audio(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<Invocation, ProviderError> {
+pub fn ffmpeg_extract_audio(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
     let input = validate_input("ffmpeg", input.as_ref())?;
-    let output = validate_output("ffmpeg", output.as_ref(), &[input])?;
-    Ok(Invocation::new(vec!["-nostdin".to_owned(), "-y".to_owned(), "-i".to_owned(), input, "-vn".to_owned(), output]))
+    let output = validate_output("ffmpeg", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        "-nostdin".to_owned(),
+        "-y".to_owned(),
+        "-i".to_owned(),
+        input,
+        "-vn".to_owned(),
+        output,
+    ]))
 }
 
 /// Build a headless LibreOffice document-to-PDF conversion.
@@ -31,23 +61,55 @@ pub fn ffmpeg_extract_audio(input: impl AsRef<Path>, output: impl AsRef<Path>) -
 /// LibreOffice chooses the output filename from the input stem. The supplied
 /// output is therefore validated as the expected destination, while its
 /// parent directory is passed using `--outdir`.
-pub fn libreoffice_document_to_pdf(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<Invocation, ProviderError> {
+pub fn libreoffice_document_to_pdf(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
     let input = validate_input("libreoffice", input.as_ref())?;
     let output_path = output.as_ref();
-    let output = validate_output("libreoffice", output_path, &[input])?;
-    if output_path.extension().and_then(|extension| extension.to_str()).map(|extension| extension.eq_ignore_ascii_case("pdf")) != Some(true) {
-        return Err(ProviderError::InvalidPath { provider: "libreoffice", path: output_path.to_path_buf(), message: "document output must use a .pdf extension" });
+    let _output = validate_output("libreoffice", output_path, std::slice::from_ref(&input))?;
+    if output_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.eq_ignore_ascii_case("pdf"))
+        != Some(true)
+    {
+        return Err(ProviderError::InvalidPath {
+            provider: "libreoffice",
+            path: output_path.to_path_buf(),
+            message: "document output must use a .pdf extension",
+        });
     }
-    let outdir = output_path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    Ok(Invocation::new(vec!["--headless", "--convert-to", "pdf", "--outdir", path_text(outdir), input.as_str()]))
+    let outdir = output_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(Invocation::new(vec![
+        "--headless",
+        "--convert-to",
+        "pdf",
+        "--outdir",
+        &path_text(outdir),
+        input.as_str(),
+    ]))
 }
 
 /// Build a QPDF page-merge invocation.
-pub fn qpdf_merge(inputs: &[impl AsRef<Path>], output: impl AsRef<Path>) -> Result<Invocation, ProviderError> {
+pub fn qpdf_merge(
+    inputs: &[impl AsRef<Path>],
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
     if inputs.is_empty() {
-        return Err(ProviderError::InvalidPath { provider: "qpdf", path: PathBuf::new(), message: "merge requires at least one input" });
+        return Err(ProviderError::InvalidPath {
+            provider: "qpdf",
+            path: PathBuf::new(),
+            message: "merge requires at least one input",
+        });
     }
-    let inputs: Vec<String> = inputs.iter().map(|path| validate_input("qpdf", path.as_ref())).collect::<Result<_, _>>()?;
+    let inputs: Vec<String> = inputs
+        .iter()
+        .map(|path| validate_input("qpdf", path.as_ref()))
+        .collect::<Result<_, _>>()?;
     let output = validate_output("qpdf", output.as_ref(), &inputs)?;
     let mut args = vec!["--empty".to_owned(), "--pages".to_owned()];
     args.extend(inputs);
@@ -65,43 +127,93 @@ fn validate_input(provider: &'static str, path: &Path) -> Result<String, Provide
     validate_path(provider, path, "input path must not be empty")
 }
 
-fn validate_output(provider: &'static str, path: &Path, inputs: &[String]) -> Result<String, ProviderError> {
+fn validate_output(
+    provider: &'static str,
+    path: &Path,
+    inputs: &[String],
+) -> Result<String, ProviderError> {
     let output = validate_path(provider, path, "output path must not be empty")?;
     if inputs.iter().any(|input| input == &output) {
-        return Err(ProviderError::InvalidPath { provider, path: path.to_path_buf(), message: "output path must differ from every input" });
+        return Err(ProviderError::InvalidPath {
+            provider,
+            path: path.to_path_buf(),
+            message: "output path must differ from every input",
+        });
     }
     Ok(output)
 }
 
-fn validate_path(provider: &'static str, path: &Path, empty_message: &'static str) -> Result<String, ProviderError> {
+fn validate_path(
+    provider: &'static str,
+    path: &Path,
+    empty_message: &'static str,
+) -> Result<String, ProviderError> {
     if path.as_os_str().is_empty() {
-        return Err(ProviderError::InvalidPath { provider, path: path.to_path_buf(), message: empty_message });
+        return Err(ProviderError::InvalidPath {
+            provider,
+            path: path.to_path_buf(),
+            message: empty_message,
+        });
     }
     let text = path.to_string_lossy();
     if text.contains('\0') {
-        return Err(ProviderError::InvalidPath { provider, path: path.to_path_buf(), message: "path must not contain NUL" });
+        return Err(ProviderError::InvalidPath {
+            provider,
+            path: path.to_path_buf(),
+            message: "path must not contain NUL",
+        });
     }
     if text.chars().any(|character| character.is_control()) {
-        return Err(ProviderError::InvalidPath { provider, path: path.to_path_buf(), message: "path must not contain control characters" });
+        return Err(ProviderError::InvalidPath {
+            provider,
+            path: path.to_path_buf(),
+            message: "path must not contain control characters",
+        });
     }
     Ok(text.into_owned())
 }
 
-fn path_text(path: &Path) -> String { path.to_string_lossy().into_owned() }
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
 
 const FFMPEG_CAPABILITIES: &[Capability] = &[
-    Capability { id: "transcode", description: "Transcode audio and video" },
-    Capability { id: "probe", description: "Inspect multimedia streams and metadata" },
-    Capability { id: "extract-audio", description: "Extract an audio stream from media" },
+    Capability {
+        id: "transcode",
+        description: "Transcode audio and video",
+    },
+    Capability {
+        id: "probe",
+        description: "Inspect multimedia streams and metadata",
+    },
+    Capability {
+        id: "extract-audio",
+        description: "Extract an audio stream from media",
+    },
 ];
 const LIBREOFFICE_CAPABILITIES: &[Capability] = &[
-    Capability { id: "document-convert", description: "Convert office documents through headless LibreOffice" },
-    Capability { id: "document-export-pdf", description: "Export supported documents to PDF" },
+    Capability {
+        id: "document-convert",
+        description: "Convert office documents through headless LibreOffice",
+    },
+    Capability {
+        id: "document-export-pdf",
+        description: "Export supported documents to PDF",
+    },
 ];
 const QPDF_CAPABILITIES: &[Capability] = &[
-    Capability { id: "pdf-linearize", description: "Linearize PDF files" },
-    Capability { id: "pdf-merge", description: "Merge PDF files" },
-    Capability { id: "pdf-inspect", description: "Inspect PDF structure" },
+    Capability {
+        id: "pdf-linearize",
+        description: "Linearize PDF files",
+    },
+    Capability {
+        id: "pdf-merge",
+        description: "Merge PDF files",
+    },
+    Capability {
+        id: "pdf-inspect",
+        description: "Inspect PDF structure",
+    },
 ];
 
 #[derive(Debug, Clone)]
@@ -113,16 +225,26 @@ pub struct ExternalProvider<R> {
 
 impl<R> ExternalProvider<R> {
     pub fn new(descriptor: ProviderDescriptor, executable: impl Into<PathBuf>, runner: R) -> Self {
-        Self { descriptor, executable: executable.into(), runner }
+        Self {
+            descriptor,
+            executable: executable.into(),
+            runner,
+        }
     }
 
-    pub fn executable(&self) -> &Path { &self.executable }
+    pub fn executable(&self) -> &Path {
+        &self.executable
+    }
 
-    fn command(&self, args: &[String]) -> CommandSpec { build_spec(&self.executable, args) }
+    fn command(&self, args: &[String]) -> CommandSpec {
+        build_spec(&self.executable, args)
+    }
 }
 
 impl<R: CommandRunner> Provider for ExternalProvider<R> {
-    fn descriptor(&self) -> ProviderDescriptor { self.descriptor }
+    fn descriptor(&self) -> ProviderDescriptor {
+        self.descriptor
+    }
 
     fn discover(&self) -> ProviderStatus {
         let probe = self.runner.run(&self.command(&["--version".into()]));
@@ -137,7 +259,11 @@ impl<R: CommandRunner> Provider for ExternalProvider<R> {
                 descriptor: self.descriptor,
                 available: false,
                 version: None,
-                detail: format!("version probe exited with {:?}: {}", output.status, output.stderr.trim()),
+                detail: format!(
+                    "version probe exited with {:?}: {}",
+                    output.status,
+                    output.stderr.trim()
+                ),
             },
             Err(error) => ProviderStatus {
                 descriptor: self.descriptor,
@@ -166,19 +292,50 @@ pub type LibreOfficeProvider<R = SystemCommandRunner> = ExternalProvider<R>;
 pub type QpdfProvider<R = SystemCommandRunner> = ExternalProvider<R>;
 
 pub fn ffmpeg<R>(executable: impl Into<PathBuf>, runner: R) -> FfmpegProvider<R> {
-    ExternalProvider::new(ProviderDescriptor { id: "ffmpeg", display_name: "FFmpeg", executable: "ffmpeg", capabilities: FFMPEG_CAPABILITIES }, executable, runner)
+    ExternalProvider::new(
+        ProviderDescriptor {
+            id: "ffmpeg",
+            display_name: "FFmpeg",
+            executable: "ffmpeg",
+            capabilities: FFMPEG_CAPABILITIES,
+        },
+        executable,
+        runner,
+    )
 }
 
 pub fn libreoffice<R>(executable: impl Into<PathBuf>, runner: R) -> LibreOfficeProvider<R> {
-    ExternalProvider::new(ProviderDescriptor { id: "libreoffice", display_name: "LibreOffice", executable: "libreoffice", capabilities: LIBREOFFICE_CAPABILITIES }, executable, runner)
+    ExternalProvider::new(
+        ProviderDescriptor {
+            id: "libreoffice",
+            display_name: "LibreOffice",
+            executable: "libreoffice",
+            capabilities: LIBREOFFICE_CAPABILITIES,
+        },
+        executable,
+        runner,
+    )
 }
 
 pub fn qpdf<R>(executable: impl Into<PathBuf>, runner: R) -> QpdfProvider<R> {
-    ExternalProvider::new(ProviderDescriptor { id: "qpdf", display_name: "QPDF", executable: "qpdf", capabilities: QPDF_CAPABILITIES }, executable, runner)
+    ExternalProvider::new(
+        ProviderDescriptor {
+            id: "qpdf",
+            display_name: "QPDF",
+            executable: "qpdf",
+            capabilities: QPDF_CAPABILITIES,
+        },
+        executable,
+        runner,
+    )
 }
 
 fn first_line(value: &str) -> Option<String> {
-    value.lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_owned)
+    value
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -193,8 +350,15 @@ mod tests {
     }
 
     impl FakeRunner {
-        fn with(response: ProcessOutput) -> Self { Self { calls: Arc::new(Mutex::new(Vec::new())), response } }
-        fn calls(&self) -> Vec<CommandSpec> { self.calls.lock().unwrap().clone() }
+        fn with(response: ProcessOutput) -> Self {
+            Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                response,
+            }
+        }
+        fn calls(&self) -> Vec<CommandSpec> {
+            self.calls.lock().unwrap().clone()
+        }
     }
 
     impl CommandRunner for FakeRunner {
@@ -206,30 +370,53 @@ mod tests {
 
     #[test]
     fn discovery_reports_version_and_passes_structured_args() {
-        let fake = FakeRunner::with(ProcessOutput { status: Some(0), stdout: "ffmpeg version 7.0\n".into(), stderr: String::new() });
+        let fake = FakeRunner::with(ProcessOutput {
+            status: Some(0),
+            stdout: "ffmpeg version 7.0\n".into(),
+            stderr: String::new(),
+        });
         let provider = ffmpeg("fake-ffmpeg", fake.clone());
         let status = provider.discover();
         assert!(status.available);
         assert_eq!(status.version.as_deref(), Some("ffmpeg version 7.0"));
 
-        provider.execute(&Invocation::new(["-i", "input file.mp4", "output file.webm"])).unwrap();
+        provider
+            .execute(&Invocation::new([
+                "-i",
+                "input file.mp4",
+                "output file.webm",
+            ]))
+            .unwrap();
         let calls = fake.calls();
-        assert_eq!(calls[0].args, vec!["--version".into()]);
-        assert_eq!(calls[1].args, vec!["-i".into(), "input file.mp4".into(), "output file.webm".into()]);
+        assert_eq!(calls[0].args, vec!["--version"]);
+        assert_eq!(
+            calls[1].args,
+            vec!["-i", "input file.mp4", "output file.webm"]
+        );
     }
 
     #[test]
     fn failed_process_is_returned_as_provider_error() {
-        let fake = FakeRunner::with(ProcessOutput { status: Some(2), stdout: String::new(), stderr: "bad input".into() });
+        let fake = FakeRunner::with(ProcessOutput {
+            status: Some(2),
+            stdout: String::new(),
+            stderr: "bad input".into(),
+        });
         let provider = qpdf("fake-qpdf", fake);
-        let error = provider.execute(&Invocation::new(["--check", "bad.pdf"])).unwrap_err();
+        let error = provider
+            .execute(&Invocation::new(["--check", "bad.pdf"]))
+            .unwrap_err();
         assert!(error.to_string().contains("qpdf failed"));
         assert!(error.to_string().contains("bad input"));
     }
 
     #[test]
     fn unavailable_probe_is_reported_without_panicking() {
-        let fake = FakeRunner::with(ProcessOutput { status: Some(127), stdout: String::new(), stderr: "not found".into() });
+        let fake = FakeRunner::with(ProcessOutput {
+            status: Some(127),
+            stdout: String::new(),
+            stderr: "not found".into(),
+        });
         let provider = libreoffice("fake-libreoffice", fake);
         let status = provider.discover();
         assert!(!status.available);

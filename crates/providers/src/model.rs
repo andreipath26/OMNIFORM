@@ -1,4 +1,4 @@
-use crate::{ProviderError, ProcessOutput};
+use crate::{ProcessOutput, ProviderError};
 
 /// A capability exposed by a provider adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +40,9 @@ impl Invocation {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        Self { args: args.into_iter().map(Into::into).collect() }
+        Self {
+            args: args.into_iter().map(Into::into).collect(),
+        }
     }
 }
 

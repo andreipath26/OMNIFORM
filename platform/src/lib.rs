@@ -22,13 +22,21 @@ pub use capabilities::{Capability, CapabilityStatus, PlatformCapabilities};
 /// Returns the capability report for the current host.
 pub fn current_capabilities() -> PlatformCapabilities {
     #[cfg(target_os = "linux")]
-    { return linux::capabilities(); }
+    {
+        linux::capabilities()
+    }
     #[cfg(target_os = "macos")]
-    { return macos::capabilities(); }
+    {
+        macos::capabilities()
+    }
     #[cfg(target_os = "windows")]
-    { return windows::capabilities(); }
+    {
+        windows::capabilities()
+    }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    { unsupported::capabilities() }
+    {
+        unsupported::capabilities()
+    }
 }
 
 #[cfg(test)]
@@ -39,6 +47,9 @@ mod tests {
     fn current_report_is_non_empty_and_self_consistent() {
         let report = current_capabilities();
         assert!(!report.platform.is_empty());
-        assert!(report.capabilities.iter().all(|cap| !cap.name().is_empty()));
+        assert!(report
+            .capabilities
+            .iter()
+            .all(|cap| !cap.capability.name().is_empty()));
     }
 }

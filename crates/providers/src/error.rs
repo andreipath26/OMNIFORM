@@ -14,24 +14,43 @@ pub enum ProviderError {
         stderr: String,
     },
     /// A capability discovery command returned an unusable result.
-    Discovery { provider: &'static str, message: String },
+    Discovery {
+        provider: &'static str,
+        message: String,
+    },
     /// An operation contains an unsafe or unusable file path.
-    InvalidPath { provider: &'static str, path: PathBuf, message: &'static str },
+    InvalidPath {
+        provider: &'static str,
+        path: PathBuf,
+        message: &'static str,
+    },
 }
 
 impl fmt::Display for ProviderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { program, source } => write!(f, "could not run {}: {source}", program.display()),
-            Self::Failed { provider, status, stderr } => {
+            Self::Io { program, source } => {
+                write!(f, "could not run {}: {source}", program.display())
+            }
+            Self::Failed {
+                provider,
+                status,
+                stderr,
+            } => {
                 write!(f, "{provider} failed (status {status:?})")?;
                 if !stderr.trim().is_empty() {
                     write!(f, ": {}", stderr.trim())?;
                 }
                 Ok(())
             }
-            Self::Discovery { provider, message } => write!(f, "{provider} discovery failed: {message}"),
-            Self::InvalidPath { provider, path, message } => {
+            Self::Discovery { provider, message } => {
+                write!(f, "{provider} discovery failed: {message}")
+            }
+            Self::InvalidPath {
+                provider,
+                path,
+                message,
+            } => {
                 write!(f, "{provider} invalid path {}: {message}", path.display())
             }
         }

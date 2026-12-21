@@ -46,7 +46,9 @@ impl LinuxEnvironment {
             dolphin: executable_available("dolphin"),
             xdg_config_home: env::var_os("XDG_CONFIG_HOME")
                 .map(|value| value.to_string_lossy().into_owned())
-                .or_else(|| env::var_os("HOME").map(|home| format!("{}/.config", home.to_string_lossy())))
+                .or_else(|| {
+                    env::var_os("HOME").map(|home| format!("{}/.config", home.to_string_lossy()))
+                })
                 .unwrap_or_default(),
         }
     }
@@ -94,7 +96,11 @@ fn detect_desktop() -> DesktopEnvironment {
 }
 
 fn detect_protocol() -> DisplayProtocol {
-    match env::var("XDG_SESSION_TYPE").unwrap_or_default().to_ascii_lowercase().as_str() {
+    match env::var("XDG_SESSION_TYPE")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "wayland" => DisplayProtocol::Wayland,
         "x11" => DisplayProtocol::X11,
         _ if env::var_os("WAYLAND_DISPLAY").is_some() => DisplayProtocol::Wayland,
@@ -117,12 +123,30 @@ pub fn registration_root(config_home: &Path) -> &Path {
 
 pub fn capabilities() -> PlatformCapabilities {
     const CAPABILITIES: &[CapabilityEntry] = &[
-        CapabilityEntry { capability: Capability::FileManagerContextMenu, status: CapabilityStatus::Available },
-        CapabilityEntry { capability: Capability::DragAndDrop, status: CapabilityStatus::Fallback },
-        CapabilityEntry { capability: Capability::GlobalShortcut, status: CapabilityStatus::Fallback },
-        CapabilityEntry { capability: Capability::Notifications, status: CapabilityStatus::Available },
-        CapabilityEntry { capability: Capability::BackgroundService, status: CapabilityStatus::Available },
-        CapabilityEntry { capability: Capability::SystemTray, status: CapabilityStatus::Fallback },
+        CapabilityEntry {
+            capability: Capability::FileManagerContextMenu,
+            status: CapabilityStatus::Available,
+        },
+        CapabilityEntry {
+            capability: Capability::DragAndDrop,
+            status: CapabilityStatus::Fallback,
+        },
+        CapabilityEntry {
+            capability: Capability::GlobalShortcut,
+            status: CapabilityStatus::Fallback,
+        },
+        CapabilityEntry {
+            capability: Capability::Notifications,
+            status: CapabilityStatus::Available,
+        },
+        CapabilityEntry {
+            capability: Capability::BackgroundService,
+            status: CapabilityStatus::Available,
+        },
+        CapabilityEntry {
+            capability: Capability::SystemTray,
+            status: CapabilityStatus::Fallback,
+        },
     ];
     PlatformCapabilities {
         platform: "linux",

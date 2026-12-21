@@ -12,7 +12,10 @@ pub struct CommandSpec {
 
 impl CommandSpec {
     pub fn new(program: impl Into<PathBuf>) -> Self {
-        Self { program: program.into(), args: Vec::new() }
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+        }
     }
 
     pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
@@ -43,7 +46,10 @@ impl CommandRunner for SystemCommandRunner {
             .args(&spec.args)
             .stdin(Stdio::null())
             .output()
-            .map_err(|source| ProviderError::Io { program: spec.program.clone(), source })?;
+            .map_err(|source| ProviderError::Io {
+                program: spec.program.clone(),
+                source,
+            })?;
 
         Ok(ProcessOutput {
             status: output.status.code(),

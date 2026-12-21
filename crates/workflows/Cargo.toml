@@ -3,4 +3,6 @@ name = "omniform-workflows"
 version = "0.1.0"
 edition = "2021"
 
-
+[[test]]
+name = "workflows_contract"
+path = "../../tests/workflows/workflows_contract.rs"
