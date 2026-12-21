@@ -1563,4 +1563,84 @@ mod tests {
         assert_eq!(inspect_file(&resized).unwrap().mime, "image/png");
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn cli_live_audio_and_pdf_engines_work() {
+        let dir = env::temp_dir().join(format!("omniform-live-ap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let runner = SystemCommandRunner;
+
+        if ffmpeg("ffmpeg", runner).discover().available {
+            // Minimal valid 44-byte header + 8000 PCM mono 8kHz 16-bit samples (0.5s silence)
+            let wav = dir.join("tone.wav");
+            let data_len = 8000u32;
+            let mut buf = Vec::with_capacity(44 + data_len as usize);
+            buf.extend_from_slice(b"RIFF");
+            buf.extend_from_slice(&(36 + data_len).to_le_bytes());
+            buf.extend_from_slice(b"WAVEfmt ");
+            buf.extend_from_slice(&16u32.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&8000u32.to_le_bytes());
+            buf.extend_from_slice(&16000u32.to_le_bytes());
+            buf.extend_from_slice(&2u16.to_le_bytes());
+            buf.extend_from_slice(&16u16.to_le_bytes());
+            buf.extend_from_slice(b"data");
+            buf.extend_from_slice(&data_len.to_le_bytes());
+            buf.resize(44 + data_len as usize, 0);
+            fs::write(&wav, &buf).unwrap();
+
+            let flac = dir.join("tone.flac");
+            execute_convert(&wav, &flac, false, false).unwrap();
+            assert_eq!(inspect_file(&flac).unwrap().mime, "audio/flac");
+
+            let mp3 = dir.join("tone.mp3");
+            execute_convert(&wav, &mp3, false, false).unwrap();
+            assert!(fs::metadata(&mp3).unwrap().len() > 100);
+        }
+
+        if qpdf("qpdf", runner).discover().available {
+            // Build a valid 1-page PDF 1.4 with exact xref offsets
+            let pdf1 = dir.join("p1.pdf");
+            let mut pdf_bytes = b"%PDF-1.4\n".to_vec();
+            let o1 = pdf_bytes.len();
+            pdf_bytes.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+            let o2 = pdf_bytes.len();
+            pdf_bytes
+                .extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+            let o3 = pdf_bytes.len();
+            pdf_bytes.extend_from_slice(
+                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+            );
+            let xref = pdf_bytes.len();
+            pdf_bytes.extend_from_slice(
+                format!(
+                    "xref\n0 4\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+                )
+                .as_bytes(),
+            );
+            fs::write(&pdf1, &pdf_bytes).unwrap();
+
+            let qp = qpdf("qpdf", runner);
+            qp.execute(&qpdf_check(&pdf1).unwrap()).unwrap();
+
+            let merged = dir.join("merged.pdf");
+            qp.execute(&qpdf_merge(&[&pdf1, &pdf1], &merged).unwrap())
+                .unwrap();
+            assert_eq!(inspect_file(&merged).unwrap().mime, "application/pdf");
+
+            let rotated = dir.join("rotated.pdf");
+            qp.execute(&qpdf_rotate(&merged, &rotated, "+90", "1-z").unwrap())
+                .unwrap();
+            assert_eq!(inspect_file(&rotated).unwrap().mime, "application/pdf");
+
+            let page1 = dir.join("page1.pdf");
+            qp.execute(&qpdf_extract_pages(&merged, &page1, "1").unwrap())
+                .unwrap();
+            assert_eq!(inspect_file(&page1).unwrap().mime, "application/pdf");
+        }
+
+        let _ = fs::remove_dir_all(dir);
+    }
 }
