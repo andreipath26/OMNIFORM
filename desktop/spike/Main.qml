@@ -14,22 +14,35 @@ Window {
     flags: Qt.FramelessWindowHint | Qt.Window
 
     property string selectedOperation: "Convert"
+    property string selectedTargetFormat: ""
+    property var targetFormats: []
     property string statusMessage: "Drop files here to get started"
     readonly property color panelColor: "#1b2430"
     readonly property color panelBorder: "#435266"
     readonly property color accent: "#d98545"
     readonly property var operations: [
-        { name: "Convert", icon: "⇄", hint: "Unavailable: conversion provider is not registered", supported: jobController.operationSupported("Convert"), provider: jobController.operationProvider("Convert") },
-        { name: "Compress", icon: "◌", hint: "Unavailable: compression provider is not registered", supported: jobController.operationSupported("Compress"), provider: jobController.operationProvider("Compress") },
+        { name: "Convert", icon: "⇄", hint: "Convert to a supported target format", supported: jobController.operationSupported("Convert"), provider: jobController.operationProvider("Convert") },
+        { name: "Compress", icon: "◌", hint: "Archive selected files into a .tar bundle", supported: jobController.operationSupported("Compress"), provider: jobController.operationProvider("Compress") },
         { name: "Resize", icon: "↗", hint: "Unavailable: resize provider is not registered", supported: jobController.operationSupported("Resize"), provider: jobController.operationProvider("Resize") },
         { name: "Metadata", icon: "ⓘ", hint: "Inspect file metadata locally", supported: jobController.operationSupported("Metadata"), provider: jobController.operationProvider("Metadata") },
         { name: "Merge", icon: "⊕", hint: "Unavailable: merge provider is not registered", supported: jobController.operationSupported("Merge"), provider: jobController.operationProvider("Merge") },
-        { name: "Extract", icon: "↓", hint: "Unavailable: extraction provider is not registered", supported: jobController.operationSupported("Extract"), provider: jobController.operationProvider("Extract") },
+        { name: "Extract", icon: "↓", hint: "Safely extract .tar or .zip archive", supported: jobController.operationSupported("Extract"), provider: jobController.operationProvider("Extract") },
         { name: "Redact", icon: "▰", hint: "Unavailable: editor provider is not registered", supported: jobController.operationSupported("Redact"), provider: jobController.operationProvider("Redact") },
         { name: "Crop", icon: "⌗", hint: "Unavailable: crop provider is not registered", supported: jobController.operationSupported("Crop"), provider: jobController.operationProvider("Crop") }
     ]
 
     ListModel { id: filesModel }
+
+    function refreshTargets() {
+        if (filesModel.count === 0) {
+            targetFormats = []
+            selectedTargetFormat = ""
+            return
+        }
+        const targets = jobController.availableTargets(filesModel.get(0).url)
+        targetFormats = targets
+        selectedTargetFormat = targets.length > 0 ? targets[0] : ""
+    }
 
     function addFiles(urls) {
         for (let i = 0; i < urls.length; ++i) {
@@ -41,6 +54,7 @@ Window {
             if (!duplicate)
                 filesModel.append({ url: url, name: decodeURIComponent(url.split("/").pop()) })
         }
+        refreshTargets()
         statusMessage = filesModel.count + " file" + (filesModel.count === 1 ? "" : "s") + " ready"
     }
 
@@ -66,6 +80,11 @@ Window {
         }
         if (!jobController.operationSupported(selectedOperation)) {
             statusMessage = selectedOperation + " unavailable — " + jobController.operationProvider(selectedOperation)
+            return
+        }
+        if (selectedOperation === "Convert" && selectedTargetFormat.length > 0) {
+            jobController.runConvert(filesModel.get(0).url, selectedTargetFormat)
+            statusMessage = "Converting to ." + selectedTargetFormat
             return
         }
         jobController.runOperation(selectedOperation, selectedUrls())
@@ -201,7 +220,12 @@ Window {
                     Button {
                         text: "Clear"
                         visible: filesModel.count > 0
-                        onClicked: { filesModel.clear(); shell.statusMessage = "Selection cleared" }
+                        onClicked: { filesModel.clear(); shell.refreshTargets(); shell.statusMessage = "Selection cleared" }
+                    }
+                    Button {
+                        text: "Cancel"
+                        visible: jobController.state === "running" || jobController.state === "queued"
+                        onClicked: { jobController.cancelJob(); shell.statusMessage = "Job cancelled" }
                     }
                     Button {
                         text: "Run"
@@ -209,6 +233,39 @@ Window {
                         onClicked: shell.runSelectedOperation()
                     }
                 }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+                visible: filesModel.count > 0 && shell.selectedOperation === "Convert" && shell.targetFormats.length > 0
+                Label { text: "Target:"; color: "#9ba9b8"; font.pixelSize: 11 }
+                Repeater {
+                    model: shell.targetFormats
+                    delegate: Rectangle {
+                        required property string modelData
+                        width: 58
+                        height: 24
+                        radius: 6
+                        color: shell.selectedTargetFormat === modelData ? shell.accent : "#303e4d"
+                        border.color: shell.selectedTargetFormat === modelData ? "#f2b078" : "#4b5b6e"
+                        Label {
+                            anchors.centerIn: parent
+                            text: "." + parent.modelData
+                            color: "white"
+                            font.pixelSize: 11
+                            font.bold: shell.selectedTargetFormat === parent.modelData
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: {
+                                shell.selectedTargetFormat = parent.modelData
+                                shell.statusMessage = "Target set to ." + parent.modelData
+                            }
+                        }
+                    }
+                }
+                Item { Layout.fillWidth: true }
             }
 
             ListView {

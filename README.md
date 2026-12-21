@@ -1,22 +1,45 @@
-# OMNIFORM-
-A cross-platform, offline-first file transformation platform featuring an intuitive radial interface, universal file conversion, advanced editing, compression, metadata management, batch processing, automated workflows, extensible plugins and optional local AI. Built for Linux, Windows and macOS with performance and privacy at its core.
-# OMNIFORM
+# OMNIFORM — Every format. One application.
 
-Every format. One application.
+The open-source, offline-first file transformation platform for converting, editing, compressing, organizing, and automating files across Linux, Windows, and macOS.
 
-OMNIFORM is an offline-first, cross-platform file transformation platform for Linux, Windows, and macOS. The shared engine is written in Rust; the desktop shell and native integrations remain separate from the processing core.
+> **Open any file, perform any safe transformation, on any desktop, without uploading it or needing five separate applications.**
 
-## Current status
+## Core Principles
 
-The repository is moving from the P00 foundation into the first implementation batch. The current branch adds the core inspection/job primitives, provider contracts, a Qt/QML desktop shell, platform integration scaffolding, security tests, and CI smoke checks as those workstreams land.
+- **Free and open-source** (`Apache-2.0` workspace core; explicit external provider licensing boundaries in [`docs/LICENSING.md`](docs/LICENSING.md))
+- **Cross-platform**: Linux, Windows, and macOS
+- **Offline-first**: No account requirement, no mandatory network or cloud upload
+- **Broad format coverage**: Media, documents, images, archives, metadata, and structured data
+- **Powered by reliable engines**: Built-in pure-Rust transformations plus isolated adapters for FFmpeg, LibreOffice, QPDF, ImageMagick, and Pandoc
+- **Non-destructive by default**: Atomic temporary staging, collision-safe outputs, and explicit overwrite policies
+- **Transparent capability discovery**: Automatic provider and platform capability probing (`omniform doctor`)
+- **Simple yet scriptable**: Radial Qt/QML desktop shell backed by a full CLI, conversion graph, and workflow DAGs
+- **Extensible & secure**: Permissioned plugin manifests, shell-free process invocation, and archive/path traversal defenses
 
-## Build
+## Quick Start
 
 ```bash
-cargo test --workspace
-cargo run -p omniform -- --help
+# Inspect file kind, MIME type, and detection source
+omniform inspect sample.bin
+
+# Check local runtime, platform integration, and available external providers
+omniform doctor
+
+# Query supported conversion paths and loss profiles
+omniform graph csv
+
+# Convert non-destructively (atomic output staging)
+omniform convert input.csv output.jsonl
+omniform batch *.csv --to tsv --outdir out/
+omniform dedupe lines.txt unique.txt
+omniform copy source.bin dest.bin --backup
+omniform hash artifact.tar.gz
+omniform workflow pipeline.json
 ```
 
-Core operations are local by default. The project does not upload files or require an account. Provider dependencies will be detected explicitly before use, and source files are preserved by default.
+## Architecture & Status
 
-See [docs/ROADMAP.md](docs/ROADMAP.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and [docs/GATES.md](docs/GATES.md) for the implementation plan and acceptance criteria.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Core/UI separation, provider contracts, and security boundaries
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Phases P00–P09 and acceptance gates
+- [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md) — Current verified engineering state
+- [`docs/GATES.md`](docs/GATES.md) — Gate-by-gate verification evidence

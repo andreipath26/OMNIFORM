@@ -7,14 +7,121 @@ JobController::JobController(QString coreExecutable, QObject *parent)
     : QObject(parent), m_coreExecutable(std::move(coreExecutable)) {}
 
 bool JobController::operationSupported(const QString &operation) const {
-    return operation == QLatin1String("Metadata");
+    return operation == QLatin1String("Metadata")
+           || operation == QLatin1String("Convert")
+           || operation == QLatin1String("Compress")
+           || operation == QLatin1String("Extract");
 }
 
 QString JobController::operationProvider(const QString &operation) const {
-    if (operation == QLatin1String("Metadata")) {
+    if (operation == QLatin1String("Metadata")
+        || operation == QLatin1String("Convert")
+        || operation == QLatin1String("Compress")
+        || operation == QLatin1String("Extract")) {
         return QStringLiteral("omniform-core (local)");
     }
     return QStringLiteral("not registered");
+}
+
+QStringList JobController::availableTargets(const QString &urlOrPath) const {
+    const QUrl url(urlOrPath);
+    const QString local = url.isLocalFile() ? url.toLocalFile() : urlOrPath;
+    const int dot = local.lastIndexOf(QLatin1Char('.'));
+    if (dot < 0 || dot + 1 >= local.size()) {
+        return {};
+    }
+    const QString ext = local.mid(dot + 1).toLower();
+
+    QProcess probe;
+    probe.start(m_coreExecutable, {QStringLiteral("graph"), ext});
+    if (!probe.waitForStarted(2000) || !probe.waitForFinished(2000) || probe.exitCode() != 0) {
+        return {};
+    }
+
+    QStringList targets;
+    const QString stdoutText = QString::fromUtf8(probe.readAllStandardOutput());
+    for (const QString &line : stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+        const int arrow = line.indexOf(QStringLiteral(" -> "));
+        if (arrow < 0) {
+            continue;
+        }
+        const QString rest = line.mid(arrow + 4);
+        const int space = rest.indexOf(QLatin1Char(' '));
+        const QString target = (space > 0 ? rest.left(space) : rest).trimmed();
+        if (!target.isEmpty() && !targets.contains(target)) {
+            targets.append(target);
+        }
+    }
+    return targets;
+}
+
+void JobController::runConvert(const QString &url, const QString &targetExt) {
+    const QUrl parsed(url);
+    const QString inputPath = parsed.isLocalFile() ? parsed.toLocalFile() : url;
+    if (inputPath.trimmed().isEmpty() || targetExt.trimmed().isEmpty()) {
+        setState(QStringLiteral("failed"));
+        setProgress(0);
+        setOutput(QString());
+        setError(QStringLiteral("Select a file and target format first."));
+        return;
+    }
+
+    const int dot = inputPath.lastIndexOf(QLatin1Char('.'));
+    const QString stem = dot > 0 ? inputPath.left(dot) : inputPath;
+    const QString cleanExt = targetExt.trimmed().toLower();
+    const QString outputPath = inputPath.endsWith(QLatin1Char('.') + cleanExt, Qt::CaseInsensitive)
+                                   ? (stem + QStringLiteral(".formatted.") + cleanExt)
+                                   : (stem + QLatin1Char('.') + cleanExt);
+
+    if (m_process) {
+        m_process->kill();
+        m_process->deleteLater();
+        m_process = nullptr;
+    }
+
+    setState(QStringLiteral("running"));
+    setProgress(25);
+    setOutput(QString());
+    setError(QString());
+    setProviderStatus(operationProvider(QStringLiteral("Convert")));
+
+    QStringList args;
+    args << QStringLiteral("convert") << inputPath << outputPath;
+
+    m_process = new QProcess(this);
+    connect(m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
+                const QString stdoutText = QString::fromUtf8(m_process->readAllStandardOutput()).trimmed();
+                const QString stderrText = QString::fromUtf8(m_process->readAllStandardError()).trimmed();
+                if (exitStatus == QProcess::NormalExit && exitCode == 0) {
+                    setProgress(100);
+                    setState(QStringLiteral("succeeded"));
+                    setOutput(stdoutText);
+                    setError(QString());
+                } else {
+                    setProgress(100);
+                    setState(QStringLiteral("failed"));
+                    setOutput(stdoutText);
+                    setError(stderrText.isEmpty()
+                                 ? QStringLiteral("Core process exited with code %1").arg(exitCode)
+                                 : stderrText);
+                }
+                m_process->deleteLater();
+                m_process = nullptr;
+            });
+
+    connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
+        if (!m_process) {
+            return;
+        }
+        setProgress(0);
+        setState(QStringLiteral("failed"));
+        setError(m_process->errorString());
+        m_process->deleteLater();
+        m_process = nullptr;
+    });
+
+    m_process->start(m_coreExecutable, args);
 }
 
 void JobController::runOperation(const QString &operation, const QStringList &urls) {
@@ -46,6 +153,28 @@ void JobController::runOperation(const QString &operation, const QStringList &ur
         return;
     }
 
+    QStringList args;
+    if (operation == QLatin1String("Convert")) {
+        const QStringList targets = availableTargets(localPaths.first());
+        if (!targets.isEmpty()) {
+            runConvert(localPaths.first(), targets.first());
+            return;
+        }
+        setState(QStringLiteral("failed"));
+        setProgress(0);
+        setOutput(QString());
+        setError(QStringLiteral("No conversion targets registered for ") + localPaths.first());
+        return;
+    } else if (operation == QLatin1String("Compress")) {
+        const QString first = localPaths.first();
+        args << QStringLiteral("archive") << QStringLiteral("create") << (first + QStringLiteral(".tar")) << localPaths;
+    } else if (operation == QLatin1String("Extract")) {
+        const QString first = localPaths.first();
+        args << QStringLiteral("archive") << QStringLiteral("extract") << first << (first + QStringLiteral("_extracted"));
+    } else {
+        args << QStringLiteral("inspect") << localPaths;
+    }
+
     if (m_process) {
         m_process->kill();
         m_process->deleteLater();
@@ -57,10 +186,6 @@ void JobController::runOperation(const QString &operation, const QStringList &ur
     setOutput(QString());
     setError(QString());
     setProviderStatus(operationProvider(operation));
-
-    QStringList args;
-    args.append(QStringLiteral("inspect"));
-    args.append(localPaths);
 
     m_process = new QProcess(this);
     connect(m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
@@ -130,5 +255,16 @@ void JobController::setProviderStatus(const QString &status) {
     if (m_providerStatus != status) {
         m_providerStatus = status;
         emit providerStatusChanged();
+    }
+}
+
+void JobController::cancelJob() {
+    if (m_process) {
+        m_process->kill();
+        m_process->deleteLater();
+        m_process = nullptr;
+        setProgress(0);
+        setState(QStringLiteral("cancelled"));
+        setError(QStringLiteral("Job cancelled by user"));
     }
 }

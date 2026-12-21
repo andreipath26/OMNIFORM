@@ -1,21 +1,33 @@
-use omniform_core::data::{
-    bmp_to_ppm, csv_to_jsonl, csv_to_tsv, format_json, ppm_to_bmp, sha256_hex, tsv_to_csv,
+use omniform_core::archive::{
+    create_tar, create_zip, extract_tar, extract_zip, list_tar, list_zip, DEFAULT_MAX_EXTRACT_BYTES,
 };
-use omniform_core::graph::ConversionGraph;
+use omniform_core::data::{
+    bmp_to_ppm, csv_to_jsonl, csv_to_tsv, dedupe_lines, find_duplicates, format_json, html_to_text,
+    markdown_to_html, ppm_to_bmp, sha256_hex, tsv_to_csv,
+};
+use omniform_core::graph::{ConversionEdge, ConversionGraph};
 use omniform_core::store::JobStore;
 use omniform_core::{atomic_write, inspect_file, Job, VERSION};
+use omniform_editors::{EditorOperation, JobPlan, OverwritePolicy};
+use omniform_local_ai::{
+    LocalArtifactChecker, ModelAvailability, ModelCapability, ModelFormat, ModelManifest,
+    OfflinePolicy, ResourceLimits, Task,
+};
 use omniform_providers::{
-    ffmpeg, ffmpeg_transcode, libreoffice, libreoffice_document_to_pdf, qpdf, qpdf_check, Provider,
+    exiftool, exiftool_inspect, exiftool_strip_metadata, ffmpeg, ffmpeg_extract_audio,
+    ffmpeg_probe, ffmpeg_transcode, imagemagick, imagemagick_convert, libreoffice,
+    libreoffice_document_to_pdf, pandoc, pandoc_convert, qpdf, qpdf_check, qpdf_merge, Provider,
     SystemCommandRunner,
 };
 use omniform_workflows::{
-    execute as execute_workflow, CancellationToken, Step, StepExecutor, Workflow,
+    execute as execute_workflow, CancellationToken, PluginManifest, Step, StepExecutor, Workflow,
 };
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
@@ -23,6 +35,17 @@ fn main() -> ExitCode {
         Some("inspect") => inspect(args.collect()),
         Some("doctor") => doctor(),
         Some("convert") => convert(args.collect()),
+        Some("batch") => batch_convert(args.collect()),
+        Some("dedupe") => dedupe_cmd(args.collect()),
+        Some("copy") => copy_cmd(args.collect()),
+        Some("archive") => archive_cmd(args.collect()),
+        Some("duplicates") => duplicates_cmd(args.collect()),
+        Some("pdf") => pdf_cmd(args.collect()),
+        Some("media") => media_cmd(args.collect()),
+        Some("metadata") => metadata_cmd(args.collect()),
+        Some("plugin") => plugin_cmd(args.collect()),
+        Some("ai") => ai_cmd(args.collect()),
+        Some("bench") => bench_cmd(),
         Some("hash") => hash_files(args.collect()),
         Some("graph") => query_graph(args.collect()),
         Some("workflow") => run_workflow_cmd(args.collect()),
@@ -95,7 +118,7 @@ fn doctor() -> ExitCode {
         temp.display(),
         temp_ok
     );
-    println!("provider.builtin-data: available (json, csv, tsv, jsonl)");
+    println!("provider.builtin-data: available (json, csv, tsv, jsonl, md, html, txt)");
     println!("provider.builtin-image: available (bmp, ppm)");
 
     let runner = SystemCommandRunner;
@@ -103,6 +126,9 @@ fn doctor() -> ExitCode {
         ffmpeg("ffmpeg", runner).discover(),
         libreoffice("soffice", runner).discover(),
         qpdf("qpdf", runner).discover(),
+        imagemagick("magick", runner).discover(),
+        pandoc("pandoc", runner).discover(),
+        exiftool("exiftool", runner).discover(),
     ] {
         let detail = status.version.as_deref().unwrap_or(status.detail.as_str());
         println!(
@@ -196,8 +222,6 @@ fn execute_convert(
     let path = graph
         .find_path(&from_ext, &to_ext)
         .ok_or_else(|| format!("no conversion path from '{from_ext}' to '{to_ext}'"))?;
-    let edge = &path[0];
-
     let mut job = Job::new(
         format!("convert:{from_ext}->{to_ext}"),
         vec![input.to_path_buf()],
@@ -205,7 +229,62 @@ fn execute_convert(
     );
     job.start();
 
-    let result = match (from_ext.as_str(), to_ext.as_str()) {
+    let mut temps: Vec<PathBuf> = Vec::new();
+    let mut current_input = input.to_path_buf();
+    let mut hop_providers = Vec::with_capacity(path.len());
+    let mut worst_loss = path[0].loss;
+
+    let mut exec_result: Result<(), String> = Ok(());
+    for (idx, edge) in path.iter().enumerate() {
+        if edge.loss > worst_loss {
+            worst_loss = edge.loss;
+        }
+        hop_providers.push(edge.provider);
+        let is_last = idx + 1 == path.len();
+        let step_output = if is_last {
+            output.to_path_buf()
+        } else {
+            let tmp = env::temp_dir().join(format!(
+                "omniform-hop-{}-{idx}.{}",
+                std::process::id(),
+                edge.to
+            ));
+            let _ = fs::remove_file(&tmp);
+            temps.push(tmp.clone());
+            tmp
+        };
+        if let Err(err) = execute_single_hop(&current_input, &step_output, edge, compact) {
+            exec_result = Err(err);
+            break;
+        }
+        current_input = step_output;
+    }
+
+    for tmp in temps {
+        let _ = fs::remove_file(tmp);
+    }
+
+    if let Err(err) = exec_result {
+        job.fail(&err);
+        return Err(err);
+    }
+    job.succeed();
+    Ok(format!(
+        "converted {} -> {} via {} ({})",
+        input.display(),
+        output.display(),
+        hop_providers.join(" -> "),
+        worst_loss
+    ))
+}
+
+fn execute_single_hop(
+    input: &Path,
+    output: &Path,
+    edge: &ConversionEdge,
+    compact: bool,
+) -> Result<(), String> {
+    match (edge.from, edge.to) {
         ("json", "json") => {
             let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
             let formatted = format_json(&text, !compact).map_err(|e| e.to_string())?;
@@ -223,6 +302,14 @@ fn execute_convert(
             let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
             let jsonl = csv_to_jsonl(&text).map_err(|e| e.to_string())?;
             atomic_write(output, jsonl.as_bytes()).map_err(|e| e.to_string())
+        }
+        ("md", "html") => {
+            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
+            atomic_write(output, markdown_to_html(&text).as_bytes()).map_err(|e| e.to_string())
+        }
+        ("html", "txt") => {
+            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
+            atomic_write(output, html_to_text(&text).as_bytes()).map_err(|e| e.to_string())
         }
         ("bmp", "ppm") => {
             let bytes = fs::read(input).map_err(|e| e.to_string())?;
@@ -258,24 +345,27 @@ fn execute_convert(
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         }
+        _ if edge.provider == "imagemagick" => {
+            let provider = imagemagick("magick", SystemCommandRunner);
+            let inv = imagemagick_convert(input, output).map_err(|e| e.to_string())?;
+            provider
+                .execute(&inv)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        _ if edge.provider == "pandoc" => {
+            let provider = pandoc("pandoc", SystemCommandRunner);
+            let inv = pandoc_convert(input, output).map_err(|e| e.to_string())?;
+            provider
+                .execute(&inv)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
         _ => Err(format!(
-            "provider '{}' is not wired for '{from_ext}' -> '{to_ext}'",
-            edge.provider
+            "provider '{}' is not wired for '{}' -> '{}'",
+            edge.provider, edge.from, edge.to
         )),
-    };
-
-    if let Err(err) = result {
-        job.fail(&err);
-        return Err(err);
     }
-    job.succeed();
-    Ok(format!(
-        "converted {} -> {} via {} ({})",
-        input.display(),
-        output.display(),
-        edge.provider,
-        edge.loss
-    ))
 }
 
 fn hash_files(paths: Vec<String>) -> ExitCode {
@@ -466,9 +556,511 @@ fn list_jobs(args: Vec<String>) -> ExitCode {
     }
 }
 
+fn batch_convert(args: Vec<String>) -> ExitCode {
+    let mut to_ext: Option<String> = None;
+    let mut outdir: Option<PathBuf> = None;
+    let mut force = false;
+    let mut inputs = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--to" => to_ext = iter.next(),
+            "--outdir" => outdir = iter.next().map(PathBuf::from),
+            "--force" | "-f" => force = true,
+            _ => inputs.push(PathBuf::from(arg)),
+        }
+    }
+    let Some(ext) = to_ext else {
+        eprintln!("usage: omniform batch <FILE>... --to <EXT> [--outdir <DIR>] [--force]");
+        return ExitCode::from(2);
+    };
+    if inputs.is_empty() {
+        eprintln!("batch requires at least one input file");
+        return ExitCode::from(2);
+    }
+    match execute_batch(&inputs, &ext, outdir.as_deref(), force) {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("batch failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn execute_batch(
+    inputs: &[PathBuf],
+    to_ext: &str,
+    outdir: Option<&Path>,
+    force: bool,
+) -> Result<Vec<String>, String> {
+    let ext = to_ext.trim_start_matches('.').to_ascii_lowercase();
+    if ext.is_empty() {
+        return Err("target extension must not be empty".into());
+    }
+    if let Some(dir) = outdir {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let mut summaries = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let stem = input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("invalid input filename: {}", input.display()))?;
+        let target_dir = outdir.unwrap_or_else(|| input.parent().unwrap_or_else(|| Path::new(".")));
+        let output = target_dir.join(format!("{stem}.{ext}"));
+        summaries.push(execute_convert(input, &output, force, false)?);
+    }
+    Ok(summaries)
+}
+
+fn dedupe_cmd(args: Vec<String>) -> ExitCode {
+    let mut force = false;
+    let mut positional = Vec::new();
+    for arg in args {
+        if arg == "--force" || arg == "-f" {
+            force = true;
+        } else {
+            positional.push(arg);
+        }
+    }
+    if positional.len() != 2 {
+        eprintln!("usage: omniform dedupe <INPUT> <OUTPUT> [--force]");
+        return ExitCode::from(2);
+    }
+    let input = Path::new(&positional[0]);
+    let output = Path::new(&positional[1]);
+    if input == output {
+        eprintln!("dedupe failed: output path must differ from input path");
+        return ExitCode::from(1);
+    }
+    if output.exists() {
+        if !force {
+            eprintln!("dedupe failed: output already exists: {}", output.display());
+            return ExitCode::from(1);
+        }
+        if let Err(err) = fs::remove_file(output) {
+            eprintln!("dedupe failed: {err}");
+            return ExitCode::from(1);
+        }
+    }
+    match fs::read_to_string(input) {
+        Ok(content) => {
+            let deduped = dedupe_lines(&content);
+            if let Err(err) = atomic_write(output, deduped.as_bytes()) {
+                eprintln!("dedupe failed: {err}");
+                return ExitCode::from(1);
+            }
+            println!("deduplicated {} -> {}", input.display(), output.display());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("dedupe failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn copy_cmd(args: Vec<String>) -> ExitCode {
+    let mut backup = false;
+    let mut positional = Vec::new();
+    for arg in args {
+        if arg == "--backup" {
+            backup = true;
+        } else {
+            positional.push(arg);
+        }
+    }
+    if positional.len() != 2 {
+        eprintln!("usage: omniform copy <INPUT> <OUTPUT> [--backup]");
+        return ExitCode::from(2);
+    }
+    let policy = if backup {
+        OverwritePolicy::BackupThenReplace
+    } else {
+        OverwritePolicy::Never
+    };
+    let plan = match JobPlan::build(
+        Path::new(&positional[0]),
+        Path::new(&positional[1]),
+        EditorOperation::Copy,
+        policy,
+    ) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("copy failed: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    match plan.execute_copy() {
+        Ok(()) => {
+            println!("copied {} -> {}", positional[0], positional[1]);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("copy failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn archive_cmd(args: Vec<String>) -> ExitCode {
+    match args.first().map(String::as_str) {
+        Some("create") if args.len() >= 3 => {
+            let out = Path::new(&args[1]);
+            let inputs: Vec<PathBuf> = args[2..].iter().map(PathBuf::from).collect();
+            let ext = out
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let res = match ext.as_str() {
+                "tar" => create_tar(out, &inputs),
+                "zip" => create_zip(out, &inputs),
+                _ => {
+                    eprintln!(
+                        "unsupported archive format (use .tar or .zip): {}",
+                        out.display()
+                    );
+                    return ExitCode::from(2);
+                }
+            };
+            match res {
+                Ok(n) => {
+                    println!("archived {n} file(s) -> {}", out.display());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("archive create failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("list") if args.len() == 2 => {
+            let archive = Path::new(&args[1]);
+            let ext = archive
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let res = match ext.as_str() {
+                "tar" => list_tar(archive),
+                "zip" => list_zip(archive),
+                _ => {
+                    eprintln!("unsupported archive format: {}", archive.display());
+                    return ExitCode::from(2);
+                }
+            };
+            match res {
+                Ok(entries) => {
+                    for e in entries {
+                        println!(
+                            "{:?}\t{} bytes\tsafe={}\t{}",
+                            e.kind, e.size, e.safe, e.name
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("archive list failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("extract") if args.len() == 3 => {
+            let archive = Path::new(&args[1]);
+            let dest = Path::new(&args[2]);
+            let ext = archive
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let res = match ext.as_str() {
+                "tar" => extract_tar(archive, dest, DEFAULT_MAX_EXTRACT_BYTES),
+                "zip" => extract_zip(archive, dest, DEFAULT_MAX_EXTRACT_BYTES),
+                _ => {
+                    eprintln!("unsupported archive format: {}", archive.display());
+                    return ExitCode::from(2);
+                }
+            };
+            match res {
+                Ok(files) => {
+                    println!("extracted {} file(s) -> {}", files.len(), dest.display());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("archive extract failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: omniform archive <create <OUT.(tar|zip)> <FILE>... | list <ARCHIVE> | extract <ARCHIVE> <DIR>>");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn duplicates_cmd(args: Vec<String>) -> ExitCode {
+    if args.is_empty() {
+        eprintln!("usage: omniform duplicates <FILE_OR_DIR>...");
+        return ExitCode::from(2);
+    }
+    let mut files = Vec::new();
+    for raw in args {
+        let p = PathBuf::from(raw);
+        if p.is_dir() {
+            if let Ok(entries) = fs::read_dir(&p) {
+                for entry in entries.flatten() {
+                    if entry.path().is_file() {
+                        files.push(entry.path());
+                    }
+                }
+            }
+        } else {
+            files.push(p);
+        }
+    }
+    match find_duplicates(&files) {
+        Ok(groups) if groups.is_empty() => {
+            println!("no duplicate files found ({} scanned)", files.len());
+            ExitCode::SUCCESS
+        }
+        Ok(groups) => {
+            for (digest, paths) in groups {
+                println!("sha256:{digest}");
+                for path in paths {
+                    println!("  {}", path.display());
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("duplicates failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn pdf_cmd(args: Vec<String>) -> ExitCode {
+    let provider = qpdf("qpdf", SystemCommandRunner);
+    match args.first().map(String::as_str) {
+        Some("check") if args.len() == 2 => match qpdf_check(&args[1])
+            .map_err(|e| e.to_string())
+            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
+        {
+            Ok(out) => {
+                println!(
+                    "pdf check ok{}",
+                    if out.stdout.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", out.stdout.trim())
+                    }
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("pdf check failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        Some("merge") if args.len() >= 3 => {
+            let out_path = Path::new(&args[1]);
+            let inputs: Vec<&str> = args[2..].iter().map(String::as_str).collect();
+            match qpdf_merge(&inputs, out_path)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("merged {} PDF(s) -> {}", inputs.len(), out_path.display());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("pdf merge failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: omniform pdf <check <FILE> | merge <OUT.pdf> <IN1.pdf>...>");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn media_cmd(args: Vec<String>) -> ExitCode {
+    let provider = ffmpeg("ffmpeg", SystemCommandRunner);
+    match args.first().map(String::as_str) {
+        Some("extract-audio") if args.len() == 3 => match ffmpeg_extract_audio(&args[1], &args[2])
+            .map_err(|e| e.to_string())
+            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
+        {
+            Ok(_) => {
+                println!("extracted audio {} -> {}", args[1], args[2]);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("extract-audio failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        Some("probe") if args.len() == 2 => {
+            let ffprobe = ffmpeg("ffprobe", SystemCommandRunner);
+            match ffmpeg_probe(&args[1])
+                .map_err(|e| e.to_string())
+                .and_then(|inv| ffprobe.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(out) => {
+                    println!("{}", out.stdout);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("media probe failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: omniform media <extract-audio <IN> <OUT> | probe <IN>>");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn metadata_cmd(args: Vec<String>) -> ExitCode {
+    let provider = exiftool("exiftool", SystemCommandRunner);
+    match args.first().map(String::as_str) {
+        Some("inspect") if args.len() == 2 => match exiftool_inspect(&args[1])
+            .map_err(|e| e.to_string())
+            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
+        {
+            Ok(out) => {
+                println!("{}", out.stdout);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("metadata inspect failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        Some("strip") if args.len() == 3 => match exiftool_strip_metadata(&args[1], &args[2])
+            .map_err(|e| e.to_string())
+            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
+        {
+            Ok(_) => {
+                println!("stripped metadata {} -> {}", args[1], args[2]);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("metadata strip failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        _ => {
+            eprintln!("usage: omniform metadata <inspect <FILE> | strip <IN> <OUT>>");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn plugin_cmd(args: Vec<String>) -> ExitCode {
+    match args.as_slice() {
+        [sub, path] if sub == "validate" => {
+            let raw = match fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("failed to read plugin manifest: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            match PluginManifest::from_json(&raw) {
+                Ok(manifest) => {
+                    println!(
+                        "plugin valid: {} v{} ({} permission(s))",
+                        manifest.id,
+                        manifest.version,
+                        manifest.permissions.len()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("invalid plugin manifest: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: omniform plugin validate <MANIFEST_JSON>");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn ai_cmd(args: Vec<String>) -> ExitCode {
+    match args.as_slice() {
+        [sub, artifact] if sub == "check" => {
+            let manifest = ModelManifest {
+                id: "local-check".into(),
+                display_name: "Local Model Artifact".into(),
+                version: "1.0.0".into(),
+                format: ModelFormat::Onnx,
+                artifact: PathBuf::from(artifact),
+                sha256: None,
+                capabilities: vec![ModelCapability {
+                    task: Task::Classification,
+                    input_mime: "application/octet-stream",
+                    output_kind: "json",
+                }],
+                resources: ResourceLimits::conservative(),
+                offline_only: true,
+            };
+            match LocalArtifactChecker.check(&manifest, OfflinePolicy::RequireLocalArtifact) {
+                Ok(status) => {
+                    println!("available={} detail={}", status.available, status.detail);
+                    if status.available {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                Err(err) => {
+                    eprintln!("ai check failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: omniform ai check <MODEL_ARTIFACT_PATH>");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn bench_cmd() -> ExitCode {
+    let payload = vec![0x5au8; 4 * 1024 * 1024];
+    let t0 = Instant::now();
+    let digest = sha256_hex(&payload);
+    let sha_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let csv_sample = "a,b,c\n".repeat(10_000);
+    let t1 = Instant::now();
+    let tsv = csv_to_tsv(&csv_sample);
+    let csv_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    println!("OMNIFORM micro-benchmark");
+    println!("sha256_4mib_ms: {sha_ms:.2} (digest={})", &digest[..12]);
+    println!("csv_to_tsv_10k_rows_ms: {csv_ms:.2} (bytes={})", tsv.len());
+    ExitCode::SUCCESS
+}
+
 fn print_help() {
     println!(
-        "OMNIFORM {VERSION}\n\nUSAGE:\n    omniform inspect <FILE>...\n    omniform convert <INPUT> <OUTPUT> [--force] [--compact]\n    omniform hash <FILE>...\n    omniform graph <FROM> [<TO>]\n    omniform workflow <WORKFLOW_JSON>\n    omniform jobs [--dir <STATE_DIR>]\n    omniform doctor\n    omniform --version\n    omniform --help\n\nCOMMANDS:\n    inspect    Detect file kind, MIME type and basic metadata\n    convert    Convert a file non-destructively with loss awareness\n    hash       Compute SHA-256 checksums\n    graph      Query supported conversion paths and loss profiles\n    workflow   Validate and execute a local workflow DAG JSON file\n    jobs       Inspect and recover persisted job records\n    doctor     Check the local runtime, temp workspace, and providers"
+        "OMNIFORM {VERSION}\n\nUSAGE:\n    omniform inspect <FILE>...\n    omniform convert <INPUT> <OUTPUT> [--force] [--compact]\n    omniform batch <FILE>... --to <EXT> [--outdir <DIR>] [--force]\n    omniform dedupe <INPUT> <OUTPUT> [--force]\n    omniform copy <INPUT> <OUTPUT> [--backup]\n    omniform archive <create|list|extract> ...\n    omniform duplicates <FILE_OR_DIR>...\n    omniform pdf <check|merge> ...\n    omniform media <extract-audio|probe> ...\n    omniform metadata <inspect|strip> ...\n    omniform plugin validate <MANIFEST_JSON>\n    omniform ai check <MODEL_ARTIFACT_PATH>\n    omniform bench\n    omniform hash <FILE>...\n    omniform graph <FROM> [<TO>]\n    omniform workflow <WORKFLOW_JSON>\n    omniform jobs [--dir <STATE_DIR>]\n    omniform doctor\n    omniform --version\n    omniform --help"
     );
 }
 
@@ -516,6 +1108,57 @@ mod tests {
         let report = execute_workflow(&wf, &BTreeMap::new(), &NoCancel, &mut exec).unwrap();
         assert_eq!(report.statuses.len(), 2);
         assert_eq!(fs::read_to_string(&output).unwrap(), "col1\tcol2\n1\t2");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cli_batch_converts_multiple_files_into_outdir() {
+        let dir = env::temp_dir().join(format!("omniform-cli-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let outdir = dir.join("out");
+        fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("a.csv");
+        let f2 = dir.join("b.csv");
+        fs::write(&f1, "k,v\n1,2\n").unwrap();
+        fs::write(&f2, "k,v\n3,4\n").unwrap();
+
+        let res = execute_batch(&[f1, f2], "tsv", Some(&outdir), false).unwrap();
+        assert_eq!(res.len(), 2);
+        assert_eq!(
+            fs::read_to_string(outdir.join("a.tsv")).unwrap(),
+            "k\tv\n1\t2"
+        );
+        assert_eq!(
+            fs::read_to_string(outdir.join("b.tsv")).unwrap(),
+            "k\tv\n3\t4"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cli_convert_executes_multi_hop_pipelines() {
+        let dir = env::temp_dir().join(format!("omniform-cli-hop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let tsv = dir.join("rows.tsv");
+        let jsonl = dir.join("rows.jsonl");
+        fs::write(&tsv, "name\trole\nAda\tengineer\n").unwrap();
+        let summary = execute_convert(&tsv, &jsonl, false, false).unwrap();
+        assert!(summary.contains("builtin-data -> builtin-data"));
+        assert_eq!(
+            fs::read_to_string(&jsonl).unwrap(),
+            "{\"name\":\"Ada\",\"role\":\"engineer\"}"
+        );
+
+        let md = dir.join("note.md");
+        let txt = dir.join("note.txt");
+        fs::write(&md, "# Hello\n\n- item\n").unwrap();
+        let md_summary = execute_convert(&md, &txt, false, false).unwrap();
+        assert!(md_summary.contains("lossy"));
+        let plain = fs::read_to_string(&txt).unwrap();
+        assert!(plain.contains("Hello"));
+        assert!(plain.contains("item"));
         let _ = fs::remove_dir_all(dir);
     }
 }

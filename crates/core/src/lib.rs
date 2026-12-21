@@ -1,4 +1,5 @@
 //! Platform-independent processing primitives used by OMNIFORM.
+pub mod archive;
 pub mod data;
 pub mod graph;
 pub mod store;
