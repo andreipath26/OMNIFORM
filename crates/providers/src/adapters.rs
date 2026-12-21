@@ -327,6 +327,127 @@ pub fn qpdf_extract_pages(
     ]))
 }
 
+/// Build a QPDF stream-compression invocation.
+pub fn qpdf_compress(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("qpdf", input.as_ref())?;
+    let output = validate_output("qpdf", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        "--object-streams=generate".to_owned(),
+        "--compress-streams=y".to_owned(),
+        "--recompress-flate".to_owned(),
+        input,
+        output,
+    ]))
+}
+
+/// Build a QPDF AES-256 encryption invocation.
+pub fn qpdf_encrypt(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    user_password: &str,
+    owner_password: &str,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("qpdf", input.as_ref())?;
+    let output = validate_output("qpdf", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        "--encrypt".to_owned(),
+        user_password.to_owned(),
+        owner_password.to_owned(),
+        "256".to_owned(),
+        "--".to_owned(),
+        input,
+        output,
+    ]))
+}
+
+/// Build a QPDF authorized decryption invocation.
+pub fn qpdf_decrypt(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    password: &str,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("qpdf", input.as_ref())?;
+    let output = validate_output("qpdf", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        format!("--password={password}"),
+        "--decrypt".to_owned(),
+        input,
+        output,
+    ]))
+}
+
+/// Build an ImageMagick flip invocation (`horizontal` or `vertical`).
+pub fn imagemagick_flip(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    vertical: bool,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("imagemagick", input.as_ref())?;
+    let output = validate_output("imagemagick", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        input,
+        if vertical { "-flip" } else { "-flop" }.to_owned(),
+        output,
+    ]))
+}
+
+/// Build an ImageMagick text-watermark invocation.
+pub fn imagemagick_watermark(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    label: &str,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("imagemagick", input.as_ref())?;
+    let output = validate_output("imagemagick", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        input,
+        "-gravity".to_owned(),
+        "SouthEast".to_owned(),
+        "-pointsize".to_owned(),
+        "18".to_owned(),
+        "-fill".to_owned(),
+        "rgba(255,255,255,0.7)".to_owned(),
+        "-annotate".to_owned(),
+        "+12+12".to_owned(),
+        label.to_owned(),
+        output,
+    ]))
+}
+
+/// Build an ImageMagick color-profile / metadata-strip invocation.
+pub fn imagemagick_strip_profile(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("imagemagick", input.as_ref())?;
+    let output = validate_output("imagemagick", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![input, "-strip".to_owned(), output]))
+}
+
+/// Build an FFmpeg single-frame extraction invocation at timestamp `ts`.
+pub fn ffmpeg_extract_frame(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    timestamp: &str,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("ffmpeg", input.as_ref())?;
+    let output = validate_output("ffmpeg", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        "-nostdin".to_owned(),
+        "-y".to_owned(),
+        "-ss".to_owned(),
+        timestamp.to_owned(),
+        "-i".to_owned(),
+        input,
+        "-vframes".to_owned(),
+        "1".to_owned(),
+        output,
+    ]))
+}
+
 fn validate_input(provider: &'static str, path: &Path) -> Result<String, ProviderError> {
     validate_path(provider, path, "input path must not be empty")
 }

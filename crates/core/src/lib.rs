@@ -425,6 +425,43 @@ impl Job {
             self.progress_percent = percent.min(100);
         }
     }
+    pub fn retry(&mut self) -> bool {
+        if matches!(self.state, JobState::Failed | JobState::Cancelled) {
+            self.state = JobState::Queued;
+            self.progress_percent = 0;
+            self.error = None;
+            self.started_at = None;
+            self.finished_at = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Return a collision-safe output path by appending ` (N)` before the extension if needed.
+pub fn collision_safe_output(path: impl AsRef<Path>) -> PathBuf {
+    let path = path.as_ref();
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let ext = path.extension().and_then(|e| e.to_str());
+    for n in 1..10_000 {
+        let candidate_name = match ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        let candidate = parent.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path.to_path_buf()
 }
 fn unix_timestamp() -> u64 {
     SystemTime::now()
@@ -570,5 +607,41 @@ mod tests {
         assert_eq!(job.state, JobState::Succeeded);
         job.cancel();
         assert_eq!(job.state, JobState::Succeeded);
+    }
+
+    #[test]
+    fn job_retry_resets_terminal_non_success_states() {
+        let mut job = Job::new("convert", vec![PathBuf::from("a")], None);
+        assert!(!job.retry());
+        job.start();
+        job.fail("boom");
+        assert!(job.retry());
+        assert_eq!(job.state, JobState::Queued);
+        assert_eq!(job.progress_percent, 0);
+        assert!(job.error.is_none());
+
+        job.start();
+        job.cancel();
+        assert!(job.retry());
+        assert_eq!(job.state, JobState::Queued);
+
+        job.start();
+        job.succeed();
+        assert!(!job.retry());
+    }
+
+    #[test]
+    fn collision_safe_output_increments_suffix() {
+        let dir = std::env::temp_dir().join(format!("omniform-test-col-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("report.pdf");
+        assert_eq!(collision_safe_output(&target), target);
+        fs::write(&target, b"1").unwrap();
+        let first = collision_safe_output(&target);
+        assert_eq!(first, dir.join("report (1).pdf"));
+        fs::write(&first, b"2").unwrap();
+        assert_eq!(collision_safe_output(&target), dir.join("report (2).pdf"));
+        let _ = fs::remove_dir_all(dir);
     }
 }

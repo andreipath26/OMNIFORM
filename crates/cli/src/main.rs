@@ -8,7 +8,7 @@ use omniform_core::data::{
 };
 use omniform_core::graph::{ConversionEdge, ConversionGraph};
 use omniform_core::store::JobStore;
-use omniform_core::{atomic_write, inspect_file, Job, VERSION};
+use omniform_core::{atomic_write, collision_safe_output, inspect_file, Job, VERSION};
 use omniform_editors::{
     validate_permanent_redaction, EditorOperation, JobPlan, OverwritePolicy, PageBounds,
     PermanentRedactionRequest, RedactionRect, RedactionTarget,
@@ -19,11 +19,12 @@ use omniform_local_ai::{
 };
 use omniform_providers::{
     exiftool, exiftool_inspect, exiftool_strip_metadata, ffmpeg, ffmpeg_extract_audio,
-    ffmpeg_normalize, ffmpeg_probe, ffmpeg_transcode, ffmpeg_trim, imagemagick,
-    imagemagick_compress, imagemagick_convert, imagemagick_crop, imagemagick_redact_flattened,
-    imagemagick_resize, imagemagick_rotate, libreoffice, libreoffice_document_to_pdf, pandoc,
-    pandoc_convert, qpdf, qpdf_check, qpdf_extract_pages, qpdf_merge, qpdf_rotate, Provider,
-    SystemCommandRunner,
+    ffmpeg_extract_frame, ffmpeg_normalize, ffmpeg_probe, ffmpeg_transcode, ffmpeg_trim,
+    imagemagick, imagemagick_compress, imagemagick_convert, imagemagick_crop, imagemagick_flip,
+    imagemagick_redact_flattened, imagemagick_resize, imagemagick_rotate,
+    imagemagick_strip_profile, imagemagick_watermark, libreoffice, libreoffice_document_to_pdf,
+    pandoc, pandoc_convert, qpdf, qpdf_check, qpdf_compress, qpdf_decrypt, qpdf_encrypt,
+    qpdf_extract_pages, qpdf_merge, qpdf_rotate, Provider, SystemCommandRunner,
 };
 use omniform_workflows::{
     execute as execute_workflow, CancellationToken, PluginManifest, Step, StepExecutor, Workflow,
@@ -172,20 +173,27 @@ fn doctor() -> ExitCode {
 fn convert(args: Vec<String>) -> ExitCode {
     let mut force = false;
     let mut compact = false;
+    let mut auto_rename = false;
     let mut positional = Vec::new();
     for arg in args {
         match arg.as_str() {
             "--force" | "-f" => force = true,
             "--compact" => compact = true,
+            "--auto-rename" => auto_rename = true,
             _ => positional.push(arg),
         }
     }
     if positional.len() != 2 {
-        eprintln!("usage: omniform convert <INPUT> <OUTPUT> [--force] [--compact]");
+        eprintln!("usage: omniform convert <INPUT> <OUTPUT> [--force] [--compact] [--auto-rename]");
         return ExitCode::from(2);
     }
     let input = PathBuf::from(&positional[0]);
-    let output = PathBuf::from(&positional[1]);
+    let raw_output = PathBuf::from(&positional[1]);
+    let output = if auto_rename && !force {
+        collision_safe_output(&raw_output)
+    } else {
+        raw_output
+    };
     match execute_convert(&input, &output, force, compact) {
         Ok(summary) => {
             println!("{summary}");
@@ -549,41 +557,90 @@ fn run_workflow_cmd(args: Vec<String>) -> ExitCode {
 }
 
 fn list_jobs(args: Vec<String>) -> ExitCode {
-    let dir = if args.len() == 2 && args[0] == "--dir" {
-        PathBuf::from(&args[1])
-    } else {
-        env::temp_dir().join("omniform-jobs")
-    };
-    match JobStore::new(&dir) {
-        Ok(store) => {
-            let recovered = store.recover_interrupted().unwrap_or(0);
-            if recovered > 0 {
-                println!("recovered {recovered} interrupted job(s)");
+    let mut dir = env::temp_dir().join("omniform-jobs");
+    let mut positional: Vec<String> = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--dir" {
+            if let Some(d) = iter.next() {
+                dir = PathBuf::from(d);
             }
-            match store.load_all() {
-                Ok(jobs) if jobs.is_empty() => {
-                    println!("no jobs in {}", dir.display());
-                    ExitCode::SUCCESS
-                }
-                Ok(jobs) => {
-                    for job in jobs {
-                        println!(
-                            "{}  {}  {}  {}%",
-                            job.id, job.operation, job.state, job.progress_percent
-                        );
+        } else {
+            positional.push(arg);
+        }
+    }
+    let store = match JobStore::new(&dir) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("failed to open job store: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let recovered = store.recover_interrupted().unwrap_or(0);
+    if recovered > 0 {
+        println!("recovered {recovered} interrupted job(s)");
+    }
+    let refs: Vec<&str> = positional.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        ["retry", id] => match store.load_all() {
+            Ok(jobs) => {
+                if let Some(mut job) = jobs.into_iter().find(|j| j.id == *id) {
+                    if !job.retry() {
+                        eprintln!("job {id} is in state {} and cannot be retried", job.state);
+                        return ExitCode::from(1);
                     }
+                    if let Err(err) = store.save(&job) {
+                        eprintln!("failed to persist retried job: {err}");
+                        return ExitCode::from(1);
+                    }
+                    println!("re-queued job {} ({})", job.id, job.operation);
                     ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("failed to load jobs: {err}");
+                } else {
+                    eprintln!("job not found: {id}");
                     ExitCode::from(1)
                 }
             }
-        }
-        Err(err) => {
-            eprintln!("failed to open job store: {err}");
-            ExitCode::from(1)
-        }
+            Err(err) => {
+                eprintln!("failed to load jobs: {err}");
+                ExitCode::from(1)
+            }
+        },
+        ["clear"] => match store.load_all() {
+            Ok(jobs) => {
+                let mut removed = 0usize;
+                for job in jobs {
+                    let path = dir.join(format!("{}.json", job.id));
+                    if fs::remove_file(&path).is_ok() {
+                        removed += 1;
+                    }
+                }
+                println!("cleared {removed} job(s) from {}", dir.display());
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("failed to load jobs: {err}");
+                ExitCode::from(1)
+            }
+        },
+        _ => match store.load_all() {
+            Ok(jobs) if jobs.is_empty() => {
+                println!("no jobs in {}", dir.display());
+                ExitCode::SUCCESS
+            }
+            Ok(jobs) => {
+                for job in jobs {
+                    println!(
+                        "{}  {}  {}  {}%",
+                        job.id, job.operation, job.state, job.progress_percent
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("failed to load jobs: {err}");
+                ExitCode::from(1)
+            }
+        },
     }
 }
 
@@ -828,6 +885,62 @@ fn edit_cmd(args: Vec<String>) -> ExitCode {
                 }
             }
         }
+        ["image", "flip", input, output, dir] => {
+            let vertical = match *dir {
+                "v" | "vertical" => true,
+                "h" | "horizontal" => false,
+                _ => {
+                    eprintln!("invalid flip direction (expected h|v): {dir}");
+                    return ExitCode::from(2);
+                }
+            };
+            let p = resolve_imagemagick();
+            match imagemagick_flip(input, output, vertical)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("flipped {input} -> {output} ({dir})");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("edit image flip failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["image", "watermark", input, output, label] => {
+            let p = resolve_imagemagick();
+            match imagemagick_watermark(input, output, label)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("watermarked {input} -> {output}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("edit image watermark failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["image", "strip-profile", input, output] => {
+            let p = resolve_imagemagick();
+            match imagemagick_strip_profile(input, output)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("stripped profile {input} -> {output}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("edit image strip-profile failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         ["media", "trim", input, output, start, dur] => {
             let p = ffmpeg("ffmpeg", runner);
             match ffmpeg_trim(input, output, start, dur)
@@ -840,6 +953,22 @@ fn edit_cmd(args: Vec<String>) -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("edit media trim failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["media", "extract-frame", input, output, timestamp] => {
+            let p = ffmpeg("ffmpeg", runner);
+            match ffmpeg_extract_frame(input, output, timestamp)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("extracted frame {input} -> {output} (@ {timestamp})");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("edit media extract-frame failed: {e}");
                     ExitCode::from(1)
                 }
             }
@@ -1127,8 +1256,49 @@ fn pdf_cmd(args: Vec<String>) -> ExitCode {
                 }
             }
         }
+        Some("compress") if args.len() == 3 => match qpdf_compress(&args[1], &args[2])
+            .map_err(|e| e.to_string())
+            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
+        {
+            Ok(_) => {
+                println!("compressed PDF {} -> {}", args[1], args[2]);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("pdf compress failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        Some("encrypt") if args.len() == 5 => {
+            match qpdf_encrypt(&args[1], &args[2], &args[3], &args[4])
+                .map_err(|e| e.to_string())
+                .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("encrypted PDF {} -> {}", args[1], args[2]);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("pdf encrypt failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("decrypt") if args.len() == 4 => match qpdf_decrypt(&args[1], &args[2], &args[3])
+            .map_err(|e| e.to_string())
+            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
+        {
+            Ok(_) => {
+                println!("decrypted PDF {} -> {}", args[1], args[2]);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("pdf decrypt failed: {err}");
+                ExitCode::from(1)
+            }
+        },
         _ => {
-            eprintln!("usage: omniform pdf <check <FILE> | merge <OUT.pdf> <IN1.pdf>...>");
+            eprintln!("usage: omniform pdf <check <FILE> | merge <OUT.pdf> <IN1.pdf>... | compress <IN> <OUT> | encrypt <IN> <OUT> <USER_PW> <OWNER_PW> | decrypt <IN> <OUT> <PW>>");
             ExitCode::from(2)
         }
     }
@@ -1713,7 +1883,66 @@ mod tests {
             qp.execute(&qpdf_extract_pages(&merged, &page1, "1").unwrap())
                 .unwrap();
             assert_eq!(inspect_file(&page1).unwrap().mime, "application/pdf");
+
+            let compressed = dir.join("compressed.pdf");
+            qp.execute(&qpdf_compress(&merged, &compressed).unwrap())
+                .unwrap();
+            assert_eq!(inspect_file(&compressed).unwrap().mime, "application/pdf");
+
+            let encrypted = dir.join("encrypted.pdf");
+            qp.execute(&qpdf_encrypt(&page1, &encrypted, "userpw", "ownerpw").unwrap())
+                .unwrap();
+            assert_eq!(inspect_file(&encrypted).unwrap().mime, "application/pdf");
+
+            let decrypted = dir.join("decrypted.pdf");
+            qp.execute(&qpdf_decrypt(&encrypted, &decrypted, "userpw").unwrap())
+                .unwrap();
+            assert_eq!(inspect_file(&decrypted).unwrap().mime, "application/pdf");
         }
+
+        let im = resolve_imagemagick();
+        if im.discover().available {
+            let ppm = dir.join("mini.ppm");
+            let flipped = dir.join("flipped.png");
+            let watermarked = dir.join("watermarked.png");
+            fs::write(
+                &ppm,
+                b"P6\n4 4\n255\n\
+                \xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\
+                \x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\
+                \x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\
+                \xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
+            )
+            .unwrap();
+            im.execute(&imagemagick_flip(&ppm, &flipped, true).unwrap())
+                .unwrap();
+            assert_eq!(inspect_file(&flipped).unwrap().mime, "image/png");
+            im.execute(&imagemagick_watermark(&flipped, &watermarked, "OMNIFORM").unwrap())
+                .unwrap();
+            assert_eq!(inspect_file(&watermarked).unwrap().mime, "image/png");
+        }
+
+        let job_dir = dir.join("jobs");
+        let store = JobStore::new(&job_dir).unwrap();
+        let mut job = Job::new(
+            "convert",
+            vec![dir.join("in.txt")],
+            Some(dir.join("out.txt")),
+        );
+        job.start();
+        job.fail("simulated failure");
+        store.save(&job).unwrap();
+        assert_eq!(
+            list_jobs(vec![
+                "retry".into(),
+                job.id.clone(),
+                "--dir".into(),
+                job_dir.display().to_string()
+            ]),
+            ExitCode::SUCCESS
+        );
+        let reloaded = store.load_all().unwrap();
+        assert_eq!(reloaded[0].state, omniform_core::JobState::Queued);
 
         let _ = fs::remove_dir_all(dir);
     }

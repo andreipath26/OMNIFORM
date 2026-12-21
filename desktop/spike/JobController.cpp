@@ -97,8 +97,15 @@ void JobController::runConvert(const QString &url, const QString &targetExt) {
     setError(QString());
     setProviderStatus(operationProvider(QStringLiteral("Convert")));
 
+    m_lastWasConvert = true;
+    m_lastUrls = {url};
+    m_lastTargetExt = targetExt;
+
     QStringList args;
     args << QStringLiteral("convert") << inputPath << outputPath;
+    if (m_autoRename) {
+        args << QStringLiteral("--auto-rename");
+    }
 
     m_process = new QProcess(this);
     connect(m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
@@ -204,6 +211,10 @@ void JobController::runOperation(const QString &operation, const QStringList &ur
         args << QStringLiteral("inspect") << localPaths;
     }
 
+    m_lastWasConvert = false;
+    m_lastOperation = operation;
+    m_lastUrls = urls;
+
     m_history.prepend(operation + QStringLiteral(": ") + localPaths.first());
     if (m_history.size() > 20) {
         m_history.removeLast();
@@ -291,6 +302,34 @@ void JobController::setProviderStatus(const QString &status) {
         m_providerStatus = status;
         emit providerStatusChanged();
     }
+}
+
+void JobController::setAutoRename(bool enabled) {
+    if (m_autoRename != enabled) {
+        m_autoRename = enabled;
+        emit autoRenameChanged();
+    }
+}
+
+void JobController::retryLastJob() {
+    if (m_lastWasConvert && !m_lastUrls.isEmpty() && !m_lastTargetExt.isEmpty()) {
+        runConvert(m_lastUrls.first(), m_lastTargetExt);
+    } else if (!m_lastOperation.isEmpty() && !m_lastUrls.isEmpty()) {
+        runOperation(m_lastOperation, m_lastUrls);
+    }
+}
+
+void JobController::refreshProviders() {
+    QProcess probe;
+    probe.start(m_coreExecutable, {QStringLiteral("doctor")});
+    if (!probe.waitForStarted(2000) || !probe.waitForFinished(4000)) {
+        m_doctorSummary = QStringLiteral("doctor probe failed to start");
+        emit doctorSummaryChanged();
+        return;
+    }
+    const QString text = QString::fromUtf8(probe.readAllStandardOutput()).trimmed();
+    m_doctorSummary = text.isEmpty() ? QStringLiteral("no providers reported") : text;
+    emit doctorSummaryChanged();
 }
 
 void JobController::cancelJob() {

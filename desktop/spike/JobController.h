@@ -13,6 +13,8 @@ class JobController : public QObject {
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(QString providerStatus READ providerStatus NOTIFY providerStatusChanged)
     Q_PROPERTY(QStringList history READ history NOTIFY historyChanged)
+    Q_PROPERTY(bool autoRename READ autoRename WRITE setAutoRename NOTIFY autoRenameChanged)
+    Q_PROPERTY(QString doctorSummary READ doctorSummary NOTIFY doctorSummaryChanged)
 
 public:
     explicit JobController(QString coreExecutable, QObject *parent = nullptr);
@@ -23,6 +25,9 @@ public:
     QString error() const { return m_error; }
     QString providerStatus() const { return m_providerStatus; }
     QStringList history() const { return m_history; }
+    bool autoRename() const { return m_autoRename; }
+    void setAutoRename(bool enabled);
+    QString doctorSummary() const { return m_doctorSummary; }
 
     Q_INVOKABLE bool operationSupported(const QString &operation) const;
     Q_INVOKABLE QString operationProvider(const QString &operation) const;
@@ -30,6 +35,8 @@ public:
     Q_INVOKABLE QString previewFile(const QString &urlOrPath) const;
     Q_INVOKABLE void runOperation(const QString &operation, const QStringList &urls);
     Q_INVOKABLE void runConvert(const QString &url, const QString &targetExt);
+    Q_INVOKABLE void retryLastJob();
+    Q_INVOKABLE void refreshProviders();
     Q_INVOKABLE void cancelJob();
 
 signals:
@@ -39,6 +46,8 @@ signals:
     void errorChanged();
     void providerStatusChanged();
     void historyChanged();
+    void autoRenameChanged();
+    void doctorSummaryChanged();
 
 private:
     void setState(const QString &state);
@@ -55,4 +64,10 @@ private:
     QString m_error;
     QString m_providerStatus = QStringLiteral("omniform-core (local)");
     QStringList m_history;
+    bool m_autoRename = true;
+    QString m_doctorSummary;
+    bool m_lastWasConvert = false;
+    QString m_lastOperation;
+    QStringList m_lastUrls;
+    QString m_lastTargetExt;
 };
