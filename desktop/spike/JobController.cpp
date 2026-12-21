@@ -17,6 +17,107 @@ QString JobController::operationProvider(const QString &operation) const {
     return QStringLiteral("not registered");
 }
 
+QStringList JobController::availableTargets(const QString &urlOrPath) const {
+    const QUrl url(urlOrPath);
+    const QString local = url.isLocalFile() ? url.toLocalFile() : urlOrPath;
+    const int dot = local.lastIndexOf(QLatin1Char('.'));
+    if (dot < 0 || dot + 1 >= local.size()) {
+        return {};
+    }
+    const QString ext = local.mid(dot + 1).toLower();
+
+    QProcess probe;
+    probe.start(m_coreExecutable, {QStringLiteral("graph"), ext});
+    if (!probe.waitForStarted(2000) || !probe.waitForFinished(2000) || probe.exitCode() != 0) {
+        return {};
+    }
+
+    QStringList targets;
+    const QString stdoutText = QString::fromUtf8(probe.readAllStandardOutput());
+    for (const QString &line : stdoutText.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+        const int arrow = line.indexOf(QStringLiteral(" -> "));
+        if (arrow < 0) {
+            continue;
+        }
+        const QString rest = line.mid(arrow + 4);
+        const int space = rest.indexOf(QLatin1Char(' '));
+        const QString target = (space > 0 ? rest.left(space) : rest).trimmed();
+        if (!target.isEmpty() && !targets.contains(target)) {
+            targets.append(target);
+        }
+    }
+    return targets;
+}
+
+void JobController::runConvert(const QString &url, const QString &targetExt) {
+    const QUrl parsed(url);
+    const QString inputPath = parsed.isLocalFile() ? parsed.toLocalFile() : url;
+    if (inputPath.trimmed().isEmpty() || targetExt.trimmed().isEmpty()) {
+        setState(QStringLiteral("failed"));
+        setProgress(0);
+        setOutput(QString());
+        setError(QStringLiteral("Select a file and target format first."));
+        return;
+    }
+
+    const int dot = inputPath.lastIndexOf(QLatin1Char('.'));
+    const QString stem = dot > 0 ? inputPath.left(dot) : inputPath;
+    const QString cleanExt = targetExt.trimmed().toLower();
+    const QString outputPath = inputPath.endsWith(QLatin1Char('.') + cleanExt, Qt::CaseInsensitive)
+                                   ? (stem + QStringLiteral(".formatted.") + cleanExt)
+                                   : (stem + QLatin1Char('.') + cleanExt);
+
+    if (m_process) {
+        m_process->kill();
+        m_process->deleteLater();
+        m_process = nullptr;
+    }
+
+    setState(QStringLiteral("running"));
+    setProgress(25);
+    setOutput(QString());
+    setError(QString());
+    setProviderStatus(operationProvider(QStringLiteral("Convert")));
+
+    QStringList args;
+    args << QStringLiteral("convert") << inputPath << outputPath;
+
+    m_process = new QProcess(this);
+    connect(m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
+                const QString stdoutText = QString::fromUtf8(m_process->readAllStandardOutput()).trimmed();
+                const QString stderrText = QString::fromUtf8(m_process->readAllStandardError()).trimmed();
+                if (exitStatus == QProcess::NormalExit && exitCode == 0) {
+                    setProgress(100);
+                    setState(QStringLiteral("succeeded"));
+                    setOutput(stdoutText);
+                    setError(QString());
+                } else {
+                    setProgress(100);
+                    setState(QStringLiteral("failed"));
+                    setOutput(stdoutText);
+                    setError(stderrText.isEmpty()
+                                 ? QStringLiteral("Core process exited with code %1").arg(exitCode)
+                                 : stderrText);
+                }
+                m_process->deleteLater();
+                m_process = nullptr;
+            });
+
+    connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
+        if (!m_process) {
+            return;
+        }
+        setProgress(0);
+        setState(QStringLiteral("failed"));
+        setError(m_process->errorString());
+        m_process->deleteLater();
+        m_process = nullptr;
+    });
+
+    m_process->start(m_coreExecutable, args);
+}
+
 void JobController::runOperation(const QString &operation, const QStringList &urls) {
     if (!operationSupported(operation)) {
         setState(QStringLiteral("unavailable"));
@@ -48,26 +149,16 @@ void JobController::runOperation(const QString &operation, const QStringList &ur
 
     QStringList args;
     if (operation == QLatin1String("Convert")) {
-        const QString &inputPath = localPaths.first();
-        QString targetExt;
-        if (inputPath.endsWith(QLatin1String(".csv"), Qt::CaseInsensitive)) {
-            targetExt = QStringLiteral(".jsonl");
-        } else if (inputPath.endsWith(QLatin1String(".tsv"), Qt::CaseInsensitive)) {
-            targetExt = QStringLiteral(".csv");
-        } else if (inputPath.endsWith(QLatin1String(".bmp"), Qt::CaseInsensitive)) {
-            targetExt = QStringLiteral(".ppm");
-        } else if (inputPath.endsWith(QLatin1String(".ppm"), Qt::CaseInsensitive)) {
-            targetExt = QStringLiteral(".bmp");
-        } else if (inputPath.endsWith(QLatin1String(".json"), Qt::CaseInsensitive)) {
-            targetExt = QStringLiteral(".formatted.json");
-        } else {
-            setState(QStringLiteral("failed"));
-            setProgress(0);
-            setOutput(QString());
-            setError(QStringLiteral("No default built-in target format for ") + inputPath);
+        const QStringList targets = availableTargets(localPaths.first());
+        if (!targets.isEmpty()) {
+            runConvert(localPaths.first(), targets.first());
             return;
         }
-        args << QStringLiteral("convert") << inputPath << (inputPath + targetExt);
+        setState(QStringLiteral("failed"));
+        setProgress(0);
+        setOutput(QString());
+        setError(QStringLiteral("No conversion targets registered for ") + localPaths.first());
+        return;
     } else {
         args << QStringLiteral("inspect") << localPaths;
     }

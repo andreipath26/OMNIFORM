@@ -145,6 +145,115 @@ pub fn dedupe_lines(input: &str) -> String {
     out.join("\n")
 }
 
+/// Convert Markdown text to a standalone UTF-8 HTML5 document.
+pub fn markdown_to_html(input: &str) -> String {
+    let mut body = String::new();
+    let mut in_code = false;
+    let mut in_list = false;
+    for raw_line in input.lines() {
+        let line = raw_line.trim_end();
+        if line.starts_with("```") {
+            if in_list {
+                body.push_str("</ul>\n");
+                in_list = false;
+            }
+            if in_code {
+                body.push_str("</code></pre>\n");
+            } else {
+                body.push_str("<pre><code>");
+            }
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            body.push_str(&escape_html(line));
+            body.push('\n');
+            continue;
+        }
+        if line.is_empty() {
+            if in_list {
+                body.push_str("</ul>\n");
+                in_list = false;
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("### ") {
+            if in_list {
+                body.push_str("</ul>\n");
+                in_list = false;
+            }
+            body.push_str(&format!("<h3>{}</h3>\n", escape_html(rest)));
+        } else if let Some(rest) = line.strip_prefix("## ") {
+            if in_list {
+                body.push_str("</ul>\n");
+                in_list = false;
+            }
+            body.push_str(&format!("<h2>{}</h2>\n", escape_html(rest)));
+        } else if let Some(rest) = line.strip_prefix("# ") {
+            if in_list {
+                body.push_str("</ul>\n");
+                in_list = false;
+            }
+            body.push_str(&format!("<h1>{}</h1>\n", escape_html(rest)));
+        } else if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            if !in_list {
+                body.push_str("<ul>\n");
+                in_list = true;
+            }
+            body.push_str(&format!("<li>{}</li>\n", escape_html(rest)));
+        } else {
+            if in_list {
+                body.push_str("</ul>\n");
+                in_list = false;
+            }
+            body.push_str(&format!("<p>{}</p>\n", escape_html(line)));
+        }
+    }
+    if in_list {
+        body.push_str("</ul>\n");
+    }
+    if in_code {
+        body.push_str("</code></pre>\n");
+    }
+    format!("<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"></head>\n<body>\n{body}</body>\n</html>\n")
+}
+
+/// Extract readable plain text by stripping HTML tags and decoding common entities.
+pub fn html_to_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                if !out.ends_with(['\n', ' ']) {
+                    out.push(' ');
+                }
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 /// Validate and format JSON (pretty or compact) using a strict recursive-descent parser.
 pub fn format_json(input: &str, pretty: bool) -> Result<String, CoreError> {
     let mut parser = JsonParser {
@@ -600,5 +709,15 @@ mod tests {
         assert_eq!(&bmp[0..2], b"BM");
         let back = bmp_to_ppm(&bmp).unwrap();
         assert_eq!(back, ppm);
+    }
+
+    #[test]
+    fn markdown_and_html_conversions_work() {
+        let html = markdown_to_html("# Title\n\n- one\n- two\n");
+        assert!(html.contains("<h1>Title</h1>"));
+        assert!(html.contains("<li>one</li>"));
+        let txt = html_to_text(&html);
+        assert!(txt.contains("Title"));
+        assert!(txt.contains("one"));
     }
 }

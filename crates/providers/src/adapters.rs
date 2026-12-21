@@ -123,6 +123,47 @@ pub fn qpdf_check(input: impl AsRef<Path>) -> Result<Invocation, ProviderError> 
     Ok(Invocation::new(vec!["--check", input.as_str()]))
 }
 
+/// Build an ImageMagick image conversion invocation.
+pub fn imagemagick_convert(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("imagemagick", input.as_ref())?;
+    let output = validate_output("imagemagick", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![input, output]))
+}
+
+/// Build a Pandoc document conversion invocation.
+pub fn pandoc_convert(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("pandoc", input.as_ref())?;
+    let output = validate_output("pandoc", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![input, "-o".to_owned(), output]))
+}
+
+/// Build an ExifTool JSON metadata inspection invocation.
+pub fn exiftool_inspect(input: impl AsRef<Path>) -> Result<Invocation, ProviderError> {
+    let input = validate_input("exiftool", input.as_ref())?;
+    Ok(Invocation::new(vec!["-j", input.as_str()]))
+}
+
+/// Build an ExifTool metadata-stripping invocation writing to a separate output file.
+pub fn exiftool_strip_metadata(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("exiftool", input.as_ref())?;
+    let output = validate_output("exiftool", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        "-all=".to_owned(),
+        "-o".to_owned(),
+        output,
+        input,
+    ]))
+}
+
 fn validate_input(provider: &'static str, path: &Path) -> Result<String, ProviderError> {
     validate_path(provider, path, "input path must not be empty")
 }
@@ -215,6 +256,30 @@ const QPDF_CAPABILITIES: &[Capability] = &[
         description: "Inspect PDF structure",
     },
 ];
+const IMAGEMAGICK_CAPABILITIES: &[Capability] = &[
+    Capability {
+        id: "image-convert",
+        description: "Convert and resize raster and vector images",
+    },
+    Capability {
+        id: "image-compress",
+        description: "Re-encode and compress images",
+    },
+];
+const PANDOC_CAPABILITIES: &[Capability] = &[Capability {
+    id: "markup-convert",
+    description: "Convert Markdown, HTML, LaTeX, EPUB, and DOCX documents",
+}];
+const EXIFTOOL_CAPABILITIES: &[Capability] = &[
+    Capability {
+        id: "metadata-inspect",
+        description: "Inspect EXIF, XMP, and IPTC metadata as JSON",
+    },
+    Capability {
+        id: "metadata-strip",
+        description: "Remove embedded metadata into a new file",
+    },
+];
 
 #[derive(Debug, Clone)]
 pub struct ExternalProvider<R> {
@@ -290,6 +355,9 @@ impl<R: CommandRunner> Provider for ExternalProvider<R> {
 pub type FfmpegProvider<R = SystemCommandRunner> = ExternalProvider<R>;
 pub type LibreOfficeProvider<R = SystemCommandRunner> = ExternalProvider<R>;
 pub type QpdfProvider<R = SystemCommandRunner> = ExternalProvider<R>;
+pub type ImageMagickProvider<R = SystemCommandRunner> = ExternalProvider<R>;
+pub type PandocProvider<R = SystemCommandRunner> = ExternalProvider<R>;
+pub type ExifToolProvider<R = SystemCommandRunner> = ExternalProvider<R>;
 
 pub fn ffmpeg<R>(executable: impl Into<PathBuf>, runner: R) -> FfmpegProvider<R> {
     ExternalProvider::new(
@@ -324,6 +392,45 @@ pub fn qpdf<R>(executable: impl Into<PathBuf>, runner: R) -> QpdfProvider<R> {
             display_name: "QPDF",
             executable: "qpdf",
             capabilities: QPDF_CAPABILITIES,
+        },
+        executable,
+        runner,
+    )
+}
+
+pub fn imagemagick<R>(executable: impl Into<PathBuf>, runner: R) -> ImageMagickProvider<R> {
+    ExternalProvider::new(
+        ProviderDescriptor {
+            id: "imagemagick",
+            display_name: "ImageMagick",
+            executable: "magick",
+            capabilities: IMAGEMAGICK_CAPABILITIES,
+        },
+        executable,
+        runner,
+    )
+}
+
+pub fn pandoc<R>(executable: impl Into<PathBuf>, runner: R) -> PandocProvider<R> {
+    ExternalProvider::new(
+        ProviderDescriptor {
+            id: "pandoc",
+            display_name: "Pandoc",
+            executable: "pandoc",
+            capabilities: PANDOC_CAPABILITIES,
+        },
+        executable,
+        runner,
+    )
+}
+
+pub fn exiftool<R>(executable: impl Into<PathBuf>, runner: R) -> ExifToolProvider<R> {
+    ExternalProvider::new(
+        ProviderDescriptor {
+            id: "exiftool",
+            display_name: "ExifTool",
+            executable: "exiftool",
+            capabilities: EXIFTOOL_CAPABILITIES,
         },
         executable,
         runner,

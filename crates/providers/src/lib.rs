@@ -10,9 +10,11 @@ mod model;
 mod runner;
 
 pub use adapters::{
-    ffmpeg, ffmpeg_extract_audio, ffmpeg_probe, ffmpeg_transcode, libreoffice,
-    libreoffice_document_to_pdf, qpdf, qpdf_check, qpdf_merge, ExternalProvider, FfmpegProvider,
-    LibreOfficeProvider, QpdfProvider,
+    exiftool, exiftool_inspect, exiftool_strip_metadata, ffmpeg, ffmpeg_extract_audio,
+    ffmpeg_probe, ffmpeg_transcode, imagemagick, imagemagick_convert, libreoffice,
+    libreoffice_document_to_pdf, pandoc, pandoc_convert, qpdf, qpdf_check, qpdf_merge,
+    ExifToolProvider, ExternalProvider, FfmpegProvider, ImageMagickProvider, LibreOfficeProvider,
+    PandocProvider, QpdfProvider,
 };
 pub use error::ProviderError;
 pub use model::{Capability, Invocation, Provider, ProviderDescriptor, ProviderStatus};

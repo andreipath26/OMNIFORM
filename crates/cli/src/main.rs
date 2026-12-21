@@ -1,13 +1,14 @@
 use omniform_core::data::{
-    bmp_to_ppm, csv_to_jsonl, csv_to_tsv, dedupe_lines, format_json, ppm_to_bmp, sha256_hex,
-    tsv_to_csv,
+    bmp_to_ppm, csv_to_jsonl, csv_to_tsv, dedupe_lines, format_json, html_to_text,
+    markdown_to_html, ppm_to_bmp, sha256_hex, tsv_to_csv,
 };
-use omniform_core::graph::ConversionGraph;
+use omniform_core::graph::{ConversionEdge, ConversionGraph};
 use omniform_core::store::JobStore;
 use omniform_core::{atomic_write, inspect_file, Job, VERSION};
 use omniform_editors::{EditorOperation, JobPlan, OverwritePolicy};
 use omniform_providers::{
-    ffmpeg, ffmpeg_transcode, libreoffice, libreoffice_document_to_pdf, qpdf, qpdf_check, Provider,
+    exiftool, ffmpeg, ffmpeg_transcode, imagemagick, imagemagick_convert, libreoffice,
+    libreoffice_document_to_pdf, pandoc, pandoc_convert, qpdf, qpdf_check, Provider,
     SystemCommandRunner,
 };
 use omniform_workflows::{
@@ -100,7 +101,7 @@ fn doctor() -> ExitCode {
         temp.display(),
         temp_ok
     );
-    println!("provider.builtin-data: available (json, csv, tsv, jsonl)");
+    println!("provider.builtin-data: available (json, csv, tsv, jsonl, md, html, txt)");
     println!("provider.builtin-image: available (bmp, ppm)");
 
     let runner = SystemCommandRunner;
@@ -108,6 +109,9 @@ fn doctor() -> ExitCode {
         ffmpeg("ffmpeg", runner).discover(),
         libreoffice("soffice", runner).discover(),
         qpdf("qpdf", runner).discover(),
+        imagemagick("magick", runner).discover(),
+        pandoc("pandoc", runner).discover(),
+        exiftool("exiftool", runner).discover(),
     ] {
         let detail = status.version.as_deref().unwrap_or(status.detail.as_str());
         println!(
@@ -201,8 +205,6 @@ fn execute_convert(
     let path = graph
         .find_path(&from_ext, &to_ext)
         .ok_or_else(|| format!("no conversion path from '{from_ext}' to '{to_ext}'"))?;
-    let edge = &path[0];
-
     let mut job = Job::new(
         format!("convert:{from_ext}->{to_ext}"),
         vec![input.to_path_buf()],
@@ -210,7 +212,62 @@ fn execute_convert(
     );
     job.start();
 
-    let result = match (from_ext.as_str(), to_ext.as_str()) {
+    let mut temps: Vec<PathBuf> = Vec::new();
+    let mut current_input = input.to_path_buf();
+    let mut hop_providers = Vec::with_capacity(path.len());
+    let mut worst_loss = path[0].loss;
+
+    let mut exec_result: Result<(), String> = Ok(());
+    for (idx, edge) in path.iter().enumerate() {
+        if edge.loss > worst_loss {
+            worst_loss = edge.loss;
+        }
+        hop_providers.push(edge.provider);
+        let is_last = idx + 1 == path.len();
+        let step_output = if is_last {
+            output.to_path_buf()
+        } else {
+            let tmp = env::temp_dir().join(format!(
+                "omniform-hop-{}-{idx}.{}",
+                std::process::id(),
+                edge.to
+            ));
+            let _ = fs::remove_file(&tmp);
+            temps.push(tmp.clone());
+            tmp
+        };
+        if let Err(err) = execute_single_hop(&current_input, &step_output, edge, compact) {
+            exec_result = Err(err);
+            break;
+        }
+        current_input = step_output;
+    }
+
+    for tmp in temps {
+        let _ = fs::remove_file(tmp);
+    }
+
+    if let Err(err) = exec_result {
+        job.fail(&err);
+        return Err(err);
+    }
+    job.succeed();
+    Ok(format!(
+        "converted {} -> {} via {} ({})",
+        input.display(),
+        output.display(),
+        hop_providers.join(" -> "),
+        worst_loss
+    ))
+}
+
+fn execute_single_hop(
+    input: &Path,
+    output: &Path,
+    edge: &ConversionEdge,
+    compact: bool,
+) -> Result<(), String> {
+    match (edge.from, edge.to) {
         ("json", "json") => {
             let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
             let formatted = format_json(&text, !compact).map_err(|e| e.to_string())?;
@@ -228,6 +285,14 @@ fn execute_convert(
             let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
             let jsonl = csv_to_jsonl(&text).map_err(|e| e.to_string())?;
             atomic_write(output, jsonl.as_bytes()).map_err(|e| e.to_string())
+        }
+        ("md", "html") => {
+            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
+            atomic_write(output, markdown_to_html(&text).as_bytes()).map_err(|e| e.to_string())
+        }
+        ("html", "txt") => {
+            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
+            atomic_write(output, html_to_text(&text).as_bytes()).map_err(|e| e.to_string())
         }
         ("bmp", "ppm") => {
             let bytes = fs::read(input).map_err(|e| e.to_string())?;
@@ -263,24 +328,27 @@ fn execute_convert(
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         }
+        _ if edge.provider == "imagemagick" => {
+            let provider = imagemagick("magick", SystemCommandRunner);
+            let inv = imagemagick_convert(input, output).map_err(|e| e.to_string())?;
+            provider
+                .execute(&inv)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        _ if edge.provider == "pandoc" => {
+            let provider = pandoc("pandoc", SystemCommandRunner);
+            let inv = pandoc_convert(input, output).map_err(|e| e.to_string())?;
+            provider
+                .execute(&inv)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
         _ => Err(format!(
-            "provider '{}' is not wired for '{from_ext}' -> '{to_ext}'",
-            edge.provider
+            "provider '{}' is not wired for '{}' -> '{}'",
+            edge.provider, edge.from, edge.to
         )),
-    };
-
-    if let Err(err) = result {
-        job.fail(&err);
-        return Err(err);
     }
-    job.succeed();
-    Ok(format!(
-        "converted {} -> {} via {} ({})",
-        input.display(),
-        output.display(),
-        edge.provider,
-        edge.loss
-    ))
 }
 
 fn hash_files(paths: Vec<String>) -> ExitCode {
@@ -697,6 +765,33 @@ mod tests {
             fs::read_to_string(outdir.join("b.tsv")).unwrap(),
             "k\tv\n3\t4"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cli_convert_executes_multi_hop_pipelines() {
+        let dir = env::temp_dir().join(format!("omniform-cli-hop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let tsv = dir.join("rows.tsv");
+        let jsonl = dir.join("rows.jsonl");
+        fs::write(&tsv, "name\trole\nAda\tengineer\n").unwrap();
+        let summary = execute_convert(&tsv, &jsonl, false, false).unwrap();
+        assert!(summary.contains("builtin-data -> builtin-data"));
+        assert_eq!(
+            fs::read_to_string(&jsonl).unwrap(),
+            "{\"name\":\"Ada\",\"role\":\"engineer\"}"
+        );
+
+        let md = dir.join("note.md");
+        let txt = dir.join("note.txt");
+        fs::write(&md, "# Hello\n\n- item\n").unwrap();
+        let md_summary = execute_convert(&md, &txt, false, false).unwrap();
+        assert!(md_summary.contains("lossy"));
+        let plain = fs::read_to_string(&txt).unwrap();
+        assert!(plain.contains("Hello"));
+        assert!(plain.contains("item"));
         let _ = fs::remove_dir_all(dir);
     }
 }
