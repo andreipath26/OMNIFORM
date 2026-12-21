@@ -19,3 +19,10 @@ jobs:
       - run: cargo +stable test --workspace
       - run: cargo +stable build --workspace --release
       - run: cargo +stable run -p omniform -- --version
+  live-providers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg qpdf imagemagick pandoc libimage-exiftool-perl
+      - run: cargo test -p omniform
+      - run: cargo run -p omniform -- doctor

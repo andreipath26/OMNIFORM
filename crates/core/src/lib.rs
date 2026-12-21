@@ -175,6 +175,59 @@ fn detect_magic(bytes: &[u8]) -> Option<Detection> {
             DetectionSource::Magic,
         ));
     }
+    if starts(b"BZh") {
+        return Some((
+            "application/x-bzip2",
+            FileKind::Archive,
+            DetectionSource::Magic,
+        ));
+    }
+    if starts(b"\xfd7zXZ\x00") {
+        return Some((
+            "application/x-xz",
+            FileKind::Archive,
+            DetectionSource::Magic,
+        ));
+    }
+    if starts(b"\x28\xb5\x2f\xfd") {
+        return Some((
+            "application/zstd",
+            FileKind::Archive,
+            DetectionSource::Magic,
+        ));
+    }
+    if starts(b"8BPS") {
+        return Some((
+            "image/vnd.adobe.photoshop",
+            FileKind::Image,
+            DetectionSource::Magic,
+        ));
+    }
+    if starts(b"\x76\x2f\x31\x01") {
+        return Some(("image/x-exr", FileKind::Image, DetectionSource::Magic));
+    }
+    if starts(b"\xff\x0a") || starts(b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a") {
+        return Some(("image/jxl", FileKind::Image, DetectionSource::Magic));
+    }
+    if starts(b"\x00\x00\x01\x00") {
+        return Some(("image/x-icon", FileKind::Image, DetectionSource::Magic));
+    }
+    if starts(b"icns") {
+        return Some(("image/icns", FileKind::Image, DetectionSource::Magic));
+    }
+    if bytes.get(4..8) == Some(b"ftyp") {
+        if let Some(brand) = bytes.get(8..12) {
+            if brand == b"avif" || brand == b"avis" {
+                return Some(("image/avif", FileKind::Image, DetectionSource::Magic));
+            }
+            if brand == b"heic" || brand == b"heix" || brand == b"mif1" {
+                return Some(("image/heif", FileKind::Image, DetectionSource::Magic));
+            }
+        }
+    }
+    if starts(b"glTF") {
+        return Some(("model/gltf-binary", FileKind::Data, DetectionSource::Magic));
+    }
     if starts(b"OggS") {
         return Some(("application/ogg", FileKind::Audio, DetectionSource::Magic));
     }
@@ -212,6 +265,16 @@ fn detect_extension(e: &str) -> Option<Detection> {
         "webp" => ("image/webp", FileKind::Image),
         "bmp" => ("image/bmp", FileKind::Image),
         "tif" | "tiff" => ("image/tiff", FileKind::Image),
+        "avif" => ("image/avif", FileKind::Image),
+        "heif" | "heic" => ("image/heif", FileKind::Image),
+        "jxl" => ("image/jxl", FileKind::Image),
+        "psd" => ("image/vnd.adobe.photoshop", FileKind::Image),
+        "exr" => ("image/x-exr", FileKind::Image),
+        "svg" => ("image/svg+xml", FileKind::Image),
+        "ico" => ("image/x-icon", FileKind::Image),
+        "icns" => ("image/icns", FileKind::Image),
+        "raw" | "dng" | "cr2" | "nef" | "arw" => ("image/x-raw", FileKind::Image),
+        "ppm" | "pgm" | "pbm" => ("image/x-portable-pixmap", FileKind::Image),
         "mp3" => ("audio/mpeg", FileKind::Audio),
         "wav" => ("audio/wav", FileKind::Audio),
         "flac" => ("audio/flac", FileKind::Audio),
@@ -226,15 +289,50 @@ fn detect_extension(e: &str) -> Option<Detection> {
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             FileKind::Document,
         ),
+        "odt" => (
+            "application/vnd.oasis.opendocument.text",
+            FileKind::Document,
+        ),
+        "xls" => ("application/vnd.ms-excel", FileKind::Document),
+        "xlsx" => (
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            FileKind::Document,
+        ),
+        "ods" => (
+            "application/vnd.oasis.opendocument.spreadsheet",
+            FileKind::Document,
+        ),
+        "ppt" => ("application/vnd.ms-powerpoint", FileKind::Document),
+        "pptx" => (
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            FileKind::Document,
+        ),
+        "odp" => (
+            "application/vnd.oasis.opendocument.presentation",
+            FileKind::Document,
+        ),
+        "epub" => ("application/epub+zip", FileKind::Document),
+        "tex" | "latex" => ("application/x-tex", FileKind::Document),
         "txt" | "md" | "rtf" => ("text/plain", FileKind::Document),
         "html" | "htm" => ("text/html", FileKind::Document),
         "json" => ("application/json", FileKind::Data),
+        "jsonl" => ("application/x-ndjson", FileKind::Data),
+        "yaml" | "yml" => ("application/yaml", FileKind::Data),
+        "toml" => ("application/toml", FileKind::Data),
         "xml" => ("application/xml", FileKind::Data),
         "csv" => ("text/csv", FileKind::Data),
+        "tsv" => ("text/tab-separated-values", FileKind::Data),
+        "glb" => ("model/gltf-binary", FileKind::Data),
+        "gltf" => ("model/gltf+json", FileKind::Data),
+        "obj" | "stl" => ("model/mesh", FileKind::Data),
         "zip" => ("application/zip", FileKind::Archive),
         "tar" => ("application/x-tar", FileKind::Archive),
         "gz" => ("application/gzip", FileKind::Archive),
+        "bz2" => ("application/x-bzip2", FileKind::Archive),
+        "xz" => ("application/x-xz", FileKind::Archive),
+        "zst" => ("application/zstd", FileKind::Archive),
         "7z" => ("application/x-7z-compressed", FileKind::Archive),
+        "rar" => ("application/vnd.rar", FileKind::Archive),
         "ttf" => ("font/ttf", FileKind::Font),
         "otf" => ("font/otf", FileKind::Font),
         "woff" => ("font/woff", FileKind::Font),

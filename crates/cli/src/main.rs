@@ -2,8 +2,9 @@ use omniform_core::archive::{
     create_tar, create_zip, extract_tar, extract_zip, list_tar, list_zip, DEFAULT_MAX_EXTRACT_BYTES,
 };
 use omniform_core::data::{
-    bmp_to_ppm, csv_to_jsonl, csv_to_tsv, dedupe_lines, find_duplicates, format_json, html_to_text,
-    markdown_to_html, ppm_to_bmp, sha256_hex, tsv_to_csv,
+    bmp_to_ppm, csv_to_jsonl, csv_to_tsv, dedupe_lines, filter_csv_rows, find_duplicates,
+    format_json, format_xml, html_to_text, inspect_font_header, markdown_to_html, ppm_to_bmp,
+    sha256_hex, toml_to_json, tsv_to_csv, yaml_to_json,
 };
 use omniform_core::graph::{ConversionEdge, ConversionGraph};
 use omniform_core::store::JobStore;
@@ -57,6 +58,8 @@ fn main() -> ExitCode {
         Some("workflow") => run_workflow_cmd(args.collect()),
         Some("watch") => watch_cmd(args.collect()),
         Some("presets") => presets_cmd(),
+        Some("font") => font_cmd(args.collect()),
+        Some("filter-csv") => filter_csv_cmd(args.collect()),
         Some("jobs") => list_jobs(args.collect()),
         Some("--version") | Some("-V") => {
             println!("OMNIFORM {VERSION}");
@@ -297,6 +300,21 @@ fn execute_single_hop(
             let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
             let formatted = format_json(&text, !compact).map_err(|e| e.to_string())?;
             atomic_write(output, formatted.as_bytes()).map_err(|e| e.to_string())
+        }
+        ("yaml", "json") | ("yml", "json") => {
+            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
+            let json = yaml_to_json(&text).map_err(|e| e.to_string())?;
+            atomic_write(output, json.as_bytes()).map_err(|e| e.to_string())
+        }
+        ("toml", "json") => {
+            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
+            let json = toml_to_json(&text).map_err(|e| e.to_string())?;
+            atomic_write(output, json.as_bytes()).map_err(|e| e.to_string())
+        }
+        ("xml", "xml") => {
+            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
+            let xml = format_xml(&text).map_err(|e| e.to_string())?;
+            atomic_write(output, xml.as_bytes()).map_err(|e| e.to_string())
         }
         ("csv", "tsv") => {
             let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
@@ -1365,6 +1383,62 @@ fn presets_cmd() -> ExitCode {
     println!("markdown-html  Render Markdown to standalone HTML5 (md -> html)");
     println!("archive-tar    Bundle files into a safe POSIX ustar .tar archive");
     ExitCode::SUCCESS
+}
+
+fn font_cmd(args: Vec<String>) -> ExitCode {
+    if args.len() != 1 {
+        eprintln!("usage: omniform font <FONT_FILE>");
+        return ExitCode::from(2);
+    }
+    match fs::read(&args[0])
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| inspect_font_header(&bytes).map_err(|e| e.to_string()))
+    {
+        Ok((format, tables)) => {
+            println!("format: {format}");
+            println!(
+                "tables: {}",
+                if tables.is_empty() {
+                    "(none)".into()
+                } else {
+                    tables.join(", ")
+                }
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("font inspect failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn filter_csv_cmd(args: Vec<String>) -> ExitCode {
+    if args.len() != 3 {
+        eprintln!("usage: omniform filter-csv <INPUT.csv> <OUTPUT.csv> <NEEDLE>");
+        return ExitCode::from(2);
+    }
+    let input = Path::new(&args[0]);
+    let output = Path::new(&args[1]);
+    if input == output || output.exists() {
+        eprintln!("filter-csv failed: output must be a new path distinct from input");
+        return ExitCode::from(1);
+    }
+    match fs::read_to_string(input) {
+        Ok(text) => {
+            let filtered = filter_csv_rows(&text, &args[2]);
+            if let Err(err) = atomic_write(output, filtered.as_bytes()) {
+                eprintln!("filter-csv failed: {err}");
+                return ExitCode::from(1);
+            }
+            println!("filtered {} -> {}", input.display(), output.display());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("filter-csv failed: {err}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn print_help() {

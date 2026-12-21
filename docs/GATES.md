@@ -1,16 +1,16 @@
 # Acceptance gates
 
-| Gate | Status | Evidence / Notes |
-|---|---|---|
-| G00 (Foundation & Licensing) | READY FOR CI | Workspace builds, `deny.toml` fixed, `docs/LICENSING.md` updated to Apache-2.0, macOS AGL Qt link fix applied. Pending final CI run. |
-| G01 (Core Engine & CLI) | PRE-PROD VERIFIED | `inspect`, `convert`, `hash`, `graph`, `jobs`, `doctor`, `AtomicOutput`, and `JobStore` recovery implemented and unit-tested. |
-| G02 (Providers & Formats) | PARTIAL (BUILTIN VERIFIED) | Built-in data/BMP/PPM conversions verified end-to-end; `ffmpeg`/`libreoffice`/`qpdf` adapters unit-tested with fake runner, pending live binary fixtures. |
-| G03 (Desktop Radial UI) | PRE-PROD VERIFIED (SPIKE) | Qt 6/QML radial shell + `JobController` wired to `omniform inspect`; unavailable operations explicitly disabled. Pending `qt` CI pass. |
-| G04 (Platform Integrations) | SCAFFOLDING | `omniform-platform` capability reporting tested; OS integration scripts present as fallbacks. |
-| G05 (Editors) | CONTRACTS VERIFIED | `omniform-editors` contracts & atomic copy tested; full media/PDF editor backends pending. |
-| G06 (Workflows & Plugins) | PRE-PROD VERIFIED | `omniform-workflows` DAG/condition/cancellation/JSON/manifest tests + `omniform workflow` CLI execution verified. |
-| G07 (Local AI) | CONTRACTS VERIFIED | Offline-only manifests, resource bounds, and graceful unavailable adapters tested; inference runtime pending. |
-| G08 (Security & Benchmarks) | PRE-PROD VERIFIED | `omniform-security` policy tests and Python archive/path safety smoke suite passing. |
-| G09 (Packaging & Release) | TEMPLATES VERIFIED | `validate_release.py` passes on templates/manifest; real OS installer generation pending release tag. |
+Every gate requires commit-specific evidence: implementation, tests, real output verification, platform compatibility, documentation, license review, and CI results. No placeholder functionality or simulated signoff.
 
-Every gate requires commit-specific evidence: implementation, tests, real output verification, platform compatibility, documentation, license review and CI results. No placeholder functionality or simulated signoff.
+| Gate | Status | Evidence & Remaining Limitations |
+|---|---|---|
+| **G00 (Foundation & Licensing)** | **CLOSED (Pre-Prod)** | Root `LICENSE` (`Apache-2.0`), `packaging/release-manifest.toml` (`TBD` removed), `docs/LICENSING.md`, `docs/ARCHITECTURE.md` (`validated (P00)`), `deny.toml` + `cargo-cyclonedx` SBOM, cross-platform CI. |
+| **G01 (Core Engine & CLI)** | **CLOSED (Pre-Prod)** | Magic-byte/extension `inspect`, `ConversionGraph` + multi-hop execution, `JobStore` persistence/recovery, `AtomicOutput`, `doctor`, `convert`, `batch`, `watch`, `presets`, `dedupe`, `copy`, `edit`, `archive`, `duplicates`, `pdf`, `media`, `metadata`, `plugin`, `ai`, `bench`, `font`, `filter-csv`, `hash`, `graph`, `workflow`, `jobs`. |
+| **G02 (Providers & Formats)** | **PARTIAL (Live Tested)** | Built-in data/BMP/PPM/TAR/ZIP/font verified. Live `ffmpeg` (image + WAV→FLAC/MP3), `qpdf` (check/merge/rotate/extract), `imagemagick` (resize), `pandoc` (MD→DOCX), `exiftool` (strip) verified. *Remaining*: live `libreoffice` CI runner, 7z/rar/zstd extractors, PDF OCR/forms/PDF-A, 3D mesh converters. |
+| **G03 (Desktop Radial UI)** | **PARTIAL (Spike Verified)** | Qt 6/QML radial shell (`Main.qml` + `JobController`) wires all 8 operations (`Convert` with dynamic targets, `Compress`, `Resize`, `Metadata`, `Merge`, `Extract`, `Redact`, `Crop`), `Cancel`, `previewFile`, `history`, and keyboard shortcuts (`1`–`8`, `Return`, `Esc`). *Remaining*: visual workflow DAG editor, tray icon, multi-page PDF/video previewer. |
+| **G04 (Platform Integrations)** | **FALLBACK VERIFIED** | `omniform-platform` capability discovery tested; `integrations/linux/omniform-linux-integration.sh --check` verified. *Remaining*: compiled native Nautilus/Dolphin/Explorer/Finder shell extensions. |
+| **G05 (Editors)** | **PARTIAL (CLI Wired)** | `omniform-editors` contracts + atomic `copy` + `edit image` + `edit media` + `edit pdf` (including flattened permanent redaction) verified. *Remaining*: interactive GUI crop/redact canvas and multi-step undo stack. |
+| **G06 (Workflows & Plugins)** | **PARTIAL (CLI Verified)** | DAG validation, cycle detection, conditions, cancellation, `omniform workflow`, `omniform watch`, `omniform presets`, and `omniform plugin validate` verified. *Remaining*: WASM sandboxed plugin runtime and background daemon IPC. |
+| **G07 (Local AI)** | **CONTRACTS VERIFIED** | Offline-only manifests, resource budgets, traversal-safe artifact paths, and `omniform ai check` verified. *Remaining*: ONNX Runtime / `whisper.cpp` inference integration. |
+| **G08 (Security & Benchmarks)** | **PRE-PROD VERIFIED** | `omniform-security` policy tests, Python archive/path traversal tests, archive bomb-budget & corrupt-tar tests, and `omniform bench` verified. *Remaining*: `cargo-fuzz` harness and reference-hardware idle/RAM telemetry. |
+| **G09 (Packaging & Release)** | **DEB + STAGING VERIFIED** | `packaging/scripts/build_deb.sh` builds & verifies `omniform_0.1.0_amd64.deb`; `stage_release.py` + `validate_release.py --artifact-dir` verified. *Remaining*: signed RPM/AppImage/Flatpak/MSI/DMG/PKG installers on clean target OS VMs. |
