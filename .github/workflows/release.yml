@@ -1,0 +1,52 @@
+name: Release packaging smoke
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+# This workflow validates release metadata and installer smoke definitions.
+# It deliberately does not build or publish installers.
+jobs:
+  metadata:
+    name: Validate release metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Validate packaging scaffolding
+        run: python packaging/scripts/validate_release.py
+      - name: Check shell syntax
+        run: bash -n packaging/scripts/checksums.sh packaging/scripts/sign-artifacts.sh
+      - name: Verify installer builds are not claimed
+        run: '! grep -R -E "installers_built[[:space:]]*=[[:space:]]*true" packaging'
+
+  installer-smoke:
+    name: Installer smoke definition (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Confirm platform metadata exists
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f packaging/release-manifest.toml
+          test -f packaging/deb/control.in
+          test -f packaging/appimage/AppRun.in
+          test -f packaging/windows/installer.wxs.in
+          test -f packaging/macos/Info.plist.in
+      - name: Report scaffolding-only status
+        shell: bash
+        run: |
+          echo "Installer smoke definitions are present."
+          echo "No DEB, AppImage, MSI, or DMG was built by this workflow."
