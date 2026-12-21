@@ -1,0 +1,19 @@
+[package]
+name = "omniform-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+omniform-core = { path = "../crates/core" }
+
+[[bin]]
+name = "fuzz_archive_and_inspect"
+path = "fuzz_targets/fuzz_archive_and_inspect.rs"
+test = false
+doc = false
+bench = false

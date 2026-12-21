@@ -7,6 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
+pub mod schedules;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkflowError {
     EmptyId(&'static str),

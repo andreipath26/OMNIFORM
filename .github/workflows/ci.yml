@@ -23,6 +23,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg qpdf imagemagick pandoc libimage-exiftool-perl
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg qpdf imagemagick pandoc libimage-exiftool-perl p7zip-full zstd libreoffice-writer
       - run: cargo test -p omniform
       - run: cargo run -p omniform -- doctor

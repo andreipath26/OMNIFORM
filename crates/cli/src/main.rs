@@ -24,8 +24,9 @@ use omniform_providers::{
     imagemagick_crop, imagemagick_flip, imagemagick_redact_flattened, imagemagick_resize,
     imagemagick_rotate, imagemagick_strip_profile, imagemagick_watermark, libreoffice,
     libreoffice_document_to_pdf, pandoc, pandoc_convert, qpdf, qpdf_check, qpdf_compress,
-    qpdf_decrypt, qpdf_encrypt, qpdf_extract_pages, qpdf_merge, qpdf_reorder, qpdf_rotate,
-    qpdf_split, CommandRunner, CommandSpec, Provider, SystemCommandRunner,
+    qpdf_decrypt, qpdf_encrypt, qpdf_extract_pages, qpdf_json_inspect, qpdf_merge, qpdf_reorder,
+    qpdf_rotate, qpdf_split, tesseract_ocr_pdf, CommandRunner, CommandSpec, Provider,
+    SystemCommandRunner,
 };
 use omniform_workflows::{
     execute as execute_workflow, CancellationToken, PluginManifest, Step, StepExecutor, Workflow,
@@ -1850,8 +1851,50 @@ fn pdf_cmd(args: Vec<String>) -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Some("inspect-json") if args.len() == 2 => match qpdf_json_inspect(&args[1])
+            .map_err(|e| e.to_string())
+            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
+        {
+            Ok(out) => {
+                println!("{}", out.stdout);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("pdf inspect-json failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        Some("ocr") if args.len() == 3 => {
+            let inv = match tesseract_ocr_pdf(&args[1], &args[2]) {
+                Ok(i) => i,
+                Err(err) => {
+                    eprintln!("pdf ocr failed: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            match std::process::Command::new("tesseract")
+                .args(&inv.args)
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    println!("ocr PDF {}.pdf generated", args[2]);
+                    ExitCode::SUCCESS
+                }
+                Ok(out) => {
+                    eprintln!(
+                        "pdf ocr failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                    ExitCode::from(1)
+                }
+                Err(err) => {
+                    eprintln!("pdf ocr unavailable (tesseract not installed): {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: omniform pdf <check <FILE> | merge <OUT.pdf> <IN1.pdf>... | split <IN.pdf> <OUT_%d.pdf> | reorder <IN.pdf> <OUT.pdf> <PAGES> | compress <IN> <OUT> | encrypt <IN> <OUT> <USER_PW> <OWNER_PW> | decrypt <IN> <OUT> <PW>>");
+            eprintln!("usage: omniform pdf <check <FILE> | inspect-json <FILE> | ocr <IMG> <OUT_STEM> | merge <OUT.pdf> <IN1.pdf>... | split <IN.pdf> <OUT_%d.pdf> | reorder <IN.pdf> <OUT.pdf> <PAGES> | compress <IN> <OUT> | encrypt <IN> <OUT> <USER_PW> <OWNER_PW> | decrypt <IN> <OUT> <PW>>");
             ExitCode::from(2)
         }
     }

@@ -119,6 +119,16 @@ install() {
     fi
 }
 
+uninstall() {
+    [ -n "${HOME:-}" ] || { printf '%s\n' 'HOME is required for --uninstall' >&2; exit 2; }
+    data=$(xdg_data_home)
+    config=$(xdg_config_home)
+    rm -f "$data/kservices5/omniform-kde-servicemenu.desktop" \
+          "$config/autostart/omniform-background.desktop" \
+          "$data/nautilus/scripts/omniform"
+    printf 'uninstalled=true\n'
+}
+
 mode=${1:---check}
 case "$mode" in
     --check) [ "$#" -eq 1 ] || { usage >&2; exit 2; }; check ;;
@@ -129,6 +139,7 @@ case "$mode" in
         [ "$#" -eq 0 ] || { usage >&2; exit 2; }
         install
         ;;
+    --uninstall) [ "$#" -eq 1 ] || { usage >&2; exit 2; }; uninstall ;;
     --help|-h) usage ;;
     *) usage >&2; exit 2 ;;
 esac
