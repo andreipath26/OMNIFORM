@@ -2,6 +2,8 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QProcess>
+#include "JobController.h"
+
 int main(int argc, char **argv) {
     QGuiApplication app(argc, argv);
     if (argc != 2) return 2;
@@ -13,6 +15,8 @@ int main(int argc, char **argv) {
     if (!version.startsWith("OMNIFORM ")) return 4;
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("coreVersion", version);
+    JobController jobs(QString::fromLocal8Bit(argv[1]));
+    engine.rootContext()->setContextProperty("jobController", &jobs);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty()) return 5;
     if (qEnvironmentVariableIsSet("OMNIFORM_SMOKE")) return 0;
