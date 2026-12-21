@@ -101,7 +101,7 @@ fn containment_handles_new_paths_below_existing_root() {
     std::fs::create_dir_all(&base).unwrap();
     assert_eq!(
         contained_path(&base, "new/output.bin").unwrap(),
-        base.join("new/output.bin")
+        base.canonicalize().unwrap().join("new").join("output.bin")
     );
     let _ = std::fs::remove_dir_all(base);
 }
