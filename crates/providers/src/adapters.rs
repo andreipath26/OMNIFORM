@@ -164,6 +164,145 @@ pub fn exiftool_strip_metadata(
     ]))
 }
 
+/// Build an ImageMagick resize invocation (e.g. geometry `800x600`).
+pub fn imagemagick_resize(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    geometry: &str,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("imagemagick", input.as_ref())?;
+    let output = validate_output("imagemagick", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        input,
+        "-resize".to_owned(),
+        geometry.to_owned(),
+        output,
+    ]))
+}
+
+/// Build an ImageMagick crop invocation (e.g. geometry `320x240+10+10`).
+pub fn imagemagick_crop(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    geometry: &str,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("imagemagick", input.as_ref())?;
+    let output = validate_output("imagemagick", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        input,
+        "-crop".to_owned(),
+        geometry.to_owned(),
+        "+repage".to_owned(),
+        output,
+    ]))
+}
+
+/// Build an ImageMagick rotate invocation (degrees).
+pub fn imagemagick_rotate(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    degrees: i32,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("imagemagick", input.as_ref())?;
+    let output = validate_output("imagemagick", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        input,
+        "-rotate".to_owned(),
+        degrees.to_string(),
+        output,
+    ]))
+}
+
+/// Build an ImageMagick quality-compression invocation (`1..=100`).
+pub fn imagemagick_compress(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    quality: u8,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("imagemagick", input.as_ref())?;
+    let output = validate_output("imagemagick", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        input,
+        "-quality".to_owned(),
+        quality.clamp(1, 100).to_string(),
+        output,
+    ]))
+}
+
+/// Build an FFmpeg trim invocation (`start` and `duration` as seconds or `HH:MM:SS`).
+pub fn ffmpeg_trim(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    start: &str,
+    duration: &str,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("ffmpeg", input.as_ref())?;
+    let output = validate_output("ffmpeg", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        "-nostdin".to_owned(),
+        "-y".to_owned(),
+        "-ss".to_owned(),
+        start.to_owned(),
+        "-t".to_owned(),
+        duration.to_owned(),
+        "-i".to_owned(),
+        input,
+        output,
+    ]))
+}
+
+/// Build an FFmpeg loudness-normalization invocation.
+pub fn ffmpeg_normalize(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("ffmpeg", input.as_ref())?;
+    let output = validate_output("ffmpeg", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        "-nostdin".to_owned(),
+        "-y".to_owned(),
+        "-i".to_owned(),
+        input,
+        "-af".to_owned(),
+        "loudnorm".to_owned(),
+        output,
+    ]))
+}
+
+/// Build a QPDF page-rotation invocation (`angle` e.g. `+90`, `pages` e.g. `1-z`).
+pub fn qpdf_rotate(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    angle: &str,
+    pages: &str,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("qpdf", input.as_ref())?;
+    let output = validate_output("qpdf", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        format!("--rotate={angle}:{pages}"),
+        input,
+        output,
+    ]))
+}
+
+/// Build a QPDF page-extraction invocation (`pages` e.g. `1-3`).
+pub fn qpdf_extract_pages(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    pages: &str,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("qpdf", input.as_ref())?;
+    let output = validate_output("qpdf", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        "--empty".to_owned(),
+        "--pages".to_owned(),
+        input,
+        pages.to_owned(),
+        "--".to_owned(),
+        output,
+    ]))
+}
+
 fn validate_input(provider: &'static str, path: &Path) -> Result<String, ProviderError> {
     validate_path(provider, path, "input path must not be empty")
 }
@@ -312,7 +451,12 @@ impl<R: CommandRunner> Provider for ExternalProvider<R> {
     }
 
     fn discover(&self) -> ProviderStatus {
-        let probe = self.runner.run(&self.command(&["--version".into()]));
+        let flag = match self.descriptor.id {
+            "ffmpeg" => "-version",
+            "exiftool" => "-ver",
+            _ => "--version",
+        };
+        let probe = self.runner.run(&self.command(&[flag.into()]));
         match probe {
             Ok(output) if output.status == Some(0) => ProviderStatus {
                 descriptor: self.descriptor,
@@ -495,7 +639,7 @@ mod tests {
             ]))
             .unwrap();
         let calls = fake.calls();
-        assert_eq!(calls[0].args, vec!["--version"]);
+        assert_eq!(calls[0].args, vec!["-version"]);
         assert_eq!(
             calls[1].args,
             vec!["-i", "input file.mp4", "output file.webm"]

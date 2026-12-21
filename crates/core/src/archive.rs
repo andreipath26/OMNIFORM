@@ -474,4 +474,28 @@ mod tests {
         assert!(validate_member_name("C:\\Windows\\win.ini").is_err());
         assert!(validate_member_name("safe/file.txt").is_ok());
     }
+
+    #[test]
+    fn rejects_malformed_and_oversized_archives() {
+        let dir = std::env::temp_dir().join(format!("omniform-bomb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("payload.bin");
+        fs::write(&src, vec![0x42u8; 2048]).unwrap();
+
+        let tar_path = dir.join("big.tar");
+        create_tar(&tar_path, std::slice::from_ref(&src)).unwrap();
+        let err = extract_tar(&tar_path, dir.join("out"), 1024).unwrap_err();
+        assert!(err.to_string().contains("budget"));
+
+        let zip_path = dir.join("big.zip");
+        create_zip(&zip_path, std::slice::from_ref(&src)).unwrap();
+        let zerr = extract_zip(&zip_path, dir.join("zout"), 1024).unwrap_err();
+        assert!(zerr.to_string().contains("budget"));
+
+        let corrupt = dir.join("corrupt.tar");
+        fs::write(&corrupt, vec![0xffu8; 600]).unwrap();
+        assert!(list_tar(&corrupt).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
