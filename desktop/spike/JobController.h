@@ -37,6 +37,12 @@ public:
     Q_INVOKABLE QString clearPersistentJobs();
     Q_INVOKABLE QString pluginsSummary() const;
     Q_INVOKABLE QString schedulesSummary() const;
+    Q_INVOKABLE QString saveMetadata(const QString &inputPath, const QString &title,
+                                     const QString &author, const QString &description) const;
+    Q_INVOKABLE QString validateWorkflow(const QStringList &nodes) const;
+    Q_INVOKABLE QString saveWorkflow(const QString &path, const QStringList &nodes) const;
+    Q_INVOKABLE QString installPlugin(const QString &manifestPath) const;
+    Q_INVOKABLE QString removePlugin(const QString &pluginId) const;
     Q_INVOKABLE QString aiRuntimesSummary() const;
     Q_INVOKABLE QString revokeAiProvider(const QString &providerId);
     Q_INVOKABLE void runOperation(const QString &operation, const QStringList &urls);

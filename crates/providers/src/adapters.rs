@@ -164,6 +164,27 @@ pub fn exiftool_strip_metadata(
     ]))
 }
 
+/// Build an ExifTool metadata-write invocation that preserves the source and
+/// writes a derived output file.
+pub fn exiftool_set_metadata(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    title: &str,
+    author: &str,
+    description: &str,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("exiftool", input.as_ref())?;
+    let output = validate_output("exiftool", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        format!("-Title={title}"),
+        format!("-Author={author}"),
+        format!("-Description={description}"),
+        "-o".to_owned(),
+        output,
+        input,
+    ]))
+}
+
 /// Build an ImageMagick resize invocation (e.g. geometry `800x600`).
 pub fn imagemagick_resize(
     input: impl AsRef<Path>,
@@ -289,6 +310,138 @@ pub fn ffmpeg_normalize(
         input,
         "-af".to_owned(),
         "loudnorm".to_owned(),
+        output,
+    ]))
+}
+
+/// Build an FFmpeg concat-demuxer invocation. The manifest must contain one
+/// `file` directive per input and is treated as data, never as shell syntax.
+pub fn ffmpeg_concat_manifest(
+    manifest: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let manifest = validate_input("ffmpeg", manifest.as_ref())?;
+    let output = validate_output("ffmpeg", output.as_ref(), std::slice::from_ref(&manifest))?;
+    Ok(Invocation::new(vec![
+        "-nostdin".into(),
+        "-y".into(),
+        "-f".into(),
+        "concat".into(),
+        "-safe".into(),
+        "0".into(),
+        "-i".into(),
+        manifest,
+        "-c".into(),
+        "copy".into(),
+        output,
+    ]))
+}
+
+/// Build an FFmpeg concat-filter invocation for a set of media inputs. This
+/// works for independently encoded files and re-encodes the result.
+pub fn ffmpeg_merge(
+    inputs: &[impl AsRef<Path>],
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    if inputs.len() < 2 {
+        return Err(ProviderError::InvalidPath {
+            provider: "ffmpeg",
+            path: output.as_ref().to_path_buf(),
+            message: "merge requires at least two inputs",
+        });
+    }
+    let inputs: Vec<String> = inputs
+        .iter()
+        .map(|p| validate_input("ffmpeg", p.as_ref()))
+        .collect::<Result<_, _>>()?;
+    let output = validate_output("ffmpeg", output.as_ref(), &inputs)?;
+    let mut args = vec!["-nostdin".into(), "-y".into()];
+    for input in &inputs {
+        args.extend(["-i".into(), input.clone()]);
+    }
+    let n = inputs.len();
+    let mut filter = String::new();
+    for i in 0..n {
+        filter.push_str(&format!("[{i}:v:0][{i}:a:0]"));
+    }
+    filter.push_str(&format!("concat=n={n}:v=1:a=1[outv][outa]"));
+    args.extend([
+        "-filter_complex".into(),
+        filter,
+        "-map".into(),
+        "[outv]".into(),
+        "-map".into(),
+        "[outa]".into(),
+        output,
+    ]);
+    Ok(Invocation::new(args))
+}
+
+/// Build a two-pass loudness measurement invocation. Feed the JSON output to
+/// [`ffmpeg_normalize_with_measurement`] for deterministic normalization.
+pub fn ffmpeg_loudness_measure(input: impl AsRef<Path>) -> Result<Invocation, ProviderError> {
+    let input = validate_input("ffmpeg", input.as_ref())?;
+    Ok(Invocation::new(vec![
+        "-nostdin".into(),
+        "-i".into(),
+        input,
+        "-af".into(),
+        "loudnorm=print_format=json".into(),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ]))
+}
+
+/// Build an FFmpeg loudness-normalization invocation using measured values.
+pub fn ffmpeg_normalize_with_measurement(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    measurement: &str,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("ffmpeg", input.as_ref())?;
+    let output = validate_output("ffmpeg", output.as_ref(), std::slice::from_ref(&input))?;
+    let filter = format!("loudnorm={measurement}");
+    Ok(Invocation::new(vec![
+        "-nostdin".into(),
+        "-y".into(),
+        "-i".into(),
+        input,
+        "-af".into(),
+        filter,
+        output,
+    ]))
+}
+
+/// Build an FFmpeg invocation using an explicitly selected hardware encoder.
+/// The encoder is not guessed: callers must probe `ffmpeg -encoders` first.
+pub fn ffmpeg_hardware_encode(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    video_encoder: &str,
+) -> Result<Invocation, ProviderError> {
+    if video_encoder.trim().is_empty()
+        || video_encoder
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ProviderError::InvalidPath {
+            provider: "ffmpeg",
+            path: output.as_ref().to_path_buf(),
+            message: "invalid hardware encoder",
+        });
+    }
+    let input = validate_input("ffmpeg", input.as_ref())?;
+    let output = validate_output("ffmpeg", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        "-nostdin".into(),
+        "-y".into(),
+        "-i".into(),
+        input,
+        "-c:v".into(),
+        video_encoder.to_owned(),
+        "-c:a".into(),
+        "copy".into(),
         output,
     ]))
 }
@@ -556,6 +709,221 @@ pub fn qpdf_json_inspect(input: impl AsRef<Path>) -> Result<Invocation, Provider
     Ok(Invocation::new(vec!["--json".to_owned(), input]))
 }
 
+/// OCR a PDF and produce a searchable PDF/A output with OCRmyPDF.
+pub fn ocrmypdf(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("ocrmypdf", input.as_ref())?;
+    let output = validate_output("ocrmypdf", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        "--deskew".into(),
+        "--output-type".into(),
+        "pdfa-2".into(),
+        input,
+        output,
+    ]))
+}
+
+/// Fill a PDF AcroForm from an FDF file, optionally flattening the result.
+pub fn pdftk_fill_form(
+    input: impl AsRef<Path>,
+    fdf: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    flatten: bool,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("pdftk", input.as_ref())?;
+    let fdf = validate_input("pdftk", fdf.as_ref())?;
+    let output = validate_output("pdftk", output.as_ref(), &[input.clone(), fdf.clone()])?;
+    let mut args = vec![input, "fill_form".into(), fdf, "output".into(), output];
+    if flatten {
+        args.push("flatten".into());
+    }
+    Ok(Invocation::new(args))
+}
+
+/// Inspect PDF annotations and AcroForm fields using qpdf's machine-readable output.
+pub fn qpdf_form_annotation_inspect(input: impl AsRef<Path>) -> Result<Invocation, ProviderError> {
+    qpdf_json_inspect(input)
+}
+
+/// Validate a PDF/A file with veraPDF. The result is intentionally stdout JSON
+/// so callers can retain the complete validation report.
+pub fn verapdf_validate(input: impl AsRef<Path>) -> Result<Invocation, ProviderError> {
+    let input = validate_input("verapdf", input.as_ref())?;
+    Ok(Invocation::new(vec![
+        "--format".into(),
+        "json".into(),
+        input,
+    ]))
+}
+
+/// Build a MuPDF annotation-preserving PDF rewrite/repair invocation.
+pub fn mutool_clean_pdf(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("mutool", input.as_ref())?;
+    let output = validate_output("mutool", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        "clean".into(),
+        "-gggg".into(),
+        input,
+        output,
+    ]))
+}
+
+/// Convert Office/ODF/RTF documents to a selected LibreOffice export format.
+pub fn libreoffice_convert(
+    input: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    format: &str,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("libreoffice", input.as_ref())?;
+    let output_dir = validate_path(
+        "libreoffice",
+        output_dir.as_ref(),
+        "output directory must not be empty",
+    )?;
+    if format.is_empty() || format.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ProviderError::InvalidPath {
+            provider: "libreoffice",
+            path: output_dir.into(),
+            message: "invalid export format",
+        });
+    }
+    Ok(Invocation::new(vec![
+        "--headless".into(),
+        "--convert-to".into(),
+        format.to_owned(),
+        "--outdir".into(),
+        output_dir,
+        input,
+    ]))
+}
+
+/// Build a 7-Zip extraction invocation. Extraction must be followed by the
+/// core archive validator before files are exposed to the user.
+pub fn seven_zip_extract(
+    input: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("7z", input.as_ref())?;
+    let output_dir = validate_path(
+        "7z",
+        output_dir.as_ref(),
+        "output directory must not be empty",
+    )?;
+    Ok(Invocation::new(vec![
+        "x".into(),
+        "-y".into(),
+        "-bd".into(),
+        format!("-o{output_dir}"),
+        input,
+    ]))
+}
+
+/// Build a RAR extraction invocation. The caller must validate extracted paths
+/// against the core archive policy before committing them.
+pub fn unrar_extract(
+    input: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("unrar", input.as_ref())?;
+    let output_dir = validate_path(
+        "unrar",
+        output_dir.as_ref(),
+        "output directory must not be empty",
+    )?;
+    Ok(Invocation::new(vec![
+        "x".into(),
+        "-idq".into(),
+        input,
+        format!("{output_dir}{}", std::path::MAIN_SEPARATOR),
+    ]))
+}
+
+/// Build a standalone codec invocation for a TAR stream. The codec writes the
+/// transformed bytes to stdout; the caller owns the binary-safe stream sink
+/// and must pass the resulting TAR through `core::archive::extract_tar`.
+pub fn compressed_tar_codec(
+    codec: &str,
+    input: impl AsRef<Path>,
+    compress: bool,
+) -> Result<Invocation, ProviderError> {
+    let flag = match codec {
+        "gzip" | "bzip2" | "xz" => "-c",
+        "zstd" => "-q",
+        _ => {
+            return Err(ProviderError::InvalidPath {
+                provider: "archive-codec",
+                path: input.as_ref().to_path_buf(),
+                message: "unsupported TAR codec",
+            })
+        }
+    };
+    let input = validate_input("archive-codec", input.as_ref())?;
+    let mut args = Vec::new();
+    if !compress {
+        args.push("-d".into());
+    }
+    args.push(flag.to_owned());
+    args.push(input);
+    Ok(Invocation::new(args))
+}
+
+/// Convert a font through FontForge without invoking a shell.
+pub fn fontforge_convert(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("fontforge", input.as_ref())?;
+    let output = validate_output("fontforge", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        "-lang=ff".into(),
+        "-c".into(),
+        "Open($1); Generate($2)".into(),
+        input,
+        output,
+    ]))
+}
+
+/// Convert WOFF2 using the fontTools command-line entry point.
+pub fn fonttools_woff2_decompress(
+    input: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("fonttools", input.as_ref())?;
+    let output_dir = validate_path(
+        "fonttools",
+        output_dir.as_ref(),
+        "output directory must not be empty",
+    )?;
+    Ok(Invocation::new(vec![
+        "ttLib.woff2".into(),
+        "decompress".into(),
+        input,
+        "--output-dir".into(),
+        output_dir,
+    ]))
+}
+
+/// Convert a mesh/model with Assimp's format plugins.
+pub fn assimp_convert(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("assimp", input.as_ref())?;
+    let output = validate_output("assimp", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec!["export".into(), input, output]))
+}
+
+/// Inspect a mesh/model without writing an output file.
+pub fn assimp_inspect(input: impl AsRef<Path>) -> Result<Invocation, ProviderError> {
+    let input = validate_input("assimp", input.as_ref())?;
+    Ok(Invocation::new(vec!["info".into(), input]))
+}
+
 /// Build a Tesseract OCR invocation producing a searchable PDF (`output_stem.pdf`).
 pub fn tesseract_ocr_pdf(
     input: impl AsRef<Path>,
@@ -686,6 +1054,36 @@ const EXIFTOOL_CAPABILITIES: &[Capability] = &[
         description: "Remove embedded metadata into a new file",
     },
 ];
+const OCRPDF_CAPABILITIES: &[Capability] = &[Capability {
+    id: "pdf-ocr",
+    description: "OCR a PDF and emit searchable PDF/A",
+}];
+const PDFTK_CAPABILITIES: &[Capability] = &[Capability {
+    id: "pdf-forms",
+    description: "Fill and flatten AcroForms",
+}];
+const VERAPDF_CAPABILITIES: &[Capability] = &[Capability {
+    id: "pdfa-validate",
+    description: "Validate PDF/A conformance",
+}];
+const MUTOOL_CAPABILITIES: &[Capability] = &[Capability {
+    id: "pdf-clean",
+    description: "Rewrite PDFs while preserving annotations",
+}];
+const FONTFORGE_CAPABILITIES: &[Capability] = &[Capability {
+    id: "font-convert",
+    description: "Convert font formats",
+}];
+const ASSIMP_CAPABILITIES: &[Capability] = &[
+    Capability {
+        id: "mesh-inspect",
+        description: "Inspect 3D meshes",
+    },
+    Capability {
+        id: "mesh-convert",
+        description: "Convert 3D mesh formats",
+    },
+];
 
 #[derive(Debug, Clone)]
 pub struct ExternalProvider<R> {
@@ -769,6 +1167,12 @@ pub type QpdfProvider<R = SystemCommandRunner> = ExternalProvider<R>;
 pub type ImageMagickProvider<R = SystemCommandRunner> = ExternalProvider<R>;
 pub type PandocProvider<R = SystemCommandRunner> = ExternalProvider<R>;
 pub type ExifToolProvider<R = SystemCommandRunner> = ExternalProvider<R>;
+pub type OcrMyPdfProvider<R = SystemCommandRunner> = ExternalProvider<R>;
+pub type PdftkProvider<R = SystemCommandRunner> = ExternalProvider<R>;
+pub type VeraPdfProvider<R = SystemCommandRunner> = ExternalProvider<R>;
+pub type MuToolProvider<R = SystemCommandRunner> = ExternalProvider<R>;
+pub type FontForgeProvider<R = SystemCommandRunner> = ExternalProvider<R>;
+pub type AssimpProvider<R = SystemCommandRunner> = ExternalProvider<R>;
 
 pub fn ffmpeg<R>(executable: impl Into<PathBuf>, runner: R) -> FfmpegProvider<R> {
     ExternalProvider::new(
@@ -847,6 +1251,71 @@ pub fn exiftool<R>(executable: impl Into<PathBuf>, runner: R) -> ExifToolProvide
         runner,
     )
 }
+
+macro_rules! provider_constructor {
+    ($name:ident, $ty:ident, $id:literal, $display:literal, $exe:literal, $caps:ident) => {
+        pub fn $name<R>(executable: impl Into<PathBuf>, runner: R) -> $ty<R> {
+            ExternalProvider::new(
+                ProviderDescriptor {
+                    id: $id,
+                    display_name: $display,
+                    executable: $exe,
+                    capabilities: $caps,
+                },
+                executable,
+                runner,
+            )
+        }
+    };
+}
+provider_constructor!(
+    ocrmypdf_provider,
+    OcrMyPdfProvider,
+    "ocrmypdf",
+    "OCRmyPDF",
+    "ocrmypdf",
+    OCRPDF_CAPABILITIES
+);
+provider_constructor!(
+    pdftk_provider,
+    PdftkProvider,
+    "pdftk",
+    "PDFtk",
+    "pdftk",
+    PDFTK_CAPABILITIES
+);
+provider_constructor!(
+    verapdf_provider,
+    VeraPdfProvider,
+    "verapdf",
+    "veraPDF",
+    "verapdf",
+    VERAPDF_CAPABILITIES
+);
+provider_constructor!(
+    mutool_provider,
+    MuToolProvider,
+    "mutool",
+    "MuPDF tools",
+    "mutool",
+    MUTOOL_CAPABILITIES
+);
+provider_constructor!(
+    fontforge_provider,
+    FontForgeProvider,
+    "fontforge",
+    "FontForge",
+    "fontforge",
+    FONTFORGE_CAPABILITIES
+);
+provider_constructor!(
+    assimp_provider,
+    AssimpProvider,
+    "assimp",
+    "Assimp",
+    "assimp",
+    ASSIMP_CAPABILITIES
+);
 
 fn first_line(value: &str) -> Option<String> {
     value

@@ -51,4 +51,15 @@ omniform ai provider remove my-openai
 
 ## Missing Runtime Behavior
 
-Runtime adapters (`onnxruntime`, `whisper.cpp`, `llama.cpp`) probe the local system and report explicit `runtime unavailable` errors when missing. OMNIFORM never simulates or fakes AI inference.
+Runtime adapters (`onnxruntime`, `whisper.cpp`, `llama.cpp`) now execute the
+installed vendor binaries directly when present. Probes require a successful
+`--version` or `--help` response; model and input paths must be non-empty regular
+files; output is bounded and execution has a timeout. Missing, unhealthy, or
+over-budget capabilities return an explicit error. OMNIFORM never simulates or
+fakes AI inference.
+
+The optional executable paths may be pinned with `OMNIFORM_ONNXRUNTIME`,
+`OMNIFORM_WHISPER_CPP`, and `OMNIFORM_LLAMA_CPP`. Use the runtime functions from
+the Rust crate for execution: `run_onnxruntime`, `run_whisper_cpp`, and
+`run_llama_cpp_plan`. The llama adapter extracts and validates an `ActionPlan`
+before it can be consumed by the application.

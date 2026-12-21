@@ -54,13 +54,59 @@ jobs:
       - name: Validate provider documentation
         run: python3 -m unittest discover -s tests -p '*.py' -v
 
+  streaming-memory-regression:
+    name: Multi-GB streaming memory regression
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y time
+      - run: cargo build --locked --release -p omniform
+      - name: Convert a 1 GiB CSV without whole-file RSS growth
+        run: python3 benchmarks/streaming_memory.py --binary target/release/omniform --size-mib 1024 --max-rss-kib 131072
+
   fuzz-smoke:
     name: Parser fuzz smoke
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
+      - name: Install nightly compiler for libFuzzer instrumentation
+        run: rustup toolchain install nightly --profile minimal
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
-      - name: Run bounded fuzz smoke
-        run: cargo fuzz run fuzz_archive_and_inspect --fuzz-dir fuzz -- -max_total_time=30 -runs=0
+      - name: Run bounded fuzz harness
+        run: |
+          set -euo pipefail
+          isolated="$(mktemp -d)"
+          trap 'rm -rf "$isolated"' EXIT
+          cp -R fuzz "$isolated/fuzz"
+          mkdir -p "$isolated/crates"
+          cp -R crates/core "$isolated/crates/core"
+          cat > "$isolated/Cargo.toml" <<'EOF'
+          [workspace]
+          members = ["crates/core", "fuzz"]
+          resolver = "2"
+          [workspace.package]
+          version = "0.1.0"
+          edition = "2021"
+          license = "Apache-2.0"
+          EOF
+          LSAN_OPTIONS=detect_leaks=0 cargo +nightly fuzz run fuzz_archive_and_inspect --fuzz-dir "$isolated/fuzz" -- -max_total_time=120 -timeout=10 -rss_limit_mb=2048
+  reference-telemetry:
+    name: Reference hardware telemetry
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release CLI
+        run: cargo build --locked --release -p omniform
+      - name: Capture benchmark telemetry
+        run: python3 benchmarks/run_reference.py
+      - name: Validate benchmark telemetry
+        run: python3 benchmarks/validate_result.py benchmarks/latest.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reference-telemetry
+          path: benchmarks/latest.json
+          if-no-files-found: error

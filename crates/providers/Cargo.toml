@@ -7,3 +7,6 @@ license.workspace = true
 [lib]
 name = "omniform_providers"
 path = "src/lib.rs"
+
+[dev-dependencies]
+omniform-core = { path = "../core" }

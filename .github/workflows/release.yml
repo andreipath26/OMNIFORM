@@ -1,108 +1,325 @@
-name: Release build and validation
+name: Build, sign, verify and publish packages
 
 on:
   workflow_dispatch:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   CARGO_TERM_COLOR: always
+  OMNIFORM_VERSION: "0.1.0"
 
 jobs:
-  build:
-    name: Build (${{ matrix.platform }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            platform: linux
-            architecture: x86_64
-            cli: target/release/omniform
-            desktop: build/desktop/omniform-desktop
-          - os: windows-latest
-            platform: windows
-            architecture: x86_64
-            cli: target/release/omniform.exe
-            desktop: build/desktop/omniform-desktop.exe
-          - os: macos-13
-            platform: macos
-            architecture: x86_64
-            cli: target/release/omniform
-            desktop: build/desktop/omniform-desktop
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Install desktop build prerequisites
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes cmake ninja-build
-      - name: Install Qt 6
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: "6.8.2"
-          modules: "qtquickcontrols2"
-          cache: true
-      - name: Build Rust CLI
-        run: cargo build --locked --release -p omniform
-      - name: Verify CLI smoke command
-        shell: bash
-        run: |
-          set -euo pipefail
-          "${{ matrix.cli }}" --version
-          "${{ matrix.cli }}" --help >/dev/null
-      - name: Configure desktop prototype
-        shell: bash
-          run: cmake -S desktop -B build/desktop -G Ninja -DCMAKE_BUILD_TYPE=Release
-      - name: Build desktop prototype
-        shell: bash
-        run: cmake --build build/desktop --config Release --parallel
-      - name: Stage artifacts and validate manifest
-        shell: bash
-        run: |
-          set -euo pipefail
-          python packaging/scripts/stage_release.py \
-            --platform "${{ matrix.platform }}" \
-            --architecture "${{ matrix.architecture }}" \
-            --cli "${{ matrix.cli }}" \
-            --desktop "${{ matrix.desktop }}" \
-            --output dist \
-            --source-revision "$GITHUB_SHA"
-          python packaging/scripts/validate_release.py --artifact-dir dist
-      - name: Upload unsigned build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: omniform-${{ matrix.platform }}-${{ matrix.architecture }}
-          path: dist/
-          if-no-files-found: error
-          retention-days: 14
-
-  aggregate:
-    name: Validate release build set
-    needs: build
+  desktop-packaging-contract:
+    name: Desktop packaging contract
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Validate repository release metadata
-        run: python packaging/scripts/validate_release.py
-      - name: Check packaging script syntax
-        run: bash -n packaging/scripts/checksums.sh packaging/scripts/sign-artifacts.sh packaging/scripts/build_deb.sh
-      - name: Verify publishing remains absent
+      - name: Run GUI packaging contract
+        run: python3 -m unittest tests.test_packaging_desktop_contract
+
+  linux:
+    name: Linux ${{ matrix.format }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [deb, rpm, appimage, flatpak]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set release version from tag
+        shell: bash
+        run: if [[ "$GITHUB_REF" == refs/tags/v* ]]; then echo "OMNIFORM_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"; fi
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build and package tools
+        shell: bash
         run: |
-          ! grep -R -E "uses:.*softprops/action-gh-release|gh release create|installers_built[[:space:]]*=[[:space:]]*true" .github/workflows packaging
-      - name: Report successful build validation
-        run: echo "All platform build and artifact-validation jobs passed; no release was published."
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev rpm p7zip-full zstd fakeroot cmake qt6-base-dev qt6-declarative-dev
+          if [[ "${{ matrix.format }}" == flatpak ]]; then sudo apt-get install -y flatpak flatpak-builder; fi
+          if [[ "${{ matrix.format }}" == appimage ]]; then
+            curl -fsSL -o /tmp/appimagetool.AppImage https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+            chmod +x /tmp/appimagetool.AppImage
+            sudo mv /tmp/appimagetool.AppImage /usr/local/bin/appimagetool
+            curl -fsSL -o /tmp/linuxdeployqt.AppImage https://github.com/probonopd/linuxdeployqt/releases/download/continuous/linuxdeployqt-continuous-x86_64.AppImage
+            chmod +x /tmp/linuxdeployqt.AppImage
+            sudo mv /tmp/linuxdeployqt.AppImage /usr/local/bin/linuxdeployqt
+          fi
+      - name: Build CLI
+        run: cargo build --locked --release -p omniform
+      - name: Build desktop GUI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S desktop -B target/desktop-release -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build target/desktop-release --target omniform-desktop --parallel
+          test -x target/desktop-release/app/omniform-desktop
+      - name: Build package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          case "${{ matrix.format }}" in
+            deb) packaging/scripts/build_deb.sh dist ;;
+            rpm) packaging/scripts/build_rpm.sh dist ;;
+            appimage) packaging/scripts/build_appimage.sh --output dist --cli target/release/omniform --desktop target/desktop-release/app/omniform-desktop ;;
+            flatpak) packaging/scripts/build_flatpak.sh --output dist --cli target/release/omniform --desktop target/desktop-release/app/omniform-desktop --build ;;
+          esac
+      - name: Package smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*)
+          ((${#files[@]} > 0))
+          case "${{ matrix.format }}" in
+            deb) dpkg-deb --info dist/*.deb; dpkg-deb --contents dist/*.deb ;;
+            rpm) rpm --checksig dist/*.rpm; rpm -qip dist/*.rpm ;;
+            appimage) test -x dist/*.AppImage; dist/*.AppImage --appimage-version ;;
+            flatpak) test -s dist/*.flatpak ;;
+          esac
+      - name: Validate release metadata
+        run: python3 packaging/scripts/validate_release.py
+      - name: Checksums and required signatures
+        shell: bash
+        env:
+          OMNIFORM_SIGNING_KEY: ${{ secrets.OMNIFORM_SIGNING_KEY_ID }}
+          OMNIFORM_SIGNING_PRIVATE_KEY: ${{ secrets.OMNIFORM_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          bash packaging/scripts/checksums.sh dist
+          if [[ -z "${OMNIFORM_SIGNING_KEY:-}" || -z "${OMNIFORM_SIGNING_PRIVATE_KEY:-}" ]]; then echo 'release signing key is required' >&2; exit 78; fi
+          printf '%s' "$OMNIFORM_SIGNING_PRIVATE_KEY" | gpg --batch --import
+          bash packaging/scripts/sign-artifacts.sh --required dist
+          bash packaging/scripts/verify-signatures.sh --required dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: omniform-linux-${{ matrix.format }}
+          path: dist/
+          if-no-files-found: error
+
+  arch:
+    name: Linux arch package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set release version from tag
+        shell: bash
+        run: if [[ "$GITHUB_REF" == refs/tags/v* ]]; then echo "OMNIFORM_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"; fi
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install desktop build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake qt6-base-dev qt6-declarative-dev
+      - name: Build CLI
+        run: cargo build --locked --release -p omniform
+      - name: Build in Arch Linux base-devel
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$GITHUB_WORKSPACE:/src" archlinux:base-devel bash -lc '
+            pacman -Sy --noconfirm --needed gcc-libs fakeroot cmake qt6-base qt6-declarative; cd /src;
+            cmake -S desktop -B target/desktop-release -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF;
+            cmake --build target/desktop-release --target omniform-desktop --parallel;
+            packaging/scripts/build_arch.sh --output dist --cli target/release/omniform --desktop target/desktop-release/app/omniform-desktop --build;
+            tar -tf dist/*.pkg.tar.* | grep -q usr/bin/omniform
+          '
+      - name: Checksums and required signatures
+        shell: bash
+        env:
+          OMNIFORM_SIGNING_KEY: ${{ secrets.OMNIFORM_SIGNING_KEY_ID }}
+          OMNIFORM_SIGNING_PRIVATE_KEY: ${{ secrets.OMNIFORM_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          bash packaging/scripts/checksums.sh dist
+          [[ -n "${OMNIFORM_SIGNING_KEY:-}" && -n "${OMNIFORM_SIGNING_PRIVATE_KEY:-}" ]] || { echo 'release signing key is required' >&2; exit 78; }
+          printf '%s' "$OMNIFORM_SIGNING_PRIVATE_KEY" | gpg --batch --import
+          bash packaging/scripts/sign-artifacts.sh --required dist
+          bash packaging/scripts/verify-signatures.sh --required dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: omniform-linux-arch
+          path: dist/
+          if-no-files-found: error
+
+  windows:
+    name: Windows ${{ matrix.format }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [msi, exe]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set release version from tag
+        shell: bash
+        run: if [[ "$GITHUB_REF" == refs/tags/v* ]]; then echo "OMNIFORM_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"; fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: win64_msvc2019_64
+      - name: Install Windows packaging tools
+        shell: powershell
+        run: choco install wixtoolset nsis -y --no-progress
+      - name: Build CLI
+        run: cargo build --locked --release -p omniform
+      - name: Build desktop GUI
+        shell: powershell
+        run: |
+          cmake -S desktop -B target/desktop-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build target/desktop-release --target omniform-desktop --parallel
+      - name: Build installer
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $version = if ($env:OMNIFORM_VERSION) { $env:OMNIFORM_VERSION } else { '0.1.0' }
+          if ('${{ matrix.format }}' -eq 'msi') { .\packaging\scripts\build_msi.ps1 -Cli target\release\omniform.exe -Desktop target\desktop-release\app\omniform-desktop.exe -Output dist -Version $version }
+          else { .\packaging\scripts\build_exe.ps1 -Cli target\release\omniform.exe -Desktop target\desktop-release\app\omniform-desktop.exe -Output dist -Version $version }
+      - name: Verify installer exists
+        shell: powershell
+        run: if (-not (Get-ChildItem dist -File)) { throw 'installer was not produced' }
+      - name: Install and verify Windows package
+        shell: powershell
+        run: |
+          $package = Get-ChildItem dist -File | Where-Object { $_.Extension -in @('.msi', '.exe') } | Select-Object -First 1
+          if (-not $package) { throw 'Windows installer was not produced' }
+          $installRoot = Join-Path $env:RUNNER_TEMP 'omniform-installed'
+          if ('${{ matrix.format }}' -eq 'msi') {
+            $arguments = "/i `"$($package.FullName)`" /qn /norestart INSTALLFOLDER=`"$installRoot`""
+            $process = Start-Process msiexec.exe -ArgumentList $arguments -Wait -PassThru
+          } else {
+            $process = Start-Process $package.FullName -ArgumentList "/S", "/D=$installRoot" -Wait -PassThru
+          }
+          if ($process.ExitCode -ne 0) { throw "Installer exited with code $($process.ExitCode)" }
+          $cli = Join-Path $installRoot 'omniform.exe'
+          $desktop = Join-Path $installRoot 'omniform-desktop.exe'
+          if (-not (Test-Path -LiteralPath $cli -PathType Leaf)) { throw 'Installed CLI is missing' }
+          if (-not (Test-Path -LiteralPath $desktop -PathType Leaf)) { throw 'Installed desktop executable is missing' }
+          $shortcut = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\OMNIFORM\OMNIFORM.lnk'
+          if (-not (Test-Path -LiteralPath $shortcut -PathType Leaf)) { throw 'Start Menu GUI shortcut is missing' }
+          $shell = New-Object -ComObject WScript.Shell
+          $link = $shell.CreateShortcut($shortcut)
+          if ([IO.Path]::GetFullPath($link.TargetPath) -ne [IO.Path]::GetFullPath($desktop)) { throw 'Start Menu shortcut does not target omniform-desktop.exe' }
+          if ($link.Arguments -notmatch 'omniform\.exe') { throw 'Start Menu shortcut does not pass the bundled CLI' }
+          Push-Location $installRoot
+          try {
+            $env:OMNIFORM_SMOKE = '1'
+            & $desktop omniform.exe
+            if ($LASTEXITCODE -ne 0) { throw "Installed GUI smoke test exited with code $LASTEXITCODE" }
+          } finally {
+            Remove-Item Env:OMNIFORM_SMOKE -ErrorAction SilentlyContinue
+            Pop-Location
+          }
+      - name: Checksums, signatures and verification
+        shell: bash
+        env:
+          OMNIFORM_SIGNING_KEY: ${{ secrets.OMNIFORM_SIGNING_KEY_ID }}
+          OMNIFORM_SIGNING_PRIVATE_KEY: ${{ secrets.OMNIFORM_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          bash packaging/scripts/checksums.sh dist
+          [[ -n "${OMNIFORM_SIGNING_KEY:-}" && -n "${OMNIFORM_SIGNING_PRIVATE_KEY:-}" ]] || { echo 'release signing key is required' >&2; exit 78; }
+          printf '%s' "$OMNIFORM_SIGNING_PRIVATE_KEY" | gpg --batch --import
+          bash packaging/scripts/sign-artifacts.sh --required dist
+          bash packaging/scripts/verify-signatures.sh --required dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: omniform-windows-${{ matrix.format }}
+          path: dist/
+          if-no-files-found: error
+
+  macos:
+    name: macOS ${{ matrix.format }}
+    runs-on: macos-13
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [dmg, pkg]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set release version from tag
+        shell: bash
+        run: if [[ "$GITHUB_REF" == refs/tags/v* ]]; then echo "OMNIFORM_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"; fi
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build CLI
+        run: cargo build --locked --release -p omniform
+      - name: Install Qt
+        run: brew install qt
+      - name: Build desktop GUI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S desktop -B target/desktop-release -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_PREFIX_PATH="$(brew --prefix qt)"
+          cmake --build target/desktop-release --target omniform-desktop --parallel
+          test -x target/desktop-release/app/omniform-desktop
+      - name: Build package
+        shell: bash
+        env:
+          OMNIFORM_MACOS_INSTALLER_IDENTITY: ${{ secrets.OMNIFORM_MACOS_INSTALLER_IDENTITY }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [[ "${{ matrix.format }}" == dmg ]]; then packaging/scripts/build_dmg.sh --output dist --cli target/release/omniform --desktop target/desktop-release/app/omniform-desktop; else packaging/scripts/build_pkg.sh --output dist --cli target/release/omniform --desktop target/desktop-release/app/omniform-desktop --identity "$OMNIFORM_MACOS_INSTALLER_IDENTITY"; fi
+          test -s dist/*
+      - name: Verify package structure
+        shell: bash
+        run: |
+          set -euo pipefail
+            if [[ "${{ matrix.format }}" == dmg ]]; then
+              hdiutil imageinfo dist/*.dmg >/dev/null
+              MOUNT="$(hdiutil attach -nobrowse -readonly -plist dist/*.dmg | /usr/libexec/PlistBuddy -c 'Print :system-entities:0:mount-point' /dev/stdin)"
+              test -x "$MOUNT/OMNIFORM.app/Contents/MacOS/omniform"
+              test -x "$MOUNT/OMNIFORM.app/Contents/MacOS/omniform-desktop"
+              plutil -extract CFBundleExecutable raw -expect string "$MOUNT/OMNIFORM.app/Contents/Info.plist" | grep -Fx omniform-desktop
+              hdiutil detach "$MOUNT" >/dev/null
+            else
+              pkgutil --check-signature dist/*.pkg
+              pkgutil --payload-files dist/*.pkg | grep -Fx './Applications/OMNIFORM.app/Contents/MacOS/omniform'
+              pkgutil --payload-files dist/*.pkg | grep -Fx './Applications/OMNIFORM.app/Contents/MacOS/omniform-desktop'
+              pkgutil --payload-files dist/*.pkg | grep -Fx './usr/local/bin/omniform'
+            fi
+      - name: Checksums, signatures and verification
+        shell: bash
+        env:
+          OMNIFORM_SIGNING_KEY: ${{ secrets.OMNIFORM_SIGNING_KEY_ID }}
+          OMNIFORM_SIGNING_PRIVATE_KEY: ${{ secrets.OMNIFORM_SIGNING_PRIVATE_KEY }}
+          OMNIFORM_MACOS_INSTALLER_IDENTITY: ${{ secrets.OMNIFORM_MACOS_INSTALLER_IDENTITY }}
+        run: |
+          set -euo pipefail
+          bash packaging/scripts/checksums.sh dist
+          [[ -n "${OMNIFORM_SIGNING_KEY:-}" && -n "${OMNIFORM_SIGNING_PRIVATE_KEY:-}" ]] || { echo 'release signing key is required' >&2; exit 78; }
+          printf '%s' "$OMNIFORM_SIGNING_PRIVATE_KEY" | gpg --batch --import
+          bash packaging/scripts/sign-artifacts.sh --required dist
+          bash packaging/scripts/verify-signatures.sh --required dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: omniform-macos-${{ matrix.format }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [desktop-packaging-contract, linux, arch, windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Verify release payload
+        run: |
+          set -euo pipefail
+          test -n "$(find release -type f -print -quit)"
+          find release -type f -maxdepth 2 -print
+          test -n "$(find release -type f -name '*.sig' -print -quit)"
+      - name: Publish tag release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(find release -type f -print | sort)
+          ((${#files[@]} > 0))
+          gh release create "${GITHUB_REF_NAME}" "${files[@]}" --repo "${GITHUB_REPOSITORY}" --generate-notes --verify-tag

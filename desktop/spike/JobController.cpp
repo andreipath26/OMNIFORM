@@ -1,6 +1,12 @@
 #include "JobController.h"
 
 #include <QUrl>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSaveFile>
+#include <QSet>
 #include <utility>
 
 JobController::JobController(QString coreExecutable, QObject *parent)
@@ -14,6 +20,9 @@ bool JobController::operationSupported(const QString &operation) const {
            || operation == QLatin1String("Resize")
            || operation == QLatin1String("Crop")
            || operation == QLatin1String("Merge")
+           || operation == QLatin1String("Trim")
+           || operation == QLatin1String("Normalize")
+           || operation == QLatin1String("ImageRedact")
            || operation == QLatin1String("Redact");
 }
 
@@ -25,6 +34,12 @@ QString JobController::operationProvider(const QString &operation) const {
     }
     if (operation == QLatin1String("Merge")) {
         return QStringLiteral("qpdf (local)");
+    }
+    if (operation == QLatin1String("Trim") || operation == QLatin1String("Normalize")) {
+        return QStringLiteral("ffmpeg (local)");
+    }
+    if (operation == QLatin1String("ImageRedact")) {
+        return QStringLiteral("imagemagick (local)");
     }
     if (operation == QLatin1String("Metadata")
         || operation == QLatin1String("Convert")
@@ -207,6 +222,27 @@ void JobController::runOperation(const QString &operation, const QStringList &ur
              << first << (first + QStringLiteral(".redacted.pdf"))
              << QStringLiteral("1") << QStringLiteral("40") << QStringLiteral("40")
              << QStringLiteral("200") << QStringLiteral("60") << QStringLiteral("--confirm");
+    } else if (operation == QLatin1String("Trim")) {
+        const QString first = localPaths.first();
+        const int dot = first.lastIndexOf(QLatin1Char('.'));
+        const QString output = (dot > 0 ? first.left(dot) : first) + QStringLiteral(".trimmed")
+                               + (dot > 0 ? first.mid(dot) : QStringLiteral(".mp4"));
+        args << QStringLiteral("edit") << QStringLiteral("media") << QStringLiteral("trim")
+             << first << output << QStringLiteral("0") << QStringLiteral("30");
+    } else if (operation == QLatin1String("Normalize")) {
+        const QString first = localPaths.first();
+        const int dot = first.lastIndexOf(QLatin1Char('.'));
+        const QString output = (dot > 0 ? first.left(dot) : first) + QStringLiteral(".normalized")
+                               + (dot > 0 ? first.mid(dot) : QStringLiteral(".wav"));
+        args << QStringLiteral("edit") << QStringLiteral("media") << QStringLiteral("normalize")
+             << first << output;
+    } else if (operation == QLatin1String("ImageRedact")) {
+        const QString first = localPaths.first();
+        const int dot = first.lastIndexOf(QLatin1Char('.'));
+        const QString output = (dot > 0 ? first.left(dot) : first) + QStringLiteral(".redacted")
+                               + (dot > 0 ? first.mid(dot) : QStringLiteral(".png"));
+        args << first << QStringLiteral("-fill") << QStringLiteral("black")
+             << QStringLiteral("-draw") << QStringLiteral("rectangle:40,40 240,100") << output;
     } else {
         args << QStringLiteral("inspect") << localPaths;
     }
@@ -266,7 +302,10 @@ void JobController::runOperation(const QString &operation, const QStringList &ur
         m_process = nullptr;
     });
 
-    m_process->start(m_coreExecutable, args);
+    const QString executable = operation == QLatin1String("ImageRedact")
+                                   ? QStringLiteral("magick")
+                                   : m_coreExecutable;
+    m_process->start(executable, args);
 }
 
 void JobController::setState(const QString &state) {
@@ -388,6 +427,98 @@ QString JobController::schedulesSummary() const {
         return QString();
     }
     return QString::fromUtf8(probe.readAllStandardOutput()).trimmed();
+}
+
+QString JobController::saveMetadata(const QString &inputPath, const QString &title,
+                                    const QString &author, const QString &description) const {
+    if (inputPath.trimmed().isEmpty()) {
+        return QStringLiteral("metadata save failed: choose an input file");
+    }
+    const QString sidecar = inputPath + QStringLiteral(".omniform-metadata.json");
+    QSaveFile file(sidecar);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        return QStringLiteral("metadata save failed: %1").arg(file.errorString());
+    }
+    QJsonObject object;
+    object.insert(QStringLiteral("source"), inputPath);
+    object.insert(QStringLiteral("title"), title);
+    object.insert(QStringLiteral("author"), author);
+    object.insert(QStringLiteral("description"), description);
+    file.write(QJsonDocument(object).toJson(QJsonDocument::Indented));
+    return file.commit() ? QStringLiteral("metadata saved: %1").arg(sidecar)
+                         : QStringLiteral("metadata save failed: %1").arg(file.errorString());
+}
+
+QString JobController::validateWorkflow(const QStringList &nodes) const {
+    QSet<QString> seen;
+    for (const QString &node : nodes) {
+        if (node.trimmed().isEmpty() || seen.contains(node)) {
+            return QStringLiteral("workflow invalid: node names must be non-empty and unique");
+        }
+        seen.insert(node);
+    }
+    if (nodes.size() < 2) {
+        return QStringLiteral("workflow invalid: at least two nodes are required");
+    }
+    return QStringLiteral("workflow valid: %1 nodes, acyclic linear execution").arg(nodes.size());
+}
+
+QString JobController::saveWorkflow(const QString &path, const QStringList &nodes) const {
+    const QString validation = validateWorkflow(nodes);
+    if (!validation.startsWith(QStringLiteral("workflow valid"))) {
+        return validation;
+    }
+    if (path.trimmed().isEmpty()) {
+        return QStringLiteral("workflow save failed: choose a JSON path");
+    }
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        return QStringLiteral("workflow save failed: %1").arg(file.errorString());
+    }
+    QJsonArray jsonNodes;
+    for (const QString &node : nodes) {
+        QJsonObject item;
+        item.insert(QStringLiteral("id"), node);
+        item.insert(QStringLiteral("operation"), node.toLower());
+        jsonNodes.append(item);
+    }
+    QJsonObject workflow;
+    workflow.insert(QStringLiteral("schema_version"), 1);
+    workflow.insert(QStringLiteral("nodes"), jsonNodes);
+    QJsonArray edges;
+    for (qsizetype i = 1; i < nodes.size(); ++i) {
+        QJsonObject edge;
+        edge.insert(QStringLiteral("from"), nodes.at(i - 1));
+        edge.insert(QStringLiteral("to"), nodes.at(i));
+        edges.append(edge);
+    }
+    workflow.insert(QStringLiteral("edges"), edges);
+    file.write(QJsonDocument(workflow).toJson(QJsonDocument::Indented));
+    return file.commit() ? QStringLiteral("workflow saved: %1").arg(path)
+                         : QStringLiteral("workflow save failed: %1").arg(file.errorString());
+}
+
+QString JobController::installPlugin(const QString &manifestPath) const {
+    QProcess proc;
+    proc.start(m_coreExecutable, {QStringLiteral("plugin"), QStringLiteral("install"), manifestPath,
+                                  QStringLiteral("--yes")});
+    if (!proc.waitForStarted(2000) || !proc.waitForFinished(10000)) {
+        return QStringLiteral("plugin install failed to start");
+    }
+    const QString output = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+    const QString error = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+    return proc.exitCode() == 0 ? output : (error.isEmpty() ? QStringLiteral("plugin install failed") : error);
+}
+
+QString JobController::removePlugin(const QString &pluginId) const {
+    QProcess proc;
+    proc.start(m_coreExecutable, {QStringLiteral("plugin"), QStringLiteral("remove"), pluginId});
+    if (!proc.waitForStarted(2000) || !proc.waitForFinished(10000)) {
+        return QStringLiteral("plugin removal failed to start");
+    }
+    const QString output = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+    const QString error = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+    return proc.exitCode() == 0 ? output : (error.isEmpty() ? QStringLiteral("plugin removal failed") : error);
 }
 
 QString JobController::aiRuntimesSummary() const {

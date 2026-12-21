@@ -2,9 +2,9 @@ use omniform_core::archive::{
     create_tar, create_zip, extract_tar, extract_zip, list_tar, list_zip, DEFAULT_MAX_EXTRACT_BYTES,
 };
 use omniform_core::data::{
-    bmp_to_ppm, csv_to_jsonl, csv_to_tsv, dedupe_lines, filter_csv_rows, find_duplicates,
-    format_json, format_xml, html_to_text, inspect_font_header, markdown_to_html, ppm_to_bmp,
-    sha256_hex, toml_to_json, tsv_to_csv, yaml_to_json,
+    csv_to_tsv, dedupe_lines, filter_csv_rows, find_duplicates, format_json, format_xml,
+    html_to_text, inspect_font_header, markdown_to_html, sha256_hex, stream_bmp_to_ppm,
+    stream_json_transform, stream_ppm_to_bmp, toml_to_json, yaml_to_json,
 };
 use omniform_core::graph::{ConversionEdge, ConversionGraph};
 use omniform_core::store::JobStore;
@@ -20,16 +20,24 @@ use omniform_local_ai::{
     OfflinePolicy, ResourceLimits, Task,
 };
 use omniform_providers::{
-    exiftool, exiftool_inspect, exiftool_strip_metadata, ffmpeg, ffmpeg_crop, ffmpeg_extract_audio,
-    ffmpeg_extract_frame, ffmpeg_normalize, ffmpeg_probe, ffmpeg_rotate, ffmpeg_subtitles,
-    ffmpeg_transcode, ffmpeg_trim, imagemagick, imagemagick_compress, imagemagick_convert,
-    imagemagick_crop, imagemagick_flip, imagemagick_redact_flattened, imagemagick_resize,
-    imagemagick_rotate, imagemagick_strip_profile, imagemagick_watermark, libreoffice,
-    libreoffice_document_to_pdf, pandoc, pandoc_convert, qpdf, qpdf_check, qpdf_compress,
-    qpdf_decrypt, qpdf_encrypt, qpdf_extract_pages, qpdf_json_inspect, qpdf_merge, qpdf_reorder,
-    qpdf_rotate, qpdf_split, tesseract_ocr_pdf, CommandRunner, CommandSpec, Provider,
-    SystemCommandRunner,
+    assimp_convert, assimp_inspect, exiftool, exiftool_inspect, exiftool_set_metadata,
+    exiftool_strip_metadata, ffmpeg, ffmpeg_crop, ffmpeg_extract_audio, ffmpeg_extract_frame,
+    ffmpeg_hardware_encode, ffmpeg_loudness_measure, ffmpeg_merge, ffmpeg_normalize,
+    ffmpeg_normalize_with_measurement, ffmpeg_probe, ffmpeg_rotate, ffmpeg_subtitles,
+    ffmpeg_transcode, ffmpeg_trim, fontforge_convert, fonttools_woff2_decompress, imagemagick,
+    imagemagick_compress, imagemagick_convert, imagemagick_crop, imagemagick_flip,
+    imagemagick_redact_flattened, imagemagick_resize, imagemagick_rotate,
+    imagemagick_strip_profile, imagemagick_watermark, libreoffice, libreoffice_document_to_pdf,
+    mutool_clean_pdf, mutool_provider, ocrmypdf, pandoc, pandoc_convert, pdftk_fill_form, qpdf,
+    qpdf_check, qpdf_compress, qpdf_decrypt, qpdf_encrypt, qpdf_extract_pages,
+    qpdf_form_annotation_inspect, qpdf_json_inspect, qpdf_merge, qpdf_reorder, qpdf_rotate,
+    qpdf_split, seven_zip_extract, tesseract_ocr_pdf, unrar_extract, verapdf_validate,
+    CommandRunner, CommandSpec, Provider, SystemCommandRunner,
 };
+use omniform_workflows::plugins::{PluginStore, WasmRuntime};
+use omniform_workflows::service::WorkerServer;
+use omniform_workflows::watches::{WatchEntry, WatchStore};
+use omniform_workflows::Permission;
 use omniform_workflows::{
     execute as execute_workflow, CancellationToken, PluginManifest, Step, StepExecutor, Workflow,
 };
@@ -65,8 +73,10 @@ fn main() -> ExitCode {
         Some("workflow") => run_workflow_cmd(args.collect()),
         Some("schedule") => schedule_cmd(args.collect()),
         Some("watch") => watch_cmd(args.collect()),
+        Some("daemon") => daemon_cmd(args.collect()),
         Some("presets") => presets_cmd(),
         Some("font") => font_cmd(args.collect()),
+        Some("mesh") => mesh_cmd(args.collect()),
         Some("filter-csv") => filter_csv_cmd(args.collect()),
         Some("jobs") => list_jobs(args.collect()),
         Some("--version") | Some("-V") => {
@@ -602,11 +612,9 @@ fn execute_single_hop(
     compact: bool,
 ) -> Result<(), String> {
     match (edge.from, edge.to) {
-        ("json", "json") => {
-            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
-            let formatted = format_json(&text, !compact).map_err(|e| e.to_string())?;
-            atomic_write(output, formatted.as_bytes()).map_err(|e| e.to_string())
-        }
+        ("json", "json") => stream_json_transform(input, output, !compact)
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
         ("yaml", "json") | ("yml", "json") => {
             let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
             let json = yaml_to_json(&text).map_err(|e| e.to_string())?;
@@ -625,15 +633,15 @@ fn execute_single_hop(
         ("csv", "tsv") => omniform_core::data::stream_csv_to_tsv(input, output)
             .map(|_| ())
             .map_err(|e| e.to_string()),
-        ("tsv", "csv") => {
-            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
-            atomic_write(output, tsv_to_csv(&text).as_bytes()).map_err(|e| e.to_string())
-        }
-        ("csv", "jsonl") => {
-            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
-            let jsonl = csv_to_jsonl(&text).map_err(|e| e.to_string())?;
-            atomic_write(output, jsonl.as_bytes()).map_err(|e| e.to_string())
-        }
+        ("tsv", "csv") => omniform_core::data::stream_tsv_to_csv(input, output)
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        ("csv", "jsonl") => omniform_core::data::stream_csv_to_jsonl(input, output)
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        ("jsonl", "jsonl") => omniform_core::data::stream_jsonl_format(input, output, !compact)
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
         ("md", "html") => {
             let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
             atomic_write(output, markdown_to_html(&text).as_bytes()).map_err(|e| e.to_string())
@@ -642,16 +650,8 @@ fn execute_single_hop(
             let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
             atomic_write(output, html_to_text(&text).as_bytes()).map_err(|e| e.to_string())
         }
-        ("bmp", "ppm") => {
-            let bytes = fs::read(input).map_err(|e| e.to_string())?;
-            let ppm = bmp_to_ppm(&bytes).map_err(|e| e.to_string())?;
-            atomic_write(output, &ppm).map_err(|e| e.to_string())
-        }
-        ("ppm", "bmp") => {
-            let bytes = fs::read(input).map_err(|e| e.to_string())?;
-            let bmp = ppm_to_bmp(&bytes).map_err(|e| e.to_string())?;
-            atomic_write(output, &bmp).map_err(|e| e.to_string())
-        }
+        ("bmp", "ppm") => stream_bmp_to_ppm(input, output).map_err(|e| e.to_string()),
+        ("ppm", "bmp") => stream_ppm_to_bmp(input, output).map_err(|e| e.to_string()),
         _ if edge.provider == "ffmpeg" => {
             let provider = ffmpeg("ffmpeg", SystemCommandRunner);
             let inv = ffmpeg_transcode(input, output).map_err(|e| e.to_string())?;
@@ -1635,6 +1635,8 @@ fn archive_cmd(args: Vec<String>) -> ExitCode {
             let res = match ext.as_str() {
                 "tar" => list_tar(archive),
                 "zip" => list_zip(archive),
+                "7z" | "rar" => list_external_archive(archive, &ext)
+                    .map_err(omniform_core::CoreError::InvalidInput),
                 _ => {
                     eprintln!("unsupported archive format: {}", archive.display());
                     return ExitCode::from(2);
@@ -1685,6 +1687,8 @@ fn archive_cmd(args: Vec<String>) -> ExitCode {
             let res = match ext.as_str() {
                 "tar" => extract_tar(archive, dest, DEFAULT_MAX_EXTRACT_BYTES),
                 "zip" => extract_zip(archive, dest, DEFAULT_MAX_EXTRACT_BYTES),
+                "7z" | "rar" => extract_external_archive(archive, dest, &ext)
+                    .map_err(omniform_core::CoreError::InvalidInput),
                 _ => {
                     eprintln!("unsupported archive format: {}", archive.display());
                     return ExitCode::from(2);
@@ -1739,6 +1743,82 @@ fn archive_cmd(args: Vec<String>) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn list_external_archive(
+    archive: &Path,
+    ext: &str,
+) -> Result<Vec<omniform_core::archive::ArchiveEntry>, String> {
+    let (program, args): (&str, Vec<String>) = if ext == "7z" {
+        (
+            "7z",
+            vec!["l".into(), "-slt".into(), archive.display().to_string()],
+        )
+    } else {
+        ("unrar", vec!["lb".into(), archive.display().to_string()])
+    };
+    let out = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|e| format!("{program} unavailable: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let names = if ext == "7z" {
+        text.lines()
+            .filter_map(|line| line.strip_prefix("Path = "))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    } else {
+        text.lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    names
+        .into_iter()
+        .map(|name| {
+            let safe = omniform_core::archive::validate_member_name(&name).is_ok();
+            if !safe {
+                return Err(format!("unsafe archive member: {name}"));
+            }
+            Ok(omniform_core::archive::ArchiveEntry {
+                name,
+                size: 0,
+                kind: omniform_core::archive::EntryKind::File,
+                safe: true,
+            })
+        })
+        .collect()
+}
+
+fn extract_external_archive(
+    archive: &Path,
+    dest: &Path,
+    ext: &str,
+) -> Result<Vec<PathBuf>, String> {
+    let entries = list_external_archive(archive, ext)?;
+    fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    let output = if ext == "7z" {
+        seven_zip_extract(archive, dest).map_err(|e| e.to_string())?
+    } else {
+        unrar_extract(archive, dest).map_err(|e| e.to_string())?
+    };
+    let program = if ext == "7z" { "7z" } else { "unrar" };
+    let out = std::process::Command::new(program)
+        .args(output.args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(entries
+        .into_iter()
+        .map(|e| dest.join(e.name))
+        .filter(|p| p.exists())
+        .collect())
 }
 
 fn duplicates_cmd(args: Vec<String>) -> ExitCode {
@@ -1902,6 +1982,36 @@ fn pdf_cmd(args: Vec<String>) -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Some("inspect-annotations") if args.len() == 2 => {
+            match qpdf_form_annotation_inspect(&args[1])
+                .map_err(|e| e.to_string())
+                .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(out) => {
+                    println!("{}", out.stdout);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("pdf annotation inspection failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("clean") if args.len() == 3 => match mutool_clean_pdf(&args[1], &args[2])
+            .map_err(|e| e.to_string())
+            .and_then(|inv| {
+                let p = mutool_provider("mutool", SystemCommandRunner);
+                p.execute(&inv).map_err(|e| e.to_string())
+            }) {
+            Ok(_) => {
+                println!("cleaned PDF {} -> {}", args[1], args[2]);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("pdf clean failed: {err}");
+                ExitCode::from(1)
+            }
+        },
         Some("ocr") if args.len() == 3 => {
             let inv = match tesseract_ocr_pdf(&args[1], &args[2]) {
                 Ok(i) => i,
@@ -1931,8 +2041,74 @@ fn pdf_cmd(args: Vec<String>) -> ExitCode {
                 }
             }
         }
+        Some("ocrmypdf") if args.len() == 3 => match ocrmypdf(&args[1], &args[2])
+            .map_err(|e| e.to_string())
+            .and_then(|inv| {
+                std::process::Command::new("ocrmypdf")
+                    .args(inv.args)
+                    .output()
+                    .map_err(|e| e.to_string())
+            }) {
+            Ok(out) if out.status.success() => {
+                println!("OCR/PDF-A written to {}", args[2]);
+                ExitCode::SUCCESS
+            }
+            Ok(out) => {
+                eprintln!("ocrmypdf failed: {}", String::from_utf8_lossy(&out.stderr));
+                ExitCode::from(1)
+            }
+            Err(err) => {
+                eprintln!("ocrmypdf failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        Some("fill-form") if args.len() == 4 || args.len() == 5 => {
+            let flatten = args.len() == 5 && args[4] == "--flatten";
+            match pdftk_fill_form(&args[1], &args[2], &args[3], flatten)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| {
+                    std::process::Command::new("pdftk")
+                        .args(inv.args)
+                        .output()
+                        .map_err(|e| e.to_string())
+                }) {
+                Ok(out) if out.status.success() => {
+                    println!("filled PDF written to {}", args[3]);
+                    ExitCode::SUCCESS
+                }
+                Ok(out) => {
+                    eprintln!("pdftk failed: {}", String::from_utf8_lossy(&out.stderr));
+                    ExitCode::from(1)
+                }
+                Err(err) => {
+                    eprintln!("pdftk failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("validate-pdfa") if args.len() == 2 => match verapdf_validate(&args[1])
+            .map_err(|e| e.to_string())
+            .and_then(|inv| {
+                std::process::Command::new("verapdf")
+                    .args(inv.args)
+                    .output()
+                    .map_err(|e| e.to_string())
+            }) {
+            Ok(out) if out.status.success() => {
+                print!("{}", String::from_utf8_lossy(&out.stdout));
+                ExitCode::SUCCESS
+            }
+            Ok(out) => {
+                eprintln!("veraPDF failed: {}", String::from_utf8_lossy(&out.stderr));
+                ExitCode::from(1)
+            }
+            Err(err) => {
+                eprintln!("veraPDF failed: {err}");
+                ExitCode::from(1)
+            }
+        },
         _ => {
-            eprintln!("usage: omniform pdf <check <FILE> | inspect-json <FILE> | ocr <IMG> <OUT_STEM> | merge <OUT.pdf> <IN1.pdf>... | split <IN.pdf> <OUT_%d.pdf> | reorder <IN.pdf> <OUT.pdf> <PAGES> | compress <IN> <OUT> | encrypt <IN> <OUT> <USER_PW> <OWNER_PW> | decrypt <IN> <OUT> <PW>>");
+            eprintln!("usage: omniform pdf <check <FILE> | inspect-json <FILE> | inspect-annotations <FILE> | clean <IN.pdf> <OUT.pdf> | ocr ... | ocrmypdf ... | fill-form ... | validate-pdfa ... | merge ...>");
             ExitCode::from(2)
         }
     }
@@ -1970,8 +2146,71 @@ fn media_cmd(args: Vec<String>) -> ExitCode {
                 }
             }
         }
+        Some("merge") if args.len() >= 4 => {
+            let inputs: Vec<&str> = args[1..args.len() - 1].iter().map(String::as_str).collect();
+            match ffmpeg_merge(&inputs, &args[args.len() - 1])
+                .map_err(|e| e.to_string())
+                .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!(
+                        "merged {} input(s) -> {}",
+                        inputs.len(),
+                        args[args.len() - 1]
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("media merge failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("loudness") if args.len() == 2 => match ffmpeg_loudness_measure(&args[1])
+            .map_err(|e| e.to_string())
+            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
+        {
+            Ok(out) => {
+                print!("{}", out.stderr);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("loudness measurement failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        Some("normalize-measured") if args.len() == 4 => {
+            match ffmpeg_normalize_with_measurement(&args[1], &args[2], &args[3])
+                .map_err(|e| e.to_string())
+                .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("normalized {} -> {}", args[1], args[2]);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("measured normalization failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("hardware-encode") if args.len() == 4 => {
+            match ffmpeg_hardware_encode(&args[1], &args[2], &args[3])
+                .map_err(|e| e.to_string())
+                .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("hardware-encoded {} -> {}", args[1], args[2]);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("hardware encoding failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: omniform media <extract-audio <IN> <OUT> | probe <IN>>");
+            eprintln!("usage: omniform media <extract-audio <IN> <OUT> | probe <IN> | merge <IN1> <IN2>... <OUT> | loudness <IN> | normalize-measured <IN> <OUT> <MEASUREMENT> | hardware-encode <IN> <OUT> <ENCODER>>");
             ExitCode::from(2)
         }
     }
@@ -2006,8 +2245,23 @@ fn metadata_cmd(args: Vec<String>) -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Some("set") if args.len() == 6 => {
+            match exiftool_set_metadata(&args[1], &args[2], &args[3], &args[4], &args[5])
+                .map_err(|e| e.to_string())
+                .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("metadata written {} -> {}", args[1], args[2]);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("metadata set failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: omniform metadata <inspect <FILE> | strip <IN> <OUT>>");
+            eprintln!("usage: omniform metadata <inspect <FILE> | strip <IN> <OUT> | set <IN> <OUT> <TITLE> <AUTHOR> <DESCRIPTION>>");
             ExitCode::from(2)
         }
     }
@@ -2047,14 +2301,30 @@ fn plugin_cmd(args: Vec<String>) -> ExitCode {
             }
         }
         ["install", path, rest @ ..] => {
-            let dir = match rest {
-                ["--dir", d] => PathBuf::from(d),
-                [] => default_plugins_dir(),
-                _ => {
-                    eprintln!("usage: omniform plugin install <MANIFEST_JSON> [--dir <DIR>]");
-                    return ExitCode::from(2);
+            let mut dir = default_plugins_dir();
+            let mut approved_names: Vec<&str> = Vec::new();
+            let mut yes = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--dir" if i + 1 < rest.len() => {
+                        dir = PathBuf::from(rest[i + 1]);
+                        i += 2
+                    }
+                    "--approve" if i + 1 < rest.len() => {
+                        approved_names.extend(rest[i + 1].split(','));
+                        i += 2
+                    }
+                    "--yes" => {
+                        yes = true;
+                        i += 1
+                    }
+                    _ => {
+                        eprintln!("usage: omniform plugin install <MANIFEST_JSON> [--dir <DIR>] [--approve PERM,...] [--yes]");
+                        return ExitCode::from(2);
+                    }
                 }
-            };
+            }
             let raw = match fs::read_to_string(path) {
                 Ok(s) => s,
                 Err(err) => {
@@ -2076,16 +2346,57 @@ fn plugin_cmd(args: Vec<String>) -> ExitCode {
                 );
                 return ExitCode::from(1);
             }
-            let dest_dir = dir.join(&manifest.id);
-            if let Err(err) = fs::create_dir_all(&dest_dir) {
-                eprintln!("failed to create plugin directory: {err}");
+            let approved = if yes {
+                manifest.permissions.clone()
+            } else {
+                approved_names
+                    .into_iter()
+                    .filter_map(|x| match x {
+                        "read_files" => Some(Permission::ReadFiles),
+                        "write_files" => Some(Permission::WriteFiles),
+                        "execute_processes" => Some(Permission::ExecuteProcesses),
+                        "network" => Some(Permission::Network),
+                        "read_metadata" => Some(Permission::ReadMetadata),
+                        "write_metadata" => Some(Permission::WriteMetadata),
+                        "access_clipboard" => Some(Permission::AccessClipboard),
+                        "use_ai_models" => Some(Permission::UseAiModels),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            if !manifest.permissions.is_subset(&approved) {
+                let missing = manifest
+                    .permissions
+                    .difference(&approved)
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                eprintln!("permission prompt: plugin requests [{missing}]; rerun with --approve {missing} or --yes");
+                return ExitCode::from(3);
+            }
+            let store = match PluginStore::new(&dir) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("failed to open plugin store: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let entry = Path::new(path)
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(&manifest.entrypoint);
+            if !entry.is_file() {
+                eprintln!("plugin entrypoint is missing: {}", entry.display());
                 return ExitCode::from(1);
             }
+            let dest_dir = match store.install(manifest.clone(), Path::new(path), &approved) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("plugin install failed: {err}");
+                    return ExitCode::from(1);
+                }
+            };
             let dest_file = dest_dir.join("manifest.json");
-            if let Err(err) = atomic_write(&dest_file, manifest.to_json().as_bytes()) {
-                eprintln!("failed to install plugin manifest: {err}");
-                return ExitCode::from(1);
-            }
             println!(
                 "installed plugin {} v{} -> {}",
                 manifest.id,
@@ -2153,8 +2464,50 @@ fn plugin_cmd(args: Vec<String>) -> ExitCode {
                 }
             }
         }
+        ["run", id, rest @ ..] => {
+            let dir = match rest {
+                ["--dir", d, args @ ..] => (PathBuf::from(d), args),
+                [] => (default_plugins_dir(), &[][..]),
+                _ => {
+                    eprintln!("usage: omniform plugin run <PLUGIN_ID> [--dir <DIR>] [ARGS...]");
+                    return ExitCode::from(2);
+                }
+            };
+            let manifest_path = dir.0.join(id).join("manifest.json");
+            let manifest = match fs::read_to_string(&manifest_path)
+                .ok()
+                .and_then(|x| PluginManifest::from_json(&x).ok())
+            {
+                Some(m) => m,
+                None => {
+                    eprintln!("plugin not installed: {id}");
+                    return ExitCode::from(1);
+                }
+            };
+            let wasm = dir.0.join(id).join(&manifest.entrypoint);
+            let Some(runtime) = WasmRuntime::discover() else {
+                eprintln!(
+                    "no WASM runtime available; install wasmtime or set OMNIFORM_WASM_RUNTIME"
+                );
+                return ExitCode::from(1);
+            };
+            match runtime.execute(
+                &wasm,
+                &dir.1.iter().map(|x| (*x).to_string()).collect::<Vec<_>>(),
+                std::time::Duration::from_secs(30),
+            ) {
+                Ok(out) => {
+                    print!("{out}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("plugin execution failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: omniform plugin <validate <JSON> | install <JSON> [--dir <DIR>] | list [--dir <DIR>] | remove <ID> [--dir <DIR>]>");
+            eprintln!("usage: omniform plugin <validate <JSON> | install <JSON> [--dir <DIR>] | list [--dir <DIR>] | remove <ID> [--dir <DIR>] | run <ID> [--dir <DIR>]>");
             ExitCode::from(2)
         }
     }
@@ -2700,6 +3053,66 @@ fn schedule_cmd(args: Vec<String>) -> ExitCode {
 }
 
 fn watch_cmd(args: Vec<String>) -> ExitCode {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("add" | "list" | "remove")
+    ) {
+        let mut dir = env::temp_dir().join("omniform-schedules");
+        let mut p = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--dir" && i + 1 < args.len() {
+                dir = PathBuf::from(&args[i + 1]);
+                i += 2
+            } else {
+                p.push(args[i].as_str());
+                i += 1
+            }
+        }
+        let store = match WatchStore::new(&dir) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("watch store failed: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let result = match p.as_slice() {
+            ["add", id, folder, wf] => store
+                .upsert(WatchEntry {
+                    id: (*id).into(),
+                    folder: (*folder).into(),
+                    workflow_path: (*wf).into(),
+                    recursive: true,
+                    enabled: true,
+                })
+                .map(|_| {
+                    println!("watch '{id}' registered");
+                    ExitCode::SUCCESS
+                }),
+            ["list"] => store.load_all().map(|xs| {
+                for x in xs {
+                    println!("{}  {}  workflow={}", x.id, x.folder, x.workflow_path);
+                }
+                ExitCode::SUCCESS
+            }),
+            ["remove", id] => store.remove(id).map(|ok| {
+                if ok {
+                    println!("removed watch '{id}'");
+                    ExitCode::SUCCESS
+                } else {
+                    eprintln!("watch not found: {id}");
+                    ExitCode::from(1)
+                }
+            }),
+            _ => Err(omniform_workflows::WorkflowError::InvalidCondition(
+                "usage: watch add <ID> <FOLDER> <WORKFLOW_JSON> | list | remove <ID>".into(),
+            )),
+        };
+        return result.unwrap_or_else(|e| {
+            eprintln!("watch failed: {e}");
+            ExitCode::from(1)
+        });
+    }
     let mut dir: Option<PathBuf> = None;
     let mut to_ext: Option<String> = None;
     let mut outdir: Option<PathBuf> = None;
@@ -2737,6 +3150,87 @@ fn watch_cmd(args: Vec<String>) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
+fn daemon_cmd(args: Vec<String>) -> ExitCode {
+    let mut state = env::temp_dir().join("omniform-daemon");
+    let mut address = "127.0.0.1:38741".to_string();
+    let mut once = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state" if i + 1 < args.len() => {
+                state = PathBuf::from(&args[i + 1]);
+                i += 2
+            }
+            "--address" if i + 1 < args.len() => {
+                address = args[i + 1].clone();
+                i += 2
+            }
+            "--once" => {
+                once = true;
+                i += 1
+            }
+            _ => {
+                eprintln!("usage: omniform daemon [--state DIR] [--address HOST:PORT] [--once]");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let watches = match WatchStore::new(&state) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("daemon state failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if once {
+        for w in watches
+            .load_all()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| w.enabled)
+        {
+            match watches.poll(&w) {
+                Ok(paths) => {
+                    for p in paths {
+                        println!(
+                            "watch {}: changed {} -> {}",
+                            w.id,
+                            p.display(),
+                            w.workflow_path
+                        );
+                        let _ = run_workflow_cmd(vec![w.workflow_path.clone()]);
+                    }
+                }
+                Err(e) => eprintln!("watch {}: {e}", w.id),
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+    let server = WorkerServer {
+        address: address.clone(),
+        state_dir: state,
+    };
+    eprintln!("omniform worker listening on {address}");
+    match server.run(|cmd| {
+        if cmd == "ping" {
+            "pong".into()
+        } else if let Some(path) = cmd.strip_prefix("run ") {
+            match run_workflow_cmd(vec![path.into()]) {
+                ExitCode::SUCCESS => "ok".into(),
+                _ => "failed".into(),
+            }
+        } else {
+            "unknown command".into()
+        }
+    }) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("daemon failed: {e}");
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -2786,11 +3280,65 @@ fn presets_cmd() -> ExitCode {
 }
 
 fn font_cmd(args: Vec<String>) -> ExitCode {
-    if args.len() != 1 {
-        eprintln!("usage: omniform font <FONT_FILE>");
+    if args.is_empty() {
+        eprintln!("usage: omniform font <inspect FONT> | convert <IN> <OUT> | decompress-woff2 <IN> <OUT_DIR>");
         return ExitCode::from(2);
     }
-    match fs::read(&args[0])
+    if args[0] == "convert" && args.len() == 3 {
+        return match fontforge_convert(&args[1], &args[2])
+            .map_err(|e| e.to_string())
+            .and_then(|inv| {
+                std::process::Command::new("fontforge")
+                    .args(inv.args)
+                    .output()
+                    .map_err(|e| e.to_string())
+            }) {
+            Ok(out) if out.status.success() => {
+                println!("converted font {} -> {}", args[1], args[2]);
+                ExitCode::SUCCESS
+            }
+            Ok(out) => {
+                eprintln!("fontforge failed: {}", String::from_utf8_lossy(&out.stderr));
+                ExitCode::from(1)
+            }
+            Err(err) => {
+                eprintln!("fontforge failed: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    if args[0] == "decompress-woff2" && args.len() == 3 {
+        return match fonttools_woff2_decompress(&args[1], &args[2])
+            .map_err(|e| e.to_string())
+            .and_then(|inv| {
+                std::process::Command::new("python3")
+                    .args(inv.args)
+                    .output()
+                    .map_err(|e| e.to_string())
+            }) {
+            Ok(out) if out.status.success() => {
+                println!("decompressed WOFF2 into {}", args[2]);
+                ExitCode::SUCCESS
+            }
+            Ok(out) => {
+                eprintln!("fontTools failed: {}", String::from_utf8_lossy(&out.stderr));
+                ExitCode::from(1)
+            }
+            Err(err) => {
+                eprintln!("fontTools failed: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    let path = if args[0] == "inspect" && args.len() == 2 {
+        &args[1]
+    } else if args.len() == 1 {
+        &args[0]
+    } else {
+        eprintln!("usage: omniform font <inspect FONT> | convert <IN> <OUT> | decompress-woff2 <IN> <OUT_DIR>");
+        return ExitCode::from(2);
+    };
+    match fs::read(path)
         .map_err(|e| e.to_string())
         .and_then(|bytes| inspect_font_header(&bytes).map_err(|e| e.to_string()))
     {
@@ -2809,6 +3357,57 @@ fn font_cmd(args: Vec<String>) -> ExitCode {
         Err(err) => {
             eprintln!("font inspect failed: {err}");
             ExitCode::from(1)
+        }
+    }
+}
+
+fn mesh_cmd(args: Vec<String>) -> ExitCode {
+    match args.as_slice() {
+        [op, input] if op == "inspect" => match assimp_inspect(input)
+            .map_err(|e| e.to_string())
+            .and_then(|inv| {
+                std::process::Command::new("assimp")
+                    .args(inv.args)
+                    .output()
+                    .map_err(|e| e.to_string())
+            }) {
+            Ok(out) if out.status.success() => {
+                print!("{}", String::from_utf8_lossy(&out.stdout));
+                ExitCode::SUCCESS
+            }
+            Ok(out) => {
+                eprintln!("assimp failed: {}", String::from_utf8_lossy(&out.stderr));
+                ExitCode::from(1)
+            }
+            Err(err) => {
+                eprintln!("assimp failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        [op, input, output] if op == "convert" => match assimp_convert(input, output)
+            .map_err(|e| e.to_string())
+            .and_then(|inv| {
+                std::process::Command::new("assimp")
+                    .args(inv.args)
+                    .output()
+                    .map_err(|e| e.to_string())
+            }) {
+            Ok(out) if out.status.success() => {
+                println!("converted mesh {input} -> {output}");
+                ExitCode::SUCCESS
+            }
+            Ok(out) => {
+                eprintln!("assimp failed: {}", String::from_utf8_lossy(&out.stderr));
+                ExitCode::from(1)
+            }
+            Err(err) => {
+                eprintln!("assimp failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        _ => {
+            eprintln!("usage: omniform mesh <inspect FILE> | convert <IN> <OUT>");
+            ExitCode::from(2)
         }
     }
 }
@@ -3031,6 +3630,7 @@ mod tests {
             \xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
         )
         .unwrap();
+        fs::write(dir.join("run.wasm"), b"not-a-real-module").unwrap();
 
         let inv = imagemagick_resize(&ppm, &resized, "8x8").unwrap();
         im.execute(&inv).unwrap();
@@ -3320,6 +3920,7 @@ mod tests {
             r#"{"id":"demo.plugin","name":"Demo","version":"1.0.0","api_version":"1","entrypoint":"run.wasm","permissions":["read_files"]}"#,
         )
         .unwrap();
+        fs::write(dir.join("run.wasm"), b"not executed in lifecycle test").unwrap();
 
         assert_eq!(
             plugin_cmd(vec![
@@ -3327,6 +3928,8 @@ mod tests {
                 manifest_path.display().to_string(),
                 "--dir".into(),
                 plugins_dir.display().to_string(),
+                "--approve".into(),
+                "read_files".into(),
             ]),
             ExitCode::SUCCESS
         );

@@ -12,12 +12,12 @@ set_tests_properties(omniform-desktop-production-qml-smoke PROPERTIES
 )
 
 add_executable(omniform-desktop-controller-test
-    ../spike/controller_test.cpp
-    ../spike/JobController.cpp
-    ../spike/JobController.h
+    controller_test.cpp
+    ../app/JobController.cpp
+    ../app/JobController.h
 )
 target_link_libraries(omniform-desktop-controller-test PRIVATE Qt6::Core)
-target_include_directories(omniform-desktop-controller-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../spike)
+target_include_directories(omniform-desktop-controller-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../app)
 add_test(NAME omniform-desktop-controller-contract
     COMMAND $<TARGET_FILE:omniform-desktop-controller-test>
         $<TARGET_FILE:omniform-desktop-smoke-core>

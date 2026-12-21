@@ -1,11 +1,16 @@
-//! Capability-gated local AI runtime adapters.
+//! Capability-gated adapters for installed local inference runtimes.
 //!
-//! Probes for real local runtimes (ONNX Runtime, whisper.cpp, llama.cpp/GGUF)
-//! and returns explicit `runtime unavailable` errors when missing. Never fakes
-//! inference results.
+//! The adapters execute vendor binaries directly, never through a shell. A
+//! runtime is available only after an executable responds to a capability
+//! probe; missing or unusable capabilities fail closed.
 
 use crate::{LocalAiError, ModelFormat};
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeStatus {
@@ -14,46 +19,146 @@ pub struct RuntimeStatus {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RuntimeBinary {
+    name: String,
+    path: PathBuf,
+    detail: String,
+}
+
 pub fn probe_runtime(format: ModelFormat) -> RuntimeStatus {
     match format {
-        ModelFormat::Onnx => probe_binary("onnxruntime", &["onnxruntime_perf_test", "onnxruntime"]),
-        ModelFormat::Gguf => probe_binary("llama.cpp", &["llama-cli", "llama-server", "main"]),
+        ModelFormat::Onnx => probe_binary("onnxruntime", &onnx_candidates()),
+        ModelFormat::Gguf => probe_binary("llama.cpp", &llama_candidates()),
         ModelFormat::SafeTensors | ModelFormat::Other => {
-            probe_binary("whisper.cpp", &["whisper-cli", "whisper"])
+            probe_binary("whisper.cpp", &whisper_candidates())
         }
     }
 }
 
 pub fn probe_all_runtimes() -> Vec<RuntimeStatus> {
     vec![
-        probe_binary("onnxruntime", &["onnxruntime_perf_test", "onnxruntime"]),
-        probe_binary("whisper.cpp", &["whisper-cli", "whisper"]),
-        probe_binary("llama.cpp", &["llama-cli", "llama-server"]),
+        probe_runtime(ModelFormat::Onnx),
+        probe_runtime(ModelFormat::Other),
+        probe_runtime(ModelFormat::Gguf),
     ]
 }
 
-fn probe_binary(runtime_id: &'static str, candidates: &[&str]) -> RuntimeStatus {
-    for bin in candidates {
-        if let Ok(out) = Command::new(bin).arg("--version").output() {
-            if out.status.success() {
-                let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                return RuntimeStatus {
-                    runtime_id,
-                    available: true,
-                    detail: if ver.is_empty() {
-                        format!("{bin} available")
-                    } else {
-                        ver
-                    },
-                };
+fn configured(env: &str) -> Vec<String> {
+    std::env::var_os(env)
+        .map(|value| vec![value.to_string_lossy().into_owned()])
+        .unwrap_or_default()
+}
+
+fn onnx_candidates() -> Vec<String> {
+    let mut values = configured("OMNIFORM_ONNXRUNTIME");
+    // The upstream ONNX Runtime distribution exposes this executable for a
+    // real session/performance pass. A generic name such as `onnxruntime` is
+    // deliberately not accepted because it is commonly an unrelated wrapper.
+    values.push("onnxruntime_perf_test".into());
+    values
+}
+fn whisper_candidates() -> Vec<String> {
+    let mut values = configured("OMNIFORM_WHISPER_CPP");
+    values.extend(["whisper-cli".into(), "whisper".into()]);
+    values
+}
+fn llama_candidates() -> Vec<String> {
+    let mut values = configured("OMNIFORM_LLAMA_CPP");
+    values.extend(["llama-cli".into(), "llama-server".into(), "main".into()]);
+    values
+}
+
+fn probe_binary(runtime_id: &'static str, candidates: &[String]) -> RuntimeStatus {
+    match locate_runtime(candidates) {
+        Ok(binary) => RuntimeStatus {
+            runtime_id,
+            available: true,
+            detail: format!("{} ({})", binary.detail, binary.path.display()),
+        },
+        Err(detail) => RuntimeStatus {
+            runtime_id,
+            available: false,
+            detail: format!("runtime unavailable: {runtime_id}: {detail}"),
+        },
+    }
+}
+
+fn locate_runtime(candidates: &[String]) -> Result<RuntimeBinary, String> {
+    let mut errors = Vec::new();
+    for candidate in candidates {
+        let first = Command::new(candidate)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output();
+        let output = match first {
+            Ok(output) if output.status.success() => output,
+            Ok(_) => match Command::new(candidate)
+                .arg("--help")
+                .stdin(Stdio::null())
+                .output()
+            {
+                Ok(output) if output.status.success() => output,
+                Ok(output) => {
+                    errors.push(format!("{candidate}: probe exited {}", output.status));
+                    continue;
+                }
+                Err(error) => {
+                    errors.push(format!("{candidate}: {error}"));
+                    continue;
+                }
+            },
+            Err(error) => {
+                errors.push(format!("{candidate}: {error}"));
+                continue;
             }
-        }
+        };
+        let detail = first_line(&output.stdout)
+            .or_else(|| first_line(&output.stderr))
+            .unwrap_or_else(|| "executable responded to capability probe".into());
+        return Ok(RuntimeBinary {
+            name: candidate.clone(),
+            path: resolve_executable(candidate),
+            detail,
+        });
     }
-    RuntimeStatus {
-        runtime_id,
-        available: false,
-        detail: format!("runtime unavailable: {runtime_id} binary not found on PATH"),
+    Err(if errors.is_empty() {
+        "no candidate executables configured".into()
+    } else {
+        errors.join("; ")
+    })
+}
+
+fn resolve_executable(candidate: &str) -> PathBuf {
+    let path = Path::new(candidate);
+    if path.components().count() > 1 || path.is_absolute() {
+        return path.to_path_buf();
     }
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+        .map(|dir| dir.join(candidate))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+fn first_line(bytes: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+fn require_file(path: &Path, label: &str) -> Result<(), LocalAiError> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| LocalAiError::Io(format!("{label} is not readable: {error}")))?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(LocalAiError::Io(format!(
+            "{label} must be a non-empty regular file"
+        )));
+    }
+    Ok(())
 }
 
 pub fn ensure_runtime_available(format: ModelFormat) -> Result<RuntimeStatus, LocalAiError> {
@@ -65,71 +170,223 @@ pub fn ensure_runtime_available(format: ModelFormat) -> Result<RuntimeStatus, Lo
     }
 }
 
-/// Capability-gated whisper.cpp transcription adapter.
-/// Fails with `RuntimeUnavailable` if `whisper-cli` / `whisper` is not installed.
-pub fn run_whisper_cpp(
-    model_path: &std::path::Path,
-    audio_input: &std::path::Path,
-) -> Result<String, LocalAiError> {
-    ensure_runtime_available(ModelFormat::Other)?;
-    for bin in ["whisper-cli", "whisper"] {
-        if let Ok(out) = Command::new(bin)
-            .args([
-                "-m",
-                &model_path.to_string_lossy(),
-                "-f",
-                &audio_input.to_string_lossy(),
-                "--no-prints",
-            ])
-            .output()
-        {
-            if out.status.success() {
-                return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
-            }
-            return Err(LocalAiError::Io(
-                String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            ));
+fn execute(
+    binary: &RuntimeBinary,
+    args: &[String],
+    timeout: Duration,
+) -> Result<Output, LocalAiError> {
+    let mut child = Command::new(&binary.path)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| LocalAiError::Io(format!("{} could not start: {error}", binary.name)))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| LocalAiError::Io("runtime did not provide stdout".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| LocalAiError::Io("runtime did not provide stderr".into()))?;
+    let stdout_thread = std::thread::spawn(|| read_limited(stdout));
+    let stderr_thread = std::thread::spawn(|| read_limited(stderr));
+    let started = Instant::now();
+    let mut timed_out = false;
+    while child
+        .try_wait()
+        .map_err(|error| LocalAiError::Io(error.to_string()))?
+        .is_none()
+    {
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            timed_out = true;
+            break;
         }
+        std::thread::sleep(Duration::from_millis(20));
     }
-    Err(LocalAiError::RuntimeUnavailable(
-        "whisper.cpp binary not found on PATH".into(),
-    ))
+    let status = child
+        .wait()
+        .map_err(|error| LocalAiError::Io(error.to_string()))?;
+    let stdout = stdout_thread
+        .join()
+        .map_err(|_| LocalAiError::Io("stdout reader panicked".into()))?
+        .map_err(|error| LocalAiError::Io(error.to_string()))?;
+    let stderr = stderr_thread
+        .join()
+        .map_err(|_| LocalAiError::Io("stderr reader panicked".into()))?
+        .map_err(|error| LocalAiError::Io(error.to_string()))?;
+    if timed_out {
+        return Err(LocalAiError::Io("local inference timed out".into()));
+    }
+    if stdout.1 || stderr.1 {
+        return Err(LocalAiError::Io(
+            "runtime output exceeded the safety limit".into(),
+        ));
+    }
+    if !status.success() {
+        let detail =
+            first_line(&stderr.0).unwrap_or_else(|| format!("runtime exited with {status}"));
+        return Err(LocalAiError::Io(detail));
+    }
+    Ok(Output {
+        status,
+        stdout: stdout.0,
+        stderr: stderr.0,
+    })
 }
 
-/// Capability-gated llama.cpp action-plan generation adapter.
-/// Validates any returned JSON through `ActionPlan::from_json` and `validate`.
-pub fn run_llama_cpp_plan(
-    model_path: &std::path::Path,
-    prompt: &str,
-    approved_root: Option<&std::path::Path>,
-) -> Result<crate::plan::ActionPlan, LocalAiError> {
-    ensure_runtime_available(ModelFormat::Gguf)?;
-    for bin in ["llama-cli", "main"] {
-        if let Ok(out) = Command::new(bin)
-            .args([
-                "-m",
-                &model_path.to_string_lossy(),
-                "-p",
-                prompt,
-                "-n",
-                "256",
-            ])
-            .output()
-        {
-            if out.status.success() {
-                let raw = String::from_utf8_lossy(&out.stdout);
-                let plan = crate::plan::ActionPlan::from_json(&raw)
-                    .map_err(|e| LocalAiError::Io(e.to_string()))?;
-                plan.validate(approved_root, false)
-                    .map_err(|e| LocalAiError::Io(e.to_string()))?;
-                return Ok(plan);
+fn read_limited(mut reader: impl std::io::Read) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut data = Vec::new();
+    let mut buffer = [0u8; 8192];
+    let mut exceeded = false;
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            return Ok((data, exceeded));
+        }
+        if data.len() < MAX_OUTPUT_BYTES {
+            let keep = count.min(MAX_OUTPUT_BYTES - data.len());
+            data.extend_from_slice(&buffer[..keep]);
+            if keep != count {
+                exceeded = true;
             }
-            return Err(LocalAiError::Io(
-                String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            ));
+        } else {
+            exceeded = true;
         }
     }
-    Err(LocalAiError::RuntimeUnavailable(
-        "llama.cpp binary not found on PATH".into(),
-    ))
+}
+
+/// Performs a real ONNX Runtime session/performance pass against the model.
+pub fn run_onnxruntime(model_path: &Path) -> Result<String, LocalAiError> {
+    require_file(model_path, "ONNX model")?;
+    let binary = locate_runtime(&onnx_candidates())
+        .map_err(|detail| LocalAiError::RuntimeUnavailable(format!("onnxruntime: {detail}")))?;
+    let args = vec![
+        "-r".into(),
+        "1".into(),
+        model_path.to_string_lossy().into_owned(),
+    ];
+    let output = execute(&binary, &args, DEFAULT_TIMEOUT)?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Executes whisper.cpp transcription and returns its stdout transcript.
+pub fn run_whisper_cpp(model_path: &Path, audio_input: &Path) -> Result<String, LocalAiError> {
+    require_file(model_path, "whisper model")?;
+    require_file(audio_input, "audio input")?;
+    let binary = locate_runtime(&whisper_candidates())
+        .map_err(|detail| LocalAiError::RuntimeUnavailable(format!("whisper.cpp: {detail}")))?;
+    let args = vec![
+        "-m".into(),
+        model_path.to_string_lossy().into_owned(),
+        "-f".into(),
+        audio_input.to_string_lossy().into_owned(),
+        "--no-prints".into(),
+    ];
+    let output = execute(&binary, &args, DEFAULT_TIMEOUT)?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Executes llama.cpp and validates the first JSON object emitted as an ActionPlan.
+pub fn run_llama_cpp_plan(
+    model_path: &Path,
+    prompt: &str,
+    approved_root: Option<&Path>,
+) -> Result<crate::plan::ActionPlan, LocalAiError> {
+    require_file(model_path, "GGUF model")?;
+    if prompt.trim().is_empty() {
+        return Err(LocalAiError::Io(
+            "llama.cpp prompt must not be empty".into(),
+        ));
+    }
+    let binary = locate_runtime(&llama_candidates())
+        .map_err(|detail| LocalAiError::RuntimeUnavailable(format!("llama.cpp: {detail}")))?;
+    let args = vec![
+        "-m".into(),
+        model_path.to_string_lossy().into_owned(),
+        "-p".into(),
+        prompt.into(),
+        "-n".into(),
+        "256".into(),
+        "--no-display-prompt".into(),
+    ];
+    let output = execute(&binary, &args, DEFAULT_TIMEOUT)?;
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let json = extract_json_object(&raw)
+        .ok_or_else(|| LocalAiError::Io("llama.cpp produced no JSON action plan".into()))?;
+    let plan = crate::plan::ActionPlan::from_json(json)
+        .map_err(|error| LocalAiError::Io(error.to_string()))?;
+    plan.validate(approved_root, false)
+        .map_err(|error| LocalAiError::Io(error.to_string()))?;
+    Ok(plan)
+}
+
+fn extract_json_object(value: &str) -> Option<&str> {
+    let start = value.find('{')?;
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (offset, byte) in value.as_bytes()[start..].iter().enumerate() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if *byte == b'\\' {
+                escaped = true;
+            } else if *byte == b'"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match *byte {
+            b'"' => quoted = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&value[start..=start + offset]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_nested_json_without_accepting_trailing_text() {
+        assert_eq!(
+            extract_json_object("log {\"a\":{\"b\":1}} trailing"),
+            Some("{\"a\":{\"b\":1}}")
+        );
+        assert!(extract_json_object("log {\"unterminated\": true").is_none());
+        assert!(extract_json_object("no object here").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subprocess_output_is_bounded_before_collection() {
+        use std::os::unix::fs::PermissionsExt;
+        let path =
+            std::env::temp_dir().join(format!("omniform-runtime-output-{}", std::process::id()));
+        std::fs::write(&path, "#!/bin/sh\nhead -c 9000000 /dev/zero\n").unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let binary = RuntimeBinary {
+            name: "test-runtime".into(),
+            path: path.clone(),
+            detail: "test".into(),
+        };
+        let result = execute(&binary, &[], Duration::from_secs(5));
+        assert!(
+            matches!(result, Err(LocalAiError::Io(message)) if message.contains("output exceeded"))
+        );
+        let _ = std::fs::remove_file(path);
+    }
 }

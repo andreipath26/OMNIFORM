@@ -1,5 +1,3 @@
-<!-- WiX metadata template. A future packaging job must substitute version,
-     architecture, and source paths before invoking a pinned WiX toolchain. -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="OMNIFORM"
            Manufacturer="OMNIFORM contributors"
@@ -7,5 +5,26 @@
            UpgradeCode="{{UPGRADE_CODE}}"
            Scope="perMachine">
     <SummaryInformation Description="Offline-first file transformation platform" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="OMNIFORM" />
+    </StandardDirectory>
+    <Feature Id="MainFeature" Title="OMNIFORM" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+    </Feature>
   </Package>
+  <Fragment>
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Files Include="{{STAGE}}\**" />
+      <Component Id="OmniformStartMenu" Bitness="always64">
+        <CreateFolder />
+        <Shortcut Id="OmniformDesktopShortcut"
+                  Directory="ProgramMenuFolder"
+                  Name="OMNIFORM"
+                  Target="[INSTALLFOLDER]omniform-desktop.exe"
+                  Arguments="omniform.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Advertise="no" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
 </Wix>

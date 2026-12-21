@@ -2,6 +2,7 @@
 
 use crate::CoreError;
 use std::collections::BTreeSet;
+use std::io::BufRead;
 
 /// Incremental FIPS 180-4 SHA-256 hasher for bounded-memory streaming.
 pub struct Sha256 {
@@ -187,6 +188,77 @@ pub fn stream_csv_to_tsv(
     Ok(rows)
 }
 
+/// Stream a TSV file to RFC-4180 CSV without retaining the complete input.
+pub fn stream_tsv_to_csv(
+    input: impl AsRef<std::path::Path>,
+    output: impl AsRef<std::path::Path>,
+) -> Result<usize, CoreError> {
+    use std::io::{BufRead, Write};
+    let file = std::fs::File::open(input.as_ref())?;
+    let reader = std::io::BufReader::new(file);
+    let mut staged = crate::AtomicOutput::create(output.as_ref())?;
+    let mut writer = std::io::BufWriter::new(&mut staged);
+    let mut rows = 0usize;
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let row = parse_delimited(&line, '\t')
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        if rows > 0 {
+            writer.write_all(b"\n")?;
+        }
+        for (index, cell) in row.iter().enumerate() {
+            if index > 0 {
+                writer.write_all(b",")?;
+            }
+            if cell.contains([',', '"', '\n', '\r']) {
+                write!(writer, "\"{}\"", cell.replace('"', "\"\""))?;
+            } else {
+                writer.write_all(cell.as_bytes())?;
+            }
+        }
+        rows += 1;
+    }
+    writer.flush()?;
+    drop(writer);
+    staged.commit()?;
+    Ok(rows)
+}
+
+/// Stream and validate JSON Lines, formatting one record at a time.
+pub fn stream_jsonl_format(
+    input: impl AsRef<std::path::Path>,
+    output: impl AsRef<std::path::Path>,
+    pretty: bool,
+) -> Result<usize, CoreError> {
+    use std::io::{BufRead, Write};
+    let file = std::fs::File::open(input.as_ref())?;
+    let reader = std::io::BufReader::new(file);
+    let mut staged = crate::AtomicOutput::create(output.as_ref())?;
+    let mut writer = std::io::BufWriter::new(&mut staged);
+    let mut rows = 0usize;
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let formatted = format_json(&line, pretty)?;
+        if rows > 0 {
+            writer.write_all(b"\n")?;
+        }
+        writer.write_all(formatted.as_bytes())?;
+        rows += 1;
+    }
+    writer.flush()?;
+    drop(writer);
+    staged.commit()?;
+    Ok(rows)
+}
+
 /// Convert CSV text to TSV, respecting quoted fields.
 pub fn csv_to_tsv(input: &str) -> String {
     parse_delimited(input, ',')
@@ -244,6 +316,174 @@ pub fn csv_to_jsonl(input: &str) -> Result<String, CoreError> {
     Ok(lines.join("\n"))
 }
 
+/// Stream a CSV file with a header row into JSON Lines without retaining the
+/// complete input or output in memory. Each record is parsed and published
+/// immediately through an atomic staging file.
+pub fn stream_csv_to_jsonl(
+    input: impl AsRef<std::path::Path>,
+    output: impl AsRef<std::path::Path>,
+) -> Result<usize, CoreError> {
+    use std::io::{BufRead, Write};
+    let file = std::fs::File::open(input.as_ref())?;
+    let reader = std::io::BufReader::new(file);
+    let mut lines = reader.lines();
+    let headers = lines
+        .next()
+        .transpose()?
+        .ok_or_else(|| CoreError::InvalidInput("CSV input is empty".into()))?;
+    let headers = parse_delimited(&headers, ',')
+        .into_iter()
+        .next()
+        .ok_or_else(|| CoreError::InvalidInput("CSV header is empty".into()))?;
+    let mut staged = crate::AtomicOutput::create(output.as_ref())?;
+    let mut writer = std::io::BufWriter::new(&mut staged);
+    let mut rows = 0usize;
+    for line in lines {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let row = parse_delimited(&line, ',')
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let fields = headers
+            .iter()
+            .enumerate()
+            .map(|(index, header)| {
+                let value = row.get(index).map(String::as_str).unwrap_or("");
+                format!("\"{}\":\"{}\"", escape_json(header), escape_json(value))
+            })
+            .collect::<Vec<_>>();
+        if rows > 0 {
+            writer.write_all(b"\n")?;
+        }
+        write!(writer, "{{{}}}", fields.join(","))?;
+        rows += 1;
+    }
+    writer.flush()?;
+    drop(writer);
+    staged.commit()?;
+    Ok(rows)
+}
+
+/// Stream JSON through a compacting or pretty-printing lexical formatter.
+/// The formatter never materializes the document.  It preserves string bytes
+/// and emits structural whitespace as it encounters each token.
+pub fn stream_json_transform(
+    input: impl AsRef<std::path::Path>,
+    output: impl AsRef<std::path::Path>,
+    pretty: bool,
+) -> Result<u64, CoreError> {
+    use std::io::{Read, Write};
+    let mut reader = std::io::BufReader::new(std::fs::File::open(input.as_ref())?);
+    let mut staged = crate::AtomicOutput::create(output.as_ref())?;
+    let mut writer = std::io::BufWriter::new(&mut staged);
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut bytes = 0u64;
+    let mut after_colon = false;
+    let mut stack = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        for &byte in &buf[..n] {
+            if in_string {
+                writer.write_all(&[byte])?;
+                bytes += 1;
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            if byte == b'"' {
+                in_string = true;
+                writer.write_all(&[byte])?;
+                bytes += 1;
+                continue;
+            }
+            if byte.is_ascii_whitespace() {
+                continue;
+            }
+            match byte {
+                b'{' | b'[' => {
+                    writer.write_all(&[byte])?;
+                    bytes += 1;
+                    if pretty {
+                        depth += 1;
+                        stack.push(byte);
+                        writer.write_all(b"\n")?;
+                        write_indent(&mut writer, depth)?;
+                    } else {
+                        stack.push(byte);
+                        depth += 1;
+                    }
+                    after_colon = false;
+                }
+                b'}' | b']' => {
+                    if depth == 0 {
+                        return Err(CoreError::InvalidInput(
+                            "unbalanced JSON closing token".into(),
+                        ));
+                    }
+                    if pretty {
+                        depth -= 1;
+                        writer.write_all(b"\n")?;
+                        write_indent(&mut writer, depth)?;
+                    } else {
+                        depth -= 1;
+                    }
+                    stack.pop();
+                    writer.write_all(&[byte])?;
+                    bytes += 1;
+                    after_colon = false;
+                }
+                b',' => {
+                    writer.write_all(b",")?;
+                    bytes += 1;
+                    if pretty {
+                        writer.write_all(b"\n")?;
+                        write_indent(&mut writer, depth)?;
+                    }
+                    after_colon = false;
+                }
+                b':' => {
+                    writer.write_all(if pretty { b": " } else { b":" })?;
+                    bytes += 1;
+                    after_colon = true;
+                }
+                _ => {
+                    writer.write_all(&[byte])?;
+                    bytes += 1;
+                    after_colon = false;
+                }
+            }
+        }
+    }
+    if in_string || depth != 0 || after_colon {
+        return Err(CoreError::InvalidInput("incomplete JSON document".into()));
+    }
+    writer.flush()?;
+    drop(writer);
+    staged.commit()?;
+    Ok(bytes)
+}
+
+fn write_indent(writer: &mut impl std::io::Write, depth: usize) -> Result<(), CoreError> {
+    for _ in 0..depth {
+        writer.write_all(b"  ")?;
+    }
+    Ok(())
+}
+
 /// Deduplicate lines while preserving first-seen order.
 pub fn dedupe_lines(input: &str) -> String {
     let mut seen = BTreeSet::new();
@@ -274,8 +514,7 @@ pub fn find_duplicates(
             continue;
         }
         for path in group {
-            let bytes = std::fs::read(&path)?;
-            by_hash.entry(sha256_hex(&bytes)).or_default().push(path);
+            by_hash.entry(sha256_file(&path)?).or_default().push(path);
         }
     }
     Ok(by_hash
@@ -677,6 +916,149 @@ pub fn ppm_to_bmp(bytes: &[u8]) -> Result<Vec<u8>, CoreError> {
     Ok(out)
 }
 
+/// Stream a 24-bit BMP to P6 PPM using one scanline of working memory.
+pub fn stream_bmp_to_ppm(
+    input: impl AsRef<std::path::Path>,
+    output: impl AsRef<std::path::Path>,
+) -> Result<(), CoreError> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut file = std::fs::File::open(input.as_ref())?;
+    let mut header = [0u8; 54];
+    file.read_exact(&mut header)?;
+    if &header[0..2] != b"BM" {
+        return Err(CoreError::InvalidInput(
+            "expected uncompressed BMP header".into(),
+        ));
+    }
+    let pixel_offset = u32::from_le_bytes(header[10..14].try_into().unwrap()) as u64;
+    let width = i32::from_le_bytes(header[18..22].try_into().unwrap());
+    let height = i32::from_le_bytes(header[22..26].try_into().unwrap());
+    let planes = u16::from_le_bytes(header[26..28].try_into().unwrap());
+    let bpp = u16::from_le_bytes(header[28..30].try_into().unwrap());
+    let compression = u32::from_le_bytes(header[30..34].try_into().unwrap());
+    if planes != 1 || bpp != 24 || compression != 0 || width <= 0 || height == 0 {
+        return Err(CoreError::InvalidInput(
+            "only 24-bit uncompressed BMP is supported".into(),
+        ));
+    }
+    let w = width as usize;
+    let top_down = height < 0;
+    let h = height.unsigned_abs() as usize;
+    let stride = (w * 3).div_ceil(4) * 4;
+    let mut staged = crate::AtomicOutput::create(output.as_ref())?;
+    let mut writer = std::io::BufWriter::new(&mut staged);
+    write!(writer, "P6\n{w} {h}\n255\n")?;
+    let mut row = vec![0u8; stride];
+    for y in 0..h {
+        let src_y = if top_down { y } else { h - 1 - y };
+        file.seek(SeekFrom::Start(pixel_offset + src_y as u64 * stride as u64))?;
+        file.read_exact(&mut row)?;
+        for pixel in row[..w * 3].as_chunks::<3>().0 {
+            writer.write_all(&[pixel[2], pixel[1], pixel[0]])?;
+        }
+    }
+    writer.flush()?;
+    drop(writer);
+    staged.commit()
+}
+
+/// Stream a binary P6 PPM to a top-down 24-bit BMP using one scanline.
+pub fn stream_ppm_to_bmp(
+    input: impl AsRef<std::path::Path>,
+    output: impl AsRef<std::path::Path>,
+) -> Result<(), CoreError> {
+    use std::io::{Read, Write};
+    let mut reader = std::io::BufReader::new(std::fs::File::open(input.as_ref())?);
+    let magic = read_ppm_token(&mut reader)?;
+    if magic != "P6" {
+        return Err(CoreError::InvalidInput("expected binary PPM (P6)".into()));
+    }
+    let w: usize = read_ppm_token(&mut reader)?
+        .parse()
+        .map_err(|_| CoreError::InvalidInput("invalid PPM width".into()))?;
+    let h: usize = read_ppm_token(&mut reader)?
+        .parse()
+        .map_err(|_| CoreError::InvalidInput("invalid PPM height".into()))?;
+    let maxval: usize = read_ppm_token(&mut reader)?
+        .parse()
+        .map_err(|_| CoreError::InvalidInput("invalid PPM maxval".into()))?;
+    if w == 0 || h == 0 || maxval != 255 {
+        return Err(CoreError::InvalidInput(
+            "only 8-bit P6 PPM (maxval 255) is supported".into(),
+        ));
+    }
+    let mut delimiter = [0u8; 1];
+    reader.read_exact(&mut delimiter)?;
+    if !delimiter[0].is_ascii_whitespace() {
+        return Err(CoreError::InvalidInput(
+            "missing whitespace before PPM pixel data".into(),
+        ));
+    }
+    let stride = (w * 3).div_ceil(4) * 4;
+    let pixel_bytes = stride
+        .checked_mul(h)
+        .ok_or_else(|| CoreError::InvalidInput("PPM dimensions overflow".into()))?;
+    let file_size = 54u32
+        .checked_add(pixel_bytes as u32)
+        .ok_or_else(|| CoreError::InvalidInput("BMP dimensions overflow".into()))?;
+    let mut staged = crate::AtomicOutput::create(output.as_ref())?;
+    let mut writer = std::io::BufWriter::new(&mut staged);
+    writer.write_all(b"BM")?;
+    writer.write_all(&file_size.to_le_bytes())?;
+    writer.write_all(&0u32.to_le_bytes())?;
+    writer.write_all(&54u32.to_le_bytes())?;
+    writer.write_all(&40u32.to_le_bytes())?;
+    writer.write_all(&(w as i32).to_le_bytes())?;
+    writer.write_all(&(-(h as i32)).to_le_bytes())?;
+    writer.write_all(&1u16.to_le_bytes())?;
+    writer.write_all(&24u16.to_le_bytes())?;
+    writer.write_all(&0u32.to_le_bytes())?;
+    writer.write_all(&(pixel_bytes as u32).to_le_bytes())?;
+    writer.write_all(&2835u32.to_le_bytes())?;
+    writer.write_all(&2835u32.to_le_bytes())?;
+    writer.write_all(&0u32.to_le_bytes())?;
+    writer.write_all(&0u32.to_le_bytes())?;
+    let mut rgb = vec![0u8; w * 3];
+    let pad = vec![0u8; stride - w * 3];
+    for _ in 0..h {
+        reader.read_exact(&mut rgb)?;
+        for pixel in rgb.as_chunks::<3>().0 {
+            writer.write_all(&[pixel[2], pixel[1], pixel[0]])?;
+        }
+        writer.write_all(&pad)?;
+    }
+    writer.flush()?;
+    drop(writer);
+    staged.commit()
+}
+
+fn read_ppm_token(reader: &mut impl BufRead) -> Result<String, CoreError> {
+    let mut byte = [0u8; 1];
+    loop {
+        reader.read_exact(&mut byte)?;
+        if byte[0].is_ascii_whitespace() {
+            continue;
+        }
+        if byte[0] == b'#' {
+            reader.read_until(b'\n', &mut Vec::new())?;
+            continue;
+        }
+        let mut token = vec![byte[0]];
+        loop {
+            match reader.fill_buf()? {
+                [] => break,
+                buf if buf[0].is_ascii_whitespace() || buf[0] == b'#' => break,
+                buf => {
+                    token.push(buf[0]);
+                    reader.consume(1);
+                }
+            }
+        }
+        return String::from_utf8(token)
+            .map_err(|_| CoreError::InvalidInput("non-UTF-8 PPM header".into()));
+    }
+}
+
 fn next_ppm_token(bytes: &[u8], idx: &mut usize) -> Result<String, CoreError> {
     while *idx < bytes.len() {
         if bytes[*idx].is_ascii_whitespace() {
@@ -1008,6 +1390,32 @@ mod tests {
         assert_eq!(jsonl.lines().count(), 2);
         let formatted = format_json("{\"b\":1,\"a\":[true,null]}", true).unwrap();
         assert!(formatted.contains("\"a\": [\n"));
+    }
+
+    #[test]
+    fn streaming_tsv_and_jsonl_transforms_publish_valid_outputs() {
+        let dir = std::env::temp_dir().join(format!("omniform-stream-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let tsv = dir.join("rows.tsv");
+        let csv = dir.join("rows.csv");
+        let jsonl = dir.join("rows.jsonl");
+        std::fs::write(&tsv, "name\tvalue\nAda\t1,2\n").unwrap();
+        assert_eq!(stream_tsv_to_csv(&tsv, &csv).unwrap(), 2);
+        assert_eq!(
+            std::fs::read_to_string(&csv).unwrap(),
+            "name,value\nAda,\"1,2\""
+        );
+        std::fs::write(&jsonl, "{\"b\":1,\"a\":2}\n").unwrap();
+        assert_eq!(
+            stream_jsonl_format(&jsonl, jsonl.with_extension("pretty.jsonl"), true).unwrap(),
+            1
+        );
+        assert!(
+            std::fs::read_to_string(jsonl.with_extension("pretty.jsonl"))
+                .unwrap()
+                .contains("\n")
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

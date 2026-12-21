@@ -251,3 +251,23 @@ fn runtime_probes_report_honest_availability_without_mock_inference() {
         ));
     }
 }
+
+#[test]
+fn inference_adapters_reject_empty_artifacts_before_starting_a_runtime() {
+    let dir = std::env::temp_dir().join(format!("omniform-ai-runtime-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("empty.onnx");
+    let audio = dir.join("empty.wav");
+    fs::write(&model, []).unwrap();
+    fs::write(&audio, []).unwrap();
+    assert!(matches!(
+        omniform_local_ai::runtimes::run_onnxruntime(&model),
+        Err(LocalAiError::Io(_))
+    ));
+    assert!(matches!(
+        omniform_local_ai::runtimes::run_whisper_cpp(&model, &audio),
+        Err(LocalAiError::Io(_))
+    ));
+    let _ = fs::remove_dir_all(dir);
+}

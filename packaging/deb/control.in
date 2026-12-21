@@ -6,4 +6,4 @@ Depends: {{RUNTIME_DEPENDENCIES}}
 Maintainer: OMNIFORM contributors
 Description: OMNIFORM file transformation platform
  Offline-first, cross-platform file transformation platform.
- This file is a metadata template only; no DEB is built by this repository yet.
+ The package includes the OMNIFORM desktop application and CLI.
