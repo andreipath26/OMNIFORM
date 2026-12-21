@@ -8,7 +8,9 @@ use omniform_core::data::{
 };
 use omniform_core::graph::{ConversionEdge, ConversionGraph};
 use omniform_core::store::JobStore;
-use omniform_core::{atomic_write, collision_safe_output, inspect_file, AtomicOutput, Job, VERSION};
+use omniform_core::{
+    atomic_write, collision_safe_output, inspect_file, AtomicOutput, Job, VERSION,
+};
 use omniform_editors::{
     validate_permanent_redaction, EditorOperation, JobPlan, OverwritePolicy, PageBounds,
     PermanentRedactionRequest, RedactionRect, RedactionTarget,
@@ -1513,7 +1515,10 @@ fn rewrite_tar_archive(
         let temp_tar = archive.with_file_name(format!(
             ".omniform-rewrite-{}-{}.tar",
             std::process::id(),
-            archive.file_name().and_then(|n| n.to_str()).unwrap_or("archive")
+            archive
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("archive")
         ));
         let _ = fs::remove_file(&temp_tar);
         let count = create_tar(&temp_tar, &members).map_err(|e| e.to_string())?;

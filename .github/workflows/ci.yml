@@ -35,7 +35,7 @@ jobs:
       matrix:
         include:
           - tool: archives
-            packages: p7zip-full zstd gzip bzip2 xz
+            packages: p7zip-full zstd gzip bzip2 xz-utils
           - tool: office
             packages: libreoffice-writer libreoffice-calc libreoffice-impress pandoc
           - tool: pdf

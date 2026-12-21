@@ -265,10 +265,53 @@ Window {
         id: queueView
         ColumnLayout {
             anchors.fill: parent; anchors.margins: 24; spacing: 14
-            RowLayout { Layout.fillWidth: true; Label { text: "Batch Processing Queue"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 18; font.bold: true }; Item { Layout.fillWidth: true }; Button { text: "Pause"; onClicked: statusMessage = "Pause requested" }; Button { text: "Retry Failed"; onClicked: jobController.retryLastJob() } }
+            RowLayout {
+                Layout.fillWidth: true
+                Label { text: "Batch Processing Queue"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 18; font.bold: true }
+                Item { Layout.fillWidth: true }
+                Button { text: "Pause"; onClicked: statusMessage = "Pause requested" }
+                Button { text: "Retry Failed"; onClicked: jobController.retryLastJob() }
+            }
             Label { text: "Run and monitor multiple file operations in parallel."; color: shell.muted; font.family: "Geist"; font.pixelSize: 12 }
-            RowLayout { Layout.fillWidth: true; spacing: 10; Repeater { model: [{v:jobController.state === "running" ? "1" : "0", l:"Processing"}, {v:jobController.history.length, l:"Completed"}, {v:"0", l:"Pending"}, {v:jobController.progress + "%", l:"Throughput (avg)"}]; delegate: Rectangle { required property var modelData; Layout.fillWidth: true; height: 64; color: shell.panel; radius: 8; border.color: shell.border; Column { anchors.centerIn: parent; Label { anchors.horizontalCenter: parent.horizontalCenter; text: modelData.v; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 18; font.bold: true }; Label { anchors.horizontalCenter: parent.horizontalCenter; text: modelData.l; color: shell.muted; font.family: "Geist"; font.pixelSize: 9 } } } } }
-            RowLayout { Layout.fillWidth: true; Layout.fillHeight: true; spacing: 12; Rectangle { Layout.fillWidth: true; Layout.fillHeight: true; color: shell.panel; radius: 8; border.color: shell.border; ColumnLayout { anchors.fill: parent; anchors.margins: 14; spacing: 9; Label { text: "File Name        Operation        Output        Progress        Status"; color: shell.muted; font.family: "Geist Mono"; font.pixelSize: 10 }; ListView { Layout.fillWidth: true; Layout.fillHeight: true; model: jobController.history; delegate: Label { required property string modelData; text: "•  " + modelData; color: shell.ink; font.family: "Geist Mono"; font.pixelSize: 10 } }; Label { text: filesModel.count + " files • " + jobController.state; color: shell.dim; font.family: "Geist Mono"; font.pixelSize: 10 } } }; Rectangle { Layout.preferredWidth: 250; Layout.fillHeight: true; color: shell.panel; radius: 8; border.color: shell.border; ColumnLayout { anchors.fill: parent; anchors.margins: 14; spacing: 10; Label { text: "Activity Timeline"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 13; font.bold: true }; ProgressBar { Layout.fillWidth: true; from: 0; to: 100; value: jobController.progress }; Label { Layout.fillWidth: true; text: jobController.error.length > 0 ? jobController.error : statusMessage; color: shell.muted; font.family: "Geist"; font.pixelSize: 10; wrapMode: Text.Wrap } } } }
+            RowLayout {
+                Layout.fillWidth: true; spacing: 10
+                Repeater {
+                    model: [{v:jobController.state === "running" ? "1" : "0", l:"Processing"}, {v:jobController.history.length, l:"Completed"}, {v:"0", l:"Pending"}, {v:jobController.progress + "%", l:"Throughput (avg)"}]
+                    delegate: Rectangle {
+                        required property var modelData
+                        Layout.fillWidth: true; height: 64; color: shell.panel; radius: 8; border.color: shell.border
+                        Column {
+                            anchors.centerIn: parent
+                            Label { anchors.horizontalCenter: parent.horizontalCenter; text: modelData.v; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 18; font.bold: true }
+                            Label { anchors.horizontalCenter: parent.horizontalCenter; text: modelData.l; color: shell.muted; font.family: "Geist"; font.pixelSize: 9 }
+                        }
+                    }
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true; Layout.fillHeight: true; spacing: 12
+                Rectangle {
+                    Layout.fillWidth: true; Layout.fillHeight: true; color: shell.panel; radius: 8; border.color: shell.border
+                    ColumnLayout {
+                        anchors.fill: parent; anchors.margins: 14; spacing: 9
+                        Label { text: "File Name        Operation        Output        Progress        Status"; color: shell.muted; font.family: "Geist Mono"; font.pixelSize: 10 }
+                        ListView {
+                            Layout.fillWidth: true; Layout.fillHeight: true; model: jobController.history
+                            delegate: Label { required property string modelData; text: "•  " + modelData; color: shell.ink; font.family: "Geist Mono"; font.pixelSize: 10 }
+                        }
+                        Label { text: filesModel.count + " files • " + jobController.state; color: shell.dim; font.family: "Geist Mono"; font.pixelSize: 10 }
+                    }
+                }
+                Rectangle {
+                    Layout.preferredWidth: 250; Layout.fillHeight: true; color: shell.panel; radius: 8; border.color: shell.border
+                    ColumnLayout {
+                        anchors.fill: parent; anchors.margins: 14; spacing: 10
+                        Label { text: "Activity Timeline"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 13; font.bold: true }
+                        ProgressBar { Layout.fillWidth: true; from: 0; to: 100; value: jobController.progress }
+                        Label { Layout.fillWidth: true; text: jobController.error.length > 0 ? jobController.error : statusMessage; color: shell.muted; font.family: "Geist"; font.pixelSize: 10; wrapMode: Text.Wrap }
+                    }
+                }
+            }
         }
     }
 
@@ -276,9 +319,24 @@ Window {
         id: workflowView
         ColumnLayout {
             anchors.fill: parent; anchors.margins: 24; spacing: 14
-            RowLayout { Layout.fillWidth: true; Label { text: "Workflow Builder"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 18; font.bold: true }; Item { Layout.fillWidth: true }; Button { text: "▶  Run Workflow"; onClicked: statusMessage = "Workflow execution requires a saved workflow" }; Button { text: "Save"; onClicked: statusMessage = "Workflow saving is not wired yet" } }
+            RowLayout {
+                Layout.fillWidth: true
+                Label { text: "Workflow Builder"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 18; font.bold: true }
+                Item { Layout.fillWidth: true }
+                Button { text: "▶  Run Workflow"; onClicked: statusMessage = "Workflow execution requires a saved workflow" }
+                Button { text: "Save"; onClicked: statusMessage = "Workflow saving is not wired yet" }
+            }
             Label { text: "Create automated file transformation pipelines."; color: shell.muted; font.family: "Geist"; font.pixelSize: 12 }
-            Rectangle { Layout.fillWidth: true; Layout.fillHeight: true; color: shell.panel; radius: 8; border.color: shell.border; Column { anchors.centerIn: parent; spacing: 12; Label { anchors.horizontalCenter: parent.horizontalCenter; text: "⌘"; color: shell.primaryBright; font.pixelSize: 42 }; Label { anchors.horizontalCenter: parent.horizontalCenter; text: "Watch Folder  →  Convert  →  Compress  →  Update Metadata  →  Export"; color: shell.ink; font.family: "Geist"; font.pixelSize: 12 }; Label { anchors.horizontalCenter: parent.horizontalCenter; text: "5 steps • Rust pipeline graph validated"; color: shell.muted; font.family: "Geist Mono"; font.pixelSize: 9 }; Button { anchors.horizontalCenter: parent.horizontalCenter; text: "+  Add Step"; onClicked: statusMessage = "Add Step will open the workflow operation palette" } } }
+            Rectangle {
+                Layout.fillWidth: true; Layout.fillHeight: true; color: shell.panel; radius: 8; border.color: shell.border
+                Column {
+                    anchors.centerIn: parent; spacing: 12
+                    Label { anchors.horizontalCenter: parent.horizontalCenter; text: "⌘"; color: shell.primaryBright; font.pixelSize: 42 }
+                    Label { anchors.horizontalCenter: parent.horizontalCenter; text: "Watch Folder  →  Convert  →  Compress  →  Update Metadata  →  Export"; color: shell.ink; font.family: "Geist"; font.pixelSize: 12 }
+                    Label { anchors.horizontalCenter: parent.horizontalCenter; text: "5 steps • Rust pipeline graph validated"; color: shell.muted; font.family: "Geist Mono"; font.pixelSize: 9 }
+                    Button { anchors.horizontalCenter: parent.horizontalCenter; text: "+  Add Step"; onClicked: statusMessage = "Add Step will open the workflow operation palette" }
+                }
+            }
         }
     }
 
@@ -286,7 +344,15 @@ Window {
         id: settingsView
         ColumnLayout {
             anchors.fill: parent; anchors.margins: 24; spacing: 14
-            RowLayout { Layout.fillWidth: true; Label { text: "Provider & AI Settings"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 18; font.bold: true }; Item { Layout.fillWidth: true }; Rectangle { width: 178; height: 27; radius: 999; color: shell.successContainer; border.color: shell.success; Label { anchors.centerIn: parent; text: "✓  No file upload without approval"; color: shell.success; font.family: "Geist"; font.pixelSize: 9; font.bold: true } } }
+            RowLayout {
+                Layout.fillWidth: true
+                Label { text: "Provider & AI Settings"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 18; font.bold: true }
+                Item { Layout.fillWidth: true }
+                Rectangle {
+                    width: 178; height: 27; radius: 999; color: shell.successContainer; border.color: shell.success
+                    Label { anchors.centerIn: parent; text: "✓  No file upload without approval"; color: shell.success; font.family: "Geist"; font.pixelSize: 9; font.bold: true }
+                }
+            }
             Label { text: "Configure local models, remote endpoints, and strict privacy contracts."; color: shell.muted; font.family: "Geist"; font.pixelSize: 12 }
             RowLayout { Layout.fillWidth: true; Layout.fillHeight: true; spacing: 12
                 Rectangle {
