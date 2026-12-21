@@ -13,6 +13,7 @@ checksum_algorithm = "sha256"
 signature_extension = ".sig"
 required_artifacts = false
 installers_built = false
+build_outputs = ["cli", "desktop"]
 
 [platforms.linux]
 formats = ["deb", "appimage"]
