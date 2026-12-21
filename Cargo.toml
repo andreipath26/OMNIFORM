@@ -1,5 +1,13 @@
 [workspace]
-members = ["crates/core", "crates/cli", "crates/providers"]
+members = [
+    "crates/core",
+    "crates/cli",
+    "crates/providers",
+    "crates/editors",
+    "crates/local-ai",
+    "crates/security",
+    "crates/workflows",
+]
 resolver = "2"
 [workspace.package]
 version = "0.1.0"
