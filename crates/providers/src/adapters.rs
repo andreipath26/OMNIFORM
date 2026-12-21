@@ -448,6 +448,108 @@ pub fn ffmpeg_extract_frame(
     ]))
 }
 
+/// Build a QPDF split-pages invocation (`--split-pages=1` into `out_pattern`, e.g. `page-%d.pdf`).
+pub fn qpdf_split(
+    input: impl AsRef<Path>,
+    output_pattern: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("qpdf", input.as_ref())?;
+    let output = validate_output(
+        "qpdf",
+        output_pattern.as_ref(),
+        std::slice::from_ref(&input),
+    )?;
+    Ok(Invocation::new(vec![
+        "--split-pages=1".to_owned(),
+        input,
+        output,
+    ]))
+}
+
+/// Build a QPDF page-reorder / selection invocation (`--empty --pages input pages -- output`).
+pub fn qpdf_reorder(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    pages: &str,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("qpdf", input.as_ref())?;
+    let output = validate_output("qpdf", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        "--empty".to_owned(),
+        "--pages".to_owned(),
+        input,
+        pages.to_owned(),
+        "--".to_owned(),
+        output,
+    ]))
+}
+
+/// Build an FFmpeg video crop invocation (`-vf crop=W:H:X:Y`).
+pub fn ffmpeg_crop(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    crop_expr: &str,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("ffmpeg", input.as_ref())?;
+    let output = validate_output("ffmpeg", output.as_ref(), std::slice::from_ref(&input))?;
+    Ok(Invocation::new(vec![
+        "-nostdin".to_owned(),
+        "-y".to_owned(),
+        "-i".to_owned(),
+        input,
+        "-vf".to_owned(),
+        format!("crop={crop_expr}"),
+        output,
+    ]))
+}
+
+/// Build an FFmpeg video rotation invocation (`transpose=1` for 90cw, `2` for 90ccw, `hflip,vflip` for 180).
+pub fn ffmpeg_rotate(
+    input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    degrees: i32,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("ffmpeg", input.as_ref())?;
+    let output = validate_output("ffmpeg", output.as_ref(), std::slice::from_ref(&input))?;
+    let filter = match degrees.rem_euclid(360) {
+        90 => "transpose=1",
+        180 => "hflip,vflip",
+        270 => "transpose=2",
+        _ => "null",
+    };
+    Ok(Invocation::new(vec![
+        "-nostdin".to_owned(),
+        "-y".to_owned(),
+        "-i".to_owned(),
+        input,
+        "-vf".to_owned(),
+        filter.to_owned(),
+        output,
+    ]))
+}
+
+/// Build an FFmpeg soft-subtitle muxing invocation.
+pub fn ffmpeg_subtitles(
+    video_input: impl AsRef<Path>,
+    subtitle_input: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let video = validate_input("ffmpeg", video_input.as_ref())?;
+    let subs = validate_input("ffmpeg", subtitle_input.as_ref())?;
+    let output = validate_output("ffmpeg", output.as_ref(), &[video.clone(), subs.clone()])?;
+    Ok(Invocation::new(vec![
+        "-nostdin".to_owned(),
+        "-y".to_owned(),
+        "-i".to_owned(),
+        video,
+        "-i".to_owned(),
+        subs,
+        "-c".to_owned(),
+        "copy".to_owned(),
+        output,
+    ]))
+}
+
 fn validate_input(provider: &'static str, path: &Path) -> Result<String, ProviderError> {
     validate_path(provider, path, "input path must not be empty")
 }

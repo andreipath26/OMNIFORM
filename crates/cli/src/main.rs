@@ -18,14 +18,14 @@ use omniform_local_ai::{
     OfflinePolicy, ResourceLimits, Task,
 };
 use omniform_providers::{
-    exiftool, exiftool_inspect, exiftool_strip_metadata, ffmpeg, ffmpeg_extract_audio,
-    ffmpeg_extract_frame, ffmpeg_normalize, ffmpeg_probe, ffmpeg_transcode, ffmpeg_trim,
-    imagemagick, imagemagick_compress, imagemagick_convert, imagemagick_crop, imagemagick_flip,
-    imagemagick_redact_flattened, imagemagick_resize, imagemagick_rotate,
-    imagemagick_strip_profile, imagemagick_watermark, libreoffice, libreoffice_document_to_pdf,
-    pandoc, pandoc_convert, qpdf, qpdf_check, qpdf_compress, qpdf_decrypt, qpdf_encrypt,
-    qpdf_extract_pages, qpdf_merge, qpdf_rotate, CommandRunner, CommandSpec, Provider,
-    SystemCommandRunner,
+    exiftool, exiftool_inspect, exiftool_strip_metadata, ffmpeg, ffmpeg_crop, ffmpeg_extract_audio,
+    ffmpeg_extract_frame, ffmpeg_normalize, ffmpeg_probe, ffmpeg_rotate, ffmpeg_subtitles,
+    ffmpeg_transcode, ffmpeg_trim, imagemagick, imagemagick_compress, imagemagick_convert,
+    imagemagick_crop, imagemagick_flip, imagemagick_redact_flattened, imagemagick_resize,
+    imagemagick_rotate, imagemagick_strip_profile, imagemagick_watermark, libreoffice,
+    libreoffice_document_to_pdf, pandoc, pandoc_convert, qpdf, qpdf_check, qpdf_compress,
+    qpdf_decrypt, qpdf_encrypt, qpdf_extract_pages, qpdf_merge, qpdf_reorder, qpdf_rotate,
+    qpdf_split, CommandRunner, CommandSpec, Provider, SystemCommandRunner,
 };
 use omniform_workflows::{
     execute as execute_workflow, CancellationToken, PluginManifest, Step, StepExecutor, Workflow,
@@ -443,8 +443,8 @@ fn hash_files(paths: Vec<String>) -> ExitCode {
     }
     let mut failed = false;
     for path in paths {
-        match fs::read(&path) {
-            Ok(bytes) => println!("{}  {}", sha256_hex(&bytes), path),
+        match omniform_core::data::sha256_file(&path) {
+            Ok(digest) => println!("{digest}  {path}"),
             Err(err) => {
                 eprintln!("{path}: {err}");
                 failed = true;
@@ -1018,6 +1018,58 @@ fn edit_cmd(args: Vec<String>) -> ExitCode {
                 }
             }
         }
+        ["media", "crop", input, output, expr] => {
+            let p = ffmpeg("ffmpeg", runner);
+            match ffmpeg_crop(input, output, expr)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("cropped media {input} -> {output} ({expr})");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("edit media crop failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["media", "rotate", input, output, deg] => {
+            let Ok(degrees) = deg.parse::<i32>() else {
+                eprintln!("invalid rotation degrees: {deg}");
+                return ExitCode::from(2);
+            };
+            let p = ffmpeg("ffmpeg", runner);
+            match ffmpeg_rotate(input, output, degrees)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("rotated media {input} -> {output} ({degrees}deg)");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("edit media rotate failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["media", "subtitles", video, subs, output] => {
+            let p = ffmpeg("ffmpeg", runner);
+            match ffmpeg_subtitles(video, subs, output)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("muxed subtitles {subs} into {video} -> {output}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("edit media subtitles failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         ["pdf", "rotate", input, output, angle, pages] => {
             let p = qpdf("qpdf", runner);
             match qpdf_rotate(input, output, angle, pages)
@@ -1326,8 +1378,34 @@ fn pdf_cmd(args: Vec<String>) -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Some("split") if args.len() == 3 => match qpdf_split(&args[1], &args[2])
+            .map_err(|e| e.to_string())
+            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
+        {
+            Ok(_) => {
+                println!("split PDF {} -> {}", args[1], args[2]);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("pdf split failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        Some("reorder") if args.len() == 4 => match qpdf_reorder(&args[1], &args[2], &args[3])
+            .map_err(|e| e.to_string())
+            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
+        {
+            Ok(_) => {
+                println!("reordered PDF {} -> {} ({})", args[1], args[2], args[3]);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("pdf reorder failed: {err}");
+                ExitCode::from(1)
+            }
+        },
         _ => {
-            eprintln!("usage: omniform pdf <check <FILE> | merge <OUT.pdf> <IN1.pdf>... | compress <IN> <OUT> | encrypt <IN> <OUT> <USER_PW> <OWNER_PW> | decrypt <IN> <OUT> <PW>>");
+            eprintln!("usage: omniform pdf <check <FILE> | merge <OUT.pdf> <IN1.pdf>... | split <IN.pdf> <OUT_%d.pdf> | reorder <IN.pdf> <OUT.pdf> <PAGES> | compress <IN> <OUT> | encrypt <IN> <OUT> <USER_PW> <OWNER_PW> | decrypt <IN> <OUT> <PW>>");
             ExitCode::from(2)
         }
     }
@@ -1927,6 +2005,23 @@ mod tests {
             qp.execute(&qpdf_decrypt(&encrypted, &decrypted, "userpw").unwrap())
                 .unwrap();
             assert_eq!(inspect_file(&decrypted).unwrap().mime, "application/pdf");
+
+            let reordered = dir.join("reordered.pdf");
+            qp.execute(&qpdf_reorder(&merged, &reordered, "2,1").unwrap())
+                .unwrap();
+            assert_eq!(inspect_file(&reordered).unwrap().mime, "application/pdf");
+
+            let split_pattern = dir.join("split-%d.pdf");
+            qp.execute(&qpdf_split(&merged, &split_pattern).unwrap())
+                .unwrap();
+            assert_eq!(
+                inspect_file(dir.join("split-1.pdf")).unwrap().mime,
+                "application/pdf"
+            );
+            assert_eq!(
+                inspect_file(dir.join("split-2.pdf")).unwrap().mime,
+                "application/pdf"
+            );
         }
 
         let im = resolve_imagemagick();
@@ -1934,6 +2029,9 @@ mod tests {
             let ppm = dir.join("mini.ppm");
             let flipped = dir.join("flipped.png");
             let watermarked = dir.join("watermarked.png");
+            let stripped = dir.join("stripped.png");
+            let gif = dir.join("mini.gif");
+            let tiff = dir.join("mini.tiff");
             fs::write(
                 &ppm,
                 b"P6\n4 4\n255\n\
@@ -1949,6 +2047,15 @@ mod tests {
             im.execute(&imagemagick_watermark(&flipped, &watermarked, "OMNIFORM").unwrap())
                 .unwrap();
             assert_eq!(inspect_file(&watermarked).unwrap().mime, "image/png");
+            im.execute(&imagemagick_strip_profile(&watermarked, &stripped).unwrap())
+                .unwrap();
+            assert_eq!(inspect_file(&stripped).unwrap().mime, "image/png");
+            im.execute(&imagemagick_convert(&stripped, &gif).unwrap())
+                .unwrap();
+            assert_eq!(inspect_file(&gif).unwrap().mime, "image/gif");
+            im.execute(&imagemagick_convert(&stripped, &tiff).unwrap())
+                .unwrap();
+            assert_eq!(inspect_file(&tiff).unwrap().mime, "image/tiff");
         }
 
         let job_dir = dir.join("jobs");
@@ -1959,8 +2066,8 @@ mod tests {
             Some(dir.join("out.txt")),
         );
         job.start();
-        job.fail("simulated failure");
         store.save(&job).unwrap();
+        assert_eq!(store.recover_interrupted().unwrap(), 1);
         assert_eq!(
             list_jobs(vec![
                 "retry".into(),

@@ -464,3 +464,75 @@ pub fn unix_timestamp() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+
+/// Bounded undo/redo stack for editor session states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoStack<T> {
+    past: Vec<T>,
+    present: T,
+    future: Vec<T>,
+}
+
+impl<T: Clone> UndoStack<T> {
+    pub fn new(initial: T) -> Self {
+        Self {
+            past: Vec::new(),
+            present: initial,
+            future: Vec::new(),
+        }
+    }
+
+    pub fn current(&self) -> &T {
+        &self.present
+    }
+
+    pub fn push(&mut self, next: T) {
+        self.past.push(self.present.clone());
+        self.present = next;
+        self.future.clear();
+    }
+
+    pub fn undo(&mut self) -> Option<&T> {
+        let prev = self.past.pop()?;
+        self.future.push(self.present.clone());
+        self.present = prev;
+        Some(&self.present)
+    }
+
+    pub fn redo(&mut self) -> Option<&T> {
+        let next = self.future.pop()?;
+        self.past.push(self.present.clone());
+        self.present = next;
+        Some(&self.present)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.past.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.future.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undo_stack_supports_push_undo_redo_and_branch_reset() {
+        let mut stack = UndoStack::new("v0");
+        assert!(!stack.can_undo());
+        assert!(!stack.can_redo());
+        stack.push("v1");
+        stack.push("v2");
+        assert_eq!(*stack.current(), "v2");
+        assert_eq!(stack.undo(), Some(&"v1"));
+        assert!(stack.can_redo());
+        assert_eq!(stack.redo(), Some(&"v2"));
+        assert_eq!(stack.undo(), Some(&"v1"));
+        stack.push("v3");
+        assert!(!stack.can_redo());
+        assert_eq!(*stack.current(), "v3");
+    }
+}

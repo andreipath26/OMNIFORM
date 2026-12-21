@@ -344,7 +344,29 @@ Window {
                         Label { text: jobController.progress + "%"; color: "white"; font.pixelSize: 11 }
                     }
                     ProgressBar { Layout.fillWidth: true; from: 0; to: 100; value: jobController.progress }
-                    Label { Layout.fillWidth: true; text: jobController.error.trim().length > 0 ? jobController.error.trim() : (jobController.output.trim().length > 0 ? jobController.output.trim() : "No job has run yet"); color: jobController.error.trim().length > 0 ? "#e0a0a0" : "#aebaca"; font.pixelSize: 10; wrapMode: Text.Wrap; maximumLineCount: 3; elide: Text.ElideRight }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+                        Image {
+                            id: previewThumb
+                            Layout.preferredWidth: 44
+                            Layout.preferredHeight: 44
+                            fillMode: Image.PreserveAspectFit
+                            asynchronous: true
+                            visible: filesModel.count > 0 && /\.(png|jpe?g|gif|bmp|webp|svg)$/i.test(filesModel.get(0).url)
+                            source: visible ? filesModel.get(0).url : ""
+                            Accessible.name: "Selected image preview"
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: jobController.error.trim().length > 0 ? jobController.error.trim() : (jobController.output.trim().length > 0 ? jobController.output.trim() : (shell.previewSummary.length > 0 ? shell.previewSummary : "No job has run yet"))
+                            color: jobController.error.trim().length > 0 ? "#e0a0a0" : "#aebaca"
+                            font.pixelSize: 10
+                            wrapMode: Text.Wrap
+                            maximumLineCount: 3
+                            elide: Text.ElideRight
+                        }
+                    }
                     Label { Layout.fillWidth: true; text: "Provider: " + jobController.providerStatus + (jobController.history.length > 0 ? "  •  History (" + jobController.history.length + "): " + jobController.history[0] : ""); color: "#718294"; font.pixelSize: 9; elide: Text.ElideRight }
                 }
             }
