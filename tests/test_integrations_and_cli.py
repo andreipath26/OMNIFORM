@@ -76,6 +76,7 @@ class IntegrationScriptTests(unittest.TestCase):
             )
             self.assertEqual(uninstall.returncode, 0, uninstall.stdout + uninstall.stderr)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "bash syntax check requires Linux")
     def test_packaging_scripts_have_valid_bash_syntax(self) -> None:
         for rel in (
             "packaging/scripts/build_deb.sh",
