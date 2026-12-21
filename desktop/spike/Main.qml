@@ -289,8 +289,57 @@ Window {
             RowLayout { Layout.fillWidth: true; Label { text: "Provider & AI Settings"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 18; font.bold: true }; Item { Layout.fillWidth: true }; Rectangle { width: 178; height: 27; radius: 999; color: shell.successContainer; border.color: shell.success; Label { anchors.centerIn: parent; text: "✓  No file upload without approval"; color: shell.success; font.family: "Geist"; font.pixelSize: 9; font.bold: true } } }
             Label { text: "Configure local models, remote endpoints, and strict privacy contracts."; color: shell.muted; font.family: "Geist"; font.pixelSize: 12 }
             RowLayout { Layout.fillWidth: true; Layout.fillHeight: true; spacing: 12
-                Rectangle { Layout.fillWidth: true; Layout.fillHeight: true; color: shell.panel; radius: 8; border.color: shell.border; ColumnLayout { anchors.fill: parent; anchors.margins: 16; spacing: 10; Label { text: "Local Models"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 14; font.bold: true }; Label { text: "Local-only"; color: shell.success; font.family: "Geist"; font.pixelSize: 10; font.bold: true }; Rectangle { Layout.fillWidth: true; height: 78; color: shell.elevated; radius: 7; border.color: shell.borderMuted; ColumnLayout { anchors.fill: parent; anchors.margins: 10; spacing: 3; Label { text: "Ollama Local Runtime"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 12; font.bold: true }; Label { text: "qwen2.5-coder:7b"; color: shell.primaryBright; font.family: "Geist Mono"; font.pixelSize: 10 }; Label { text: "Loopback only (127.0.0.1:11434) • Active"; color: shell.muted; font.family: "Geist"; font.pixelSize: 9 } } }; Rectangle { Layout.fillWidth: true; height: 78; color: shell.elevated; radius: 7; border.color: shell.borderMuted; ColumnLayout { anchors.fill: parent; anchors.margins: 10; spacing: 3; Label { text: "Llama.cpp Embedded"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 12; font.bold: true }; Label { text: "mistral-7b-instruct-q4"; color: shell.primaryBright; font.family: "Geist Mono"; font.pixelSize: 10 }; Label { text: "Network disabled (in-process Rust FFI) • Standby"; color: shell.muted; font.family: "Geist"; font.pixelSize: 9 } } } } }
-                Rectangle { Layout.fillWidth: true; Layout.fillHeight: true; color: shell.panel; radius: 8; border.color: shell.border; ColumnLayout { anchors.fill: parent; anchors.margins: 16; spacing: 10; Label { text: "Remote Models"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 14; font.bold: true }; Label { text: "Explicit approval required"; color: "#F59E0B"; font.family: "Geist"; font.pixelSize: 10; font.bold: true }; Label { text: "User-Owned API-Key Configuration"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 12; font.bold: true }; Label { text: "Keys are stored in your OS keychain and never exposed in plain text or logs."; color: shell.muted; font.family: "Geist"; font.pixelSize: 10; wrapMode: Text.Wrap; Layout.fillWidth: true }; ComboBox { Layout.fillWidth: true; model: ["Anthropic", "OpenAI", "Custom OpenAI-Compatible Endpoint"] }; TextField { Layout.fillWidth: true; placeholderText: "Model Name"; color: shell.ink }; ComboBox { Layout.fillWidth: true; model: ["No file upload without approval", "Local-only (block all outbound requests)", "Allow metadata-only prompts"] }; Rectangle { Layout.fillWidth: true; height: 38; color: shell.elevated; border.color: shell.borderMuted; radius: 6; Label { anchors.left: parent.left; anchors.leftMargin: 10; anchors.verticalCenter: parent.verticalCenter; text: "API Key (Encrypted)"; color: shell.muted; font.family: "Geist Mono"; font.pixelSize: 10 }; Label { anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter; text: "••••••••"; color: shell.dim; font.pixelSize: 10 } }; RowLayout { Layout.fillWidth: true; Button { Layout.fillWidth: true; text: "Test Connection"; onClicked: statusMessage = "Connection testing will use the secure provider backend" }; Button { text: "Revoke Key"; onClicked: statusMessage = "Key revocation requested" } }; Button { Layout.fillWidth: true; text: "Delete Provider"; onClicked: statusMessage = "Provider deletion requested" }; Item { Layout.fillHeight: true } } }
+                Rectangle {
+                    Layout.fillWidth: true; Layout.fillHeight: true; color: shell.panel; radius: 8; border.color: shell.border
+                    ColumnLayout {
+                        anchors.fill: parent; anchors.margins: 16; spacing: 10
+                        Label { text: "Local Models"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 14; font.bold: true }
+                        Label { text: "Local-only"; color: shell.success; font.family: "Geist"; font.pixelSize: 10; font.bold: true }
+                        Rectangle {
+                            Layout.fillWidth: true; height: 78; color: shell.elevated; radius: 7; border.color: shell.borderMuted
+                            ColumnLayout {
+                                anchors.fill: parent; anchors.margins: 10; spacing: 3
+                                Label { text: "Ollama Local Runtime"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 12; font.bold: true }
+                                Label { text: "qwen2.5-coder:7b"; color: shell.primaryBright; font.family: "Geist Mono"; font.pixelSize: 10 }
+                                Label { text: "Loopback only (127.0.0.1:11434) • Active"; color: shell.muted; font.family: "Geist"; font.pixelSize: 9 }
+                            }
+                        }
+                        Rectangle {
+                            Layout.fillWidth: true; height: 78; color: shell.elevated; radius: 7; border.color: shell.borderMuted
+                            ColumnLayout {
+                                anchors.fill: parent; anchors.margins: 10; spacing: 3
+                                Label { text: "Llama.cpp Embedded"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 12; font.bold: true }
+                                Label { text: "mistral-7b-instruct-q4"; color: shell.primaryBright; font.family: "Geist Mono"; font.pixelSize: 10 }
+                                Label { text: "Network disabled (in-process Rust FFI) • Standby"; color: shell.muted; font.family: "Geist"; font.pixelSize: 9 }
+                            }
+                        }
+                    }
+                }
+                Rectangle {
+                    Layout.fillWidth: true; Layout.fillHeight: true; color: shell.panel; radius: 8; border.color: shell.border
+                    ColumnLayout {
+                        anchors.fill: parent; anchors.margins: 16; spacing: 10
+                        Label { text: "Remote Models"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 14; font.bold: true }
+                        Label { text: "Explicit approval required"; color: "#F59E0B"; font.family: "Geist"; font.pixelSize: 10; font.bold: true }
+                        Label { text: "User-Owned API-Key Configuration"; color: shell.ink; font.family: "Space Grotesk"; font.pixelSize: 12; font.bold: true }
+                        Label { text: "Keys are stored in your OS keychain and never exposed in plain text or logs."; color: shell.muted; font.family: "Geist"; font.pixelSize: 10; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                        ComboBox { Layout.fillWidth: true; model: ["Anthropic", "OpenAI", "Custom OpenAI-Compatible Endpoint"] }
+                        TextField { Layout.fillWidth: true; placeholderText: "Model Name"; color: shell.ink }
+                        ComboBox { Layout.fillWidth: true; model: ["No file upload without approval", "Local-only (block all outbound requests)", "Allow metadata-only prompts"] }
+                        Rectangle {
+                            Layout.fillWidth: true; height: 38; color: shell.elevated; border.color: shell.borderMuted; radius: 6
+                            Label { anchors.left: parent.left; anchors.leftMargin: 10; anchors.verticalCenter: parent.verticalCenter; text: "API Key (Encrypted)"; color: shell.muted; font.family: "Geist Mono"; font.pixelSize: 10 }
+                            Label { anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter; text: "••••••••"; color: shell.dim; font.pixelSize: 10 }
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Button { Layout.fillWidth: true; text: "Test Connection"; onClicked: statusMessage = "Connection testing will use the secure provider backend" }
+                            Button { text: "Revoke Key"; onClicked: statusMessage = "Key revocation requested" }
+                        }
+                        Button { Layout.fillWidth: true; text: "Delete Provider"; onClicked: statusMessage = "Provider deletion requested" }
+                        Item { Layout.fillHeight: true }
+                    }
+                }
             }
         }
     }
