@@ -24,7 +24,8 @@ use omniform_providers::{
     imagemagick_redact_flattened, imagemagick_resize, imagemagick_rotate,
     imagemagick_strip_profile, imagemagick_watermark, libreoffice, libreoffice_document_to_pdf,
     pandoc, pandoc_convert, qpdf, qpdf_check, qpdf_compress, qpdf_decrypt, qpdf_encrypt,
-    qpdf_extract_pages, qpdf_merge, qpdf_rotate, Provider, SystemCommandRunner,
+    qpdf_extract_pages, qpdf_merge, qpdf_rotate, CommandRunner, CommandSpec, Provider,
+    SystemCommandRunner,
 };
 use omniform_workflows::{
     execute as execute_workflow, CancellationToken, PluginManifest, Step, StepExecutor, Workflow,
@@ -118,6 +119,12 @@ fn doctor() -> ExitCode {
     println!("platform: {}", env::consts::OS);
     println!("architecture: {}", env::consts::ARCH);
     println!(
+        "cpu_threads: {}",
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    );
+    println!(
         "current_directory: {}",
         env::current_dir()
             .map(|p| p.display().to_string())
@@ -134,6 +141,28 @@ fn doctor() -> ExitCode {
     println!("provider.builtin-image: available (bmp, ppm)");
 
     let runner = SystemCommandRunner;
+    if let Ok(hw) = runner.run(
+        &CommandSpec::new("ffmpeg")
+            .arg("-hide_banner")
+            .arg("-hwaccels"),
+    ) {
+        if hw.status == Some(0) {
+            let accels: Vec<&str> = hw
+                .stdout
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("Hardware acceleration"))
+                .collect();
+            println!(
+                "ffmpeg_hwaccels: {}",
+                if accels.is_empty() {
+                    "none".to_string()
+                } else {
+                    accels.join(", ")
+                }
+            );
+        }
+    }
     for status in [
         ffmpeg("ffmpeg", runner).discover(),
         libreoffice("soffice", runner).discover(),
@@ -1613,7 +1642,7 @@ fn filter_csv_cmd(args: Vec<String>) -> ExitCode {
 
 fn print_help() {
     println!(
-        "OMNIFORM {VERSION}\n\nUSAGE:\n    omniform inspect <FILE>...\n    omniform convert <INPUT> <OUTPUT> [--force] [--compact]\n    omniform batch <FILE>... --to <EXT> [--outdir <DIR>] [--force]\n    omniform watch <DIR> --to <EXT> [--outdir <DIR>] [--once]\n    omniform presets\n    omniform dedupe <INPUT> <OUTPUT> [--force]\n    omniform copy <INPUT> <OUTPUT> [--backup]\n    omniform edit <image|media|pdf> ...\n    omniform archive <create|list|extract> ...\n    omniform duplicates <FILE_OR_DIR>...\n    omniform pdf <check|merge> ...\n    omniform media <extract-audio|probe> ...\n    omniform metadata <inspect|strip> ...\n    omniform plugin validate <MANIFEST_JSON>\n    omniform ai check <MODEL_ARTIFACT_PATH>\n    omniform bench\n    omniform hash <FILE>...\n    omniform graph <FROM> [<TO>]\n    omniform workflow <WORKFLOW_JSON>\n    omniform jobs [--dir <STATE_DIR>]\n    omniform doctor\n    omniform --version\n    omniform --help"
+        "OMNIFORM {VERSION}\n\nUSAGE:\n    omniform inspect <FILE>...\n    omniform convert <INPUT> <OUTPUT> [--force] [--compact] [--auto-rename]\n    omniform batch <FILE>... --to <EXT> [--outdir <DIR>] [--force]\n    omniform watch <DIR> --to <EXT> [--outdir <DIR>] [--once]\n    omniform presets\n    omniform dedupe <INPUT> <OUTPUT> [--force]\n    omniform copy <INPUT> <OUTPUT> [--backup]\n    omniform edit <image|media|pdf> ...\n    omniform archive <create|list|extract> ...\n    omniform duplicates <FILE_OR_DIR>...\n    omniform pdf <check|merge|compress|encrypt|decrypt> ...\n    omniform media <extract-audio|probe> ...\n    omniform metadata <inspect|strip> ...\n    omniform font <FONT_FILE>\n    omniform filter-csv <INPUT.csv> <OUTPUT.csv> <NEEDLE>\n    omniform plugin validate <MANIFEST_JSON>\n    omniform ai check <MODEL_ARTIFACT_PATH>\n    omniform bench\n    omniform hash <FILE>...\n    omniform graph <FROM> [<TO>]\n    omniform workflow <WORKFLOW_JSON>\n    omniform jobs [retry <ID>|clear] [--dir <STATE_DIR>]\n    omniform doctor\n    omniform --version\n    omniform --help"
     );
 }
 
