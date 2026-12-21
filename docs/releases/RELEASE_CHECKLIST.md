@@ -17,12 +17,23 @@ blocked until every required control below is satisfied.
 - [ ] Verify upgrade, uninstall, file association, and CLI launch behaviour.
 - [ ] Verify GUI launch behaviour for every installer; `omniform-desktop` must
       be present in the installed payload and be the desktop-entry target.
-- [x] Sign artifacts with the protected release key in tag/manual release jobs.
-- [x] Verify detached signatures before artifact upload.
+- [ ] Sign artifacts with the protected release key in tag/manual release jobs.
+- [ ] Verify detached signatures before artifact upload, with one signature required per artifact.
 - [ ] Attach manifest, checksums, signatures, SBOM, and release notes.
 - [ ] Confirm licensing notices and third-party attributions are included.
 - [x] Confirm no installer is published unless all required checks pass (`publish` needs every target package job).
 
-The release workflow now has a gated publish job, but a release still requires
-the protected signing secrets and a real tag/manual execution before it is
-evidence-backed.
+The release workflow is fail-closed. A real tag/manual execution is still
+required to obtain external evidence because signing secrets, native runners,
+and package-manager installation are not available in a normal development
+checkout.
+
+The unchecked items above are evidence gates, not missing workflow logic: the
+workflow now contains the build, payload, lifecycle, signing, SBOM, and publish
+checks, but they cannot be truthfully marked complete until a real release run
+produces the artifacts and passes on the target hosts.
+
+Each package job now emits `build-manifest.json`, validates every listed digest,
+requires a detached signature for every non-metadata artifact, and runs its
+platform-specific payload and install lifecycle checks. The SBOM job emits and
+validates `omniform.cdx.json` from locked Cargo metadata.

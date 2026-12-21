@@ -10,16 +10,33 @@ report() {
   if [ "$JSON" = yes ]; then printf '{"platform":"macos","supported":%s,"architecture":"%s","os_version":"%s","service_path":"%s","service_present":%s,"mutation":"explicit install/uninstall only"}\n' "$SUPPORTED" "$arch" "$version" "$SERVICE_DIR" "$present"
   else printf 'platform=macos\nsupported=%s\narchitecture=%s\nos_version=%s\nservice_path=%s\nservice_present=%s\nmutation=explicit install/uninstall only\n' "$SUPPORTED" "$arch" "$version" "$SERVICE_DIR" "$present"; fi
 }
-valid_service_path() { [ "$SERVICE_DIR" = "${HOME:-}/Library/Services/OMNIFORM.workflow" ] || [ -n "${OMNIFORM_MACOS_SERVICE_DIR:-}" ]; }
+valid_service_path() {
+  case "$SERVICE_DIR" in
+    */Library/Services/OMNIFORM.workflow) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 resolve_app() {
   [ -n "$APP_PATH" ] || { printf '%s\n' 'install requires --app-path.' >&2; exit 64; }
   [ -f "$APP_PATH" ] && [ -x "$APP_PATH" ] && { printf '%s' "$APP_PATH"; return; }
   [ -d "$APP_PATH" ] && [ -x "$APP_PATH/Contents/MacOS/omniform" ] && { printf '%s' "$APP_PATH/Contents/MacOS/omniform"; return; }
   printf 'app path must be an executable or an app containing Contents/MacOS/omniform: %s\n' "$APP_PATH" >&2; exit 66
 }
-write_file() { target=$1; [ ! -e "$target" ] || [ "$FORCE" = yes ] || { printf 'refusing to overwrite: %s (use --force)\n' "$target" >&2; exit 1; }; tmp=${target}.tmp.$$; printf '%s\n' "$2" > "$tmp"; chmod 0644 "$tmp"; mv -f "$tmp" "$target"; }
+write_file() {
+  target=$1
+  if [ -e "$target" ] && [ "$FORCE" != yes ] && ! grep -q 'X-OMNIFORM-Managed=true\|X-OMNIFORM-Managed' "$target"; then
+    printf 'refusing to overwrite unmanaged file: %s (use --force)\n' "$target" >&2
+    exit 1
+  fi
+  tmp=${target}.tmp.$$; printf '%s\n' "$2" > "$tmp"; chmod 0644 "$tmp"; mv -f "$tmp" "$target"
+}
+managed_service() {
+  [ -f "$SERVICE_DIR/Contents/Resources/omniform-run.sh" ] && grep -q 'X-OMNIFORM-Managed=true' "$SERVICE_DIR/Contents/Resources/omniform-run.sh"
+}
+shell_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\"'\\\"'/g")"; }
 install() {
   command_path=$(resolve_app)
+  quoted_command=$(shell_quote "$command_path")
   valid_service_path || { printf '%s\n' 'refusing an unsafe service path' >&2; exit 64; }
   if [ "$DRY_RUN" = yes ]; then printf 'mode=dry-run\noperation=install\napp=%s\nwould_write=%s\n' "$command_path" "$SERVICE_DIR"; return; fi
   mkdir -p "$SERVICE_DIR/Contents/Resources"
@@ -30,18 +47,24 @@ install() {
 <key>CFBundleName</key><string>OMNIFORM Quick Action</string>
 <key>CFBundlePackageType</key><string>WWRK</string>
 <key>CFBundleVersion</key><string>1</string>
+<key>X-OMNIFORM-Managed</key><true/>
 </dict></plist>"
   write_file "$SERVICE_DIR/Contents/Resources/omniform-run.sh" "#!/bin/sh
-exec \"$command_path\" \"$@\""
+# X-OMNIFORM-Managed=true
+exec $quoted_command \"$@\""
   chmod 0755 "$SERVICE_DIR/Contents/Resources/omniform-run.sh"
   write_file "$SERVICE_DIR/Contents/document.wflow" "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
-<workflow><action>com.omniform.quick-action</action><script>Resources/omniform-run.sh</script></workflow>"
+<workflow><key>X-OMNIFORM-Managed</key><true/><action>com.omniform.quick-action</action><script>Resources/omniform-run.sh</script></workflow>"
   /System/Library/CoreServices/pbs -update 2>/dev/null || true
   printf 'installed=true\nservice=%s\n' "$SERVICE_DIR"
 }
 uninstall() {
   valid_service_path || { printf '%s\n' 'refusing an unsafe service path' >&2; exit 64; }
   if [ "$DRY_RUN" = yes ]; then printf 'mode=dry-run\noperation=uninstall\nwould_remove=%s\n' "$SERVICE_DIR"; return; fi
+  if [ -e "$SERVICE_DIR" ] && [ "$FORCE" != yes ] && ! managed_service; then
+    printf 'refusing to remove an unmanaged Quick Action: %s (use --force)\n' "$SERVICE_DIR" >&2
+    exit 1
+  fi
   [ ! -e "$SERVICE_DIR" ] || rm -rf -- "$SERVICE_DIR"
   /System/Library/CoreServices/pbs -update 2>/dev/null || true
   printf 'uninstalled=true\nservice=%s\n' "$SERVICE_DIR"

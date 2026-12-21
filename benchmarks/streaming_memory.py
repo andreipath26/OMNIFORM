@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -34,7 +33,7 @@ def run(binary: Path, size_mib: int, max_rss_kib: int | None) -> int:
                 written += len(block)
 
         command = [str(binary), "convert", str(source), str(output)]
-        wrapper = shutil.which("/usr/bin/time") if os.name != "nt" else None
+        wrapper = "/usr/bin/time" if os.name != "nt" and Path("/usr/bin/time").is_file() else None
         if wrapper:
             command = [wrapper, "-v", *command]
         result = subprocess.run(command, capture_output=True, text=True, check=False)

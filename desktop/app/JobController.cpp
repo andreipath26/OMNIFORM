@@ -8,12 +8,17 @@
 #include <QSaveFile>
 #include <QSet>
 #include <QSettings>
+#include <QRegularExpression>
 #include <utility>
 
 JobController::JobController(QString coreExecutable, QObject *parent)
     : QObject(parent), m_coreExecutable(std::move(coreExecutable)) {
     QSettings settings(QStringLiteral("OMNIFORM"), QStringLiteral("Desktop"));
     m_history = settings.value(QStringLiteral("jobHistory")).toStringList();
+    m_autoRename = settings.value(QStringLiteral("autoRename"), true).toBool();
+    m_privacyMode = settings.value(QStringLiteral("privacyMode"), true).toBool();
+    m_trayEnabled = settings.value(QStringLiteral("trayEnabled"), true).toBool();
+    m_darkTheme = settings.value(QStringLiteral("darkTheme"), false).toBool();
 }
 
 void JobController::persistHistory() const {
@@ -125,6 +130,12 @@ void JobController::runConvert(const QString &url, const QString &targetExt) {
     m_lastWasConvert = true;
     m_lastUrls = {url};
     m_lastTargetExt = targetExt;
+    m_history.prepend(QStringLiteral("Convert: ") + inputPath + QStringLiteral(" → ") + outputPath);
+    if (m_history.size() > 20) {
+        m_history.removeLast();
+    }
+    persistHistory();
+    emit historyChanged();
 
     QStringList args;
     args << QStringLiteral("convert") << inputPath << outputPath;
@@ -357,7 +368,36 @@ void JobController::setProviderStatus(const QString &status) {
 void JobController::setAutoRename(bool enabled) {
     if (m_autoRename != enabled) {
         m_autoRename = enabled;
+        QSettings settings(QStringLiteral("OMNIFORM"), QStringLiteral("Desktop"));
+        settings.setValue(QStringLiteral("autoRename"), enabled);
         emit autoRenameChanged();
+    }
+}
+
+void JobController::setPrivacyMode(bool enabled) {
+    if (m_privacyMode != enabled) {
+        m_privacyMode = enabled;
+        QSettings settings(QStringLiteral("OMNIFORM"), QStringLiteral("Desktop"));
+        settings.setValue(QStringLiteral("privacyMode"), enabled);
+        emit privacyModeChanged();
+    }
+}
+
+void JobController::setTrayEnabled(bool enabled) {
+    if (m_trayEnabled != enabled) {
+        m_trayEnabled = enabled;
+        QSettings settings(QStringLiteral("OMNIFORM"), QStringLiteral("Desktop"));
+        settings.setValue(QStringLiteral("trayEnabled"), enabled);
+        emit trayEnabledChanged();
+    }
+}
+
+void JobController::setDarkTheme(bool enabled) {
+    if (m_darkTheme != enabled) {
+        m_darkTheme = enabled;
+        QSettings settings(QStringLiteral("OMNIFORM"), QStringLiteral("Desktop"));
+        settings.setValue(QStringLiteral("darkTheme"), enabled);
+        emit darkThemeChanged();
     }
 }
 
@@ -402,6 +442,27 @@ QString JobController::previewFile(const QString &urlOrPath) const {
         return QString();
     }
     return QString::fromUtf8(probe.readAllStandardOutput()).trimmed();
+}
+
+QString JobController::previewKind(const QString &urlOrPath) const {
+    const QString summary = previewFile(urlOrPath);
+    for (const QString &line : summary.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+        if (line.startsWith(QStringLiteral("kind:"))) {
+            return line.mid(QStringLiteral("kind:").size()).trimmed();
+        }
+        if (line.startsWith(QStringLiteral("type:"))) {
+            return line.mid(QStringLiteral("type:").size()).trimmed();
+        }
+    }
+    return QStringLiteral("unknown");
+}
+
+int JobController::previewPageCount(const QString &urlOrPath) const {
+    const QString summary = previewFile(urlOrPath);
+    QRegularExpression pages(QStringLiteral("(?:pages?|page_count)\\s*[:=]\\s*(\\d+)"),
+                             QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch match = pages.match(summary);
+    return match.hasMatch() ? qMax(1, match.captured(1).toInt()) : 1;
 }
 
 QString JobController::persistentJobsSummary() const {

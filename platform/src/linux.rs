@@ -1,8 +1,4 @@
-//! Read-only Linux desktop capability detection.
-//!
-//! This module deliberately does not install extensions or start services.
-//! Installation is owned by `integrations/linux/omniform-linux-integration.sh`
-//! and requires its explicit `--install` mode.
+//! Linux desktop capability detection and managed per-user registrations.
 
 use super::capabilities::{Capability, CapabilityEntry, CapabilityStatus, PlatformCapabilities};
 use super::integration::{IntegrationError, IntegrationOptions, IntegrationReport};
@@ -152,6 +148,14 @@ fn write_managed(
     Ok(())
 }
 
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+fn desktop_quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 fn roots(options: &IntegrationOptions) -> (PathBuf, PathBuf) {
     if let Some(root) = &options.root {
         return (root.join("config"), root.join("data"));
@@ -170,11 +174,14 @@ fn roots(options: &IntegrationOptions) -> (PathBuf, PathBuf) {
 pub fn install(options: &IntegrationOptions) -> Result<IntegrationReport, IntegrationError> {
     let (config, data) = roots(options);
     let exe = options.executable.to_string_lossy();
+    let shell_exe = shell_quote(&exe);
+    let desktop_exe = desktop_quote(&exe);
     let files = vec![
-        (data.join("nautilus/scripts/omniform"), format!("#!/bin/sh\n# X-OMNIFORM-Managed=true\nexec \"{}\" \"$@\"\n", exe), true),
-        (data.join("kservices6/omniform.desktop"), format!("[Desktop Entry]\nType=Service\nX-OMNIFORM-Managed=true\nName=Process with OMNIFORM\nServiceTypes=KonqPopupMenu/Plugin\nMimeType=all/all;\nActions=omniform;\n\n[Desktop Action omniform]\nName=Process with OMNIFORM\nExec=\"{}\" %F\n", exe), false),
-        (config.join("Thunar/uca.xml"), format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- X-OMNIFORM-Managed=true -->\n<actions><action><icon>system-run</icon><name>Process with OMNIFORM</name><command>\"{}\" %F</command><patterns>*</patterns><directories/></action></actions>\n", exe), false),
-        (config.join("autostart/omniform-background.desktop"), format!("[Desktop Entry]\nType=Application\nX-OMNIFORM-Managed=true\nName=OMNIFORM background service\nExec=\"{}\" --background\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n", exe), false),
+        (data.join("nautilus/scripts/omniform"), format!("#!/bin/sh\n# X-OMNIFORM-Managed=true\nexec {} \"$@\"\n", shell_exe), true),
+        (data.join("kservices5/omniform.desktop"), format!("[Desktop Entry]\nType=Service\nX-OMNIFORM-Managed=true\nName=Process with OMNIFORM\nServiceTypes=KonqPopupMenu/Plugin\nMimeType=all/all;\nActions=omniform;\n\n[Desktop Action omniform]\nName=Process with OMNIFORM\nExec={} %F\n", desktop_exe), false),
+        (data.join("kservices6/omniform.desktop"), format!("[Desktop Entry]\nType=Service\nX-OMNIFORM-Managed=true\nName=Process with OMNIFORM\nServiceTypes=KonqPopupMenu/Plugin\nMimeType=all/all;\nActions=omniform;\n\n[Desktop Action omniform]\nName=Process with OMNIFORM\nExec={} %F\n", desktop_exe), false),
+        (config.join("Thunar/uca.xml"), format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- X-OMNIFORM-Managed=true -->\n<actions><action><icon>system-run</icon><name>Process with OMNIFORM</name><command>{} %F</command><patterns>*</patterns><directories/></action></actions>\n", desktop_exe), false),
+        (config.join("autostart/omniform-background.desktop"), format!("[Desktop Entry]\nType=Application\nX-OMNIFORM-Managed=true\nName=OMNIFORM background service\nExec={} --background\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n", desktop_exe), false),
     ];
     let mut changed = Vec::new();
     for (path, content, executable) in files {
@@ -193,6 +200,7 @@ pub fn uninstall(options: &IntegrationOptions) -> Result<IntegrationReport, Inte
     let (config, data) = roots(options);
     let paths = [
         data.join("nautilus/scripts/omniform"),
+        data.join("kservices5/omniform.desktop"),
         data.join("kservices6/omniform.desktop"),
         config.join("Thunar/uca.xml"),
         config.join("autostart/omniform-background.desktop"),
@@ -296,10 +304,10 @@ mod tests {
         let mut options = IntegrationOptions::new(&exe);
         options.root = Some(root.join("home"));
         let report = super::install(&options).unwrap();
-        assert_eq!(report.changed.len(), 4);
+        assert_eq!(report.changed.len(), 5);
         assert!(report.changed.iter().all(|path| path.exists()));
         let removed = super::uninstall(&options).unwrap();
-        assert_eq!(removed.changed.len(), 4);
+        assert_eq!(removed.changed.len(), 5);
         assert!(removed.changed.iter().all(|path| !path.exists()));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -340,7 +348,7 @@ mod tests {
         let options = IntegrationOptions::new(&exe);
         let installed = super::install(&options).unwrap();
         assert!(installed.native);
-        assert_eq!(installed.changed.len(), 4);
+        assert_eq!(installed.changed.len(), 5);
         let removed = super::uninstall(&options).unwrap();
         assert_eq!(removed.changed.len(), 4);
         std::env::remove_var("XDG_CONFIG_HOME");

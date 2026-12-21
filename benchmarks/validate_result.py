@@ -16,8 +16,15 @@ def validate(path: Path, max_wall_ms: float | None = None, max_rss_kib: int | No
     missing = REQUIRED - result.keys()
     if missing:
         raise ValueError(f"missing benchmark fields: {sorted(missing)}")
-    if result["schema_version"] != 2:
+    if result["schema_version"] not in (2, 3):
         raise ValueError("unsupported benchmark schema")
+    if result["schema_version"] >= 3:
+        samples = result.get("samples")
+        if not isinstance(samples, list) or not samples:
+            raise ValueError("schema 3 benchmarks require samples")
+        for sample in samples:
+            if not isinstance(sample, dict) or not isinstance(sample.get("wall_ms"), (int, float)):
+                raise ValueError("benchmark samples require wall_ms")
     if not isinstance(result["host"], dict) or not result["host"].get("platform"):
         raise ValueError("host platform is required")
     if not isinstance(result["command"], list) or not result["command"]:

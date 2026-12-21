@@ -19,6 +19,67 @@ pub struct RuntimeStatus {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeKind {
+    OnnxRuntime,
+    LlamaCpp,
+    WhisperCpp,
+}
+
+pub trait RuntimeAdapter {
+    fn kind(&self) -> RuntimeKind;
+    fn status(&self) -> RuntimeStatus;
+    fn execute(&self, args: &[String], timeout: Duration) -> Result<String, LocalAiError>;
+}
+
+#[derive(Debug, Clone)]
+pub struct BinaryRuntimeAdapter {
+    pub kind: RuntimeKind,
+    pub binary: PathBuf,
+}
+
+impl BinaryRuntimeAdapter {
+    pub fn from_env(kind: RuntimeKind) -> Result<Self, LocalAiError> {
+        let candidates = match kind {
+            RuntimeKind::OnnxRuntime => onnx_candidates(),
+            RuntimeKind::LlamaCpp => llama_candidates(),
+            RuntimeKind::WhisperCpp => whisper_candidates(),
+        };
+        let found = locate_runtime(&candidates).map_err(LocalAiError::RuntimeUnavailable)?;
+        Ok(Self {
+            kind,
+            binary: found.path,
+        })
+    }
+}
+
+impl RuntimeAdapter for BinaryRuntimeAdapter {
+    fn kind(&self) -> RuntimeKind {
+        self.kind
+    }
+    fn status(&self) -> RuntimeStatus {
+        let id = match self.kind {
+            RuntimeKind::OnnxRuntime => "onnxruntime",
+            RuntimeKind::LlamaCpp => "llama.cpp",
+            RuntimeKind::WhisperCpp => "whisper.cpp",
+        };
+        RuntimeStatus {
+            runtime_id: id,
+            available: true,
+            detail: format!("configured executable {}", self.binary.display()),
+        }
+    }
+    fn execute(&self, args: &[String], timeout: Duration) -> Result<String, LocalAiError> {
+        let binary = RuntimeBinary {
+            name: self.binary.display().to_string(),
+            path: self.binary.clone(),
+            detail: String::new(),
+        };
+        let output = execute(&binary, args, timeout)?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RuntimeBinary {
     name: String,
@@ -30,9 +91,12 @@ pub fn probe_runtime(format: ModelFormat) -> RuntimeStatus {
     match format {
         ModelFormat::Onnx => probe_binary("onnxruntime", &onnx_candidates()),
         ModelFormat::Gguf => probe_binary("llama.cpp", &llama_candidates()),
-        ModelFormat::SafeTensors | ModelFormat::Other => {
-            probe_binary("whisper.cpp", &whisper_candidates())
-        }
+        ModelFormat::SafeTensors => probe_binary("whisper.cpp", &whisper_candidates()),
+        ModelFormat::Other => RuntimeStatus {
+            runtime_id: "unsupported",
+            available: false,
+            detail: "no runtime adapter is defined for this model format".into(),
+        },
     }
 }
 
@@ -366,6 +430,36 @@ mod tests {
         );
         assert!(extract_json_object("log {\"unterminated\": true").is_none());
         assert!(extract_json_object("no object here").is_none());
+    }
+
+    #[test]
+    fn runtime_kind_is_explicit_and_unknown_formats_fail_closed() {
+        assert_eq!(probe_runtime(ModelFormat::Other).runtime_id, "unsupported");
+        assert!(!probe_runtime(ModelFormat::Other).available);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn binary_adapter_executes_without_a_shell_and_returns_bounded_stdout() {
+        use std::os::unix::fs::PermissionsExt;
+        let path =
+            std::env::temp_dir().join(format!("omniform-runtime-adapter-{}", std::process::id()));
+        std::fs::write(&path, "#!/bin/sh\nprintf '%s' adapter-ok\n").unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let adapter = BinaryRuntimeAdapter {
+            kind: RuntimeKind::LlamaCpp,
+            binary: path.clone(),
+        };
+        assert_eq!(
+            adapter
+                .execute(&["--safe".into()], Duration::from_secs(2))
+                .unwrap(),
+            "adapter-ok"
+        );
+        assert_eq!(adapter.status().runtime_id, "llama.cpp");
+        let _ = std::fs::remove_file(path);
     }
 
     #[cfg(unix)]

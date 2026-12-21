@@ -471,6 +471,7 @@ pub struct UndoStack<T> {
     past: Vec<T>,
     present: T,
     future: Vec<T>,
+    limit: usize,
 }
 
 /// A bounded, provider-neutral image editing session.  Providers consume the
@@ -600,6 +601,11 @@ impl MediaTimeline {
         self.playhead = seconds;
         Ok(())
     }
+
+    pub fn set_waveform(&mut self, waveform: Waveform) -> Result<(), EditorError> {
+        self.waveform = Some(waveform);
+        Ok(())
+    }
     pub fn add_clip(&mut self, clip: MediaClip) -> Result<(), EditorError> {
         if !clip.start.is_finite()
             || !clip.end.is_finite()
@@ -633,6 +639,23 @@ impl MediaTimeline {
         clip.start = start;
         clip.end = end;
         Ok(())
+    }
+
+    /// Trim the clip containing the current playhead, preserving the portion
+    /// before the playhead. Rendering remains delegated to a provider.
+    pub fn trim_at_playhead(&mut self, id: &str) -> Result<(), EditorError> {
+        let playhead = self.playhead;
+        let clip = self
+            .clips
+            .iter()
+            .find(|clip| clip.id == id)
+            .ok_or_else(|| EditorError::InvalidInput("clip not found".into()))?;
+        if playhead <= clip.start || playhead >= clip.end {
+            return Err(EditorError::InvalidInput(
+                "playhead must be inside clip to trim".into(),
+            ));
+        }
+        self.trim_clip(id, clip.start, playhead)
     }
 
     /// Append a source clip to the timeline, rejecting overlaps and invalid
@@ -871,10 +894,18 @@ impl WorkflowDag {
 
 impl<T: Clone> UndoStack<T> {
     pub fn new(initial: T) -> Self {
+        Self::with_limit(initial, 100)
+    }
+
+    /// Create an undo stack with an explicit memory bound. Older history
+    /// entries are evicted first while the current state remains available.
+    pub fn with_limit(initial: T, limit: usize) -> Self {
+        assert!(limit > 0, "undo stack limit must be positive");
         Self {
             past: Vec::new(),
             present: initial,
             future: Vec::new(),
+            limit,
         }
     }
 
@@ -884,8 +915,15 @@ impl<T: Clone> UndoStack<T> {
 
     pub fn push(&mut self, next: T) {
         self.past.push(self.present.clone());
+        if self.past.len() > self.limit {
+            self.past.remove(0);
+        }
         self.present = next;
         self.future.clear();
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
     }
 
     pub fn undo(&mut self) -> Option<&T> {
@@ -930,5 +968,33 @@ mod tests {
         stack.push("v3");
         assert!(!stack.can_redo());
         assert_eq!(*stack.current(), "v3");
+    }
+
+    #[test]
+    fn undo_stack_evicts_oldest_states_at_limit() {
+        let mut stack = UndoStack::with_limit(0, 2);
+        stack.push(1);
+        stack.push(2);
+        stack.push(3);
+        assert_eq!(stack.limit(), 2);
+        assert_eq!(*stack.undo().unwrap(), 2);
+        assert_eq!(*stack.undo().unwrap(), 1);
+        assert!(stack.undo().is_none());
+    }
+
+    #[test]
+    fn media_timeline_trims_at_playhead() {
+        let mut timeline = MediaTimeline::new(30.0).unwrap();
+        timeline
+            .add_clip(MediaClip {
+                id: "clip".into(),
+                start: 0.0,
+                end: 20.0,
+                source: PathBuf::from("input.wav"),
+            })
+            .unwrap();
+        timeline.set_playhead(8.0).unwrap();
+        timeline.trim_at_playhead("clip").unwrap();
+        assert_eq!(timeline.clips[0].end, 8.0);
     }
 }

@@ -3,7 +3,6 @@
 #include <QQmlContext>
 #include <QProcess>
 #include <QStandardPaths>
-#include <QStandardPaths>
 #include <QUrl>
 
 #include "JobController.h"

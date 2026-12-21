@@ -13,11 +13,19 @@ ApplicationWindow {
     visible: true
  title: "OMNIFORM"
  color: shell.darkTheme ? "#111827" : "#f8fafc"
+ palette.window: shell.darkTheme ? "#111827" : "#f8fafc"
+ palette.windowText: shell.darkTheme ? "#f8fafc" : "#111827"
+ palette.base: shell.darkTheme ? "#1f2937" : "#ffffff"
+ palette.text: shell.darkTheme ? "#f8fafc" : "#111827"
+ palette.button: shell.darkTheme ? "#243447" : "#e5e7eb"
+ palette.buttonText: shell.darkTheme ? "#f8fafc" : "#111827"
+ palette.highlight: shell.darkTheme ? "#2563eb" : "#3b82f6"
+ palette.highlightedText: "#ffffff"
     property string activeView: "Dashboard"
     property string notice: "All operations run locally."
-    property bool darkTheme: false
-    property bool trayEnabled: true
-    property bool privacyMode: true
+    property bool darkTheme: jobController.darkTheme
+    property bool trayEnabled: jobController.trayEnabled
+    property bool privacyMode: jobController.privacyMode
     property real dpiScale: Screen.devicePixelRatio
     property var cropRect: ({x: 0, y: 0, width: 100, height: 100})
     property var redactionRects: []
@@ -45,6 +53,12 @@ ApplicationWindow {
     function setMetadata(key, value) { var next = Object.assign({}, metadata)
  next[key] = value
  metadata = next }
+    function rebuildWorkflowEdges() {
+        var next = []
+        for (var i = 1; i < workflowNodes.length; ++i)
+            next.push(workflowNodes[i - 1] + " → " + workflowNodes[i])
+        workflowEdges = next
+    }
     function runEditorOperation(operation) {
         if (!inputPath.trim()) { notice = "Choose an input path before editing"
  return }
@@ -63,7 +77,7 @@ ApplicationWindow {
         Label { text: "DPI %1×".arg(shell.dpiScale.toFixed(2))
  opacity: .6 }
  Button { text: shell.darkTheme ? "Light" : "Dark"
- onClicked: shell.darkTheme = !shell.darkTheme }
+ onClicked: jobController.darkTheme = !jobController.darkTheme }
  Button { text: "Refresh"
  onClicked: jobController.refreshProviders() }
     } }
@@ -87,7 +101,7 @@ ApplicationWindow {
             Item { Layout.fillHeight: true }
  CheckBox { text: "System tray"
  checked: shell.trayEnabled
- onToggled: shell.trayEnabled = checked }
+ onToggled: jobController.trayEnabled = checked }
             Label { text: shell.privacyMode ? "● PRIVATE / LOCAL" : "○ privacy mode off"
  color: shell.privacyMode ? "#20B981" : "#d97706"
  font.bold: true
@@ -156,7 +170,7 @@ ApplicationWindow {
  Layout.preferredWidth: 310
  placeholderText: "Input file path"
  text: shell.inputPath
- onEditingFinished: shell.inputPath = text }
+ onEditingFinished: { shell.inputPath = text; shell.documentPage = 1; shell.documentPages = jobController.previewPageCount(text) } }
  ComboBox { model: ["Image", "Media", "Metadata"]
  currentIndex: ["Image", "Media", "Metadata"].indexOf(editor.editorMode)
  onActivated: editor.editorMode = currentText } }
@@ -176,6 +190,24 @@ ApplicationWindow {
  Layout.fillHeight: true
  color: "#18212b"
  border.color: "#4a90e2"
+ MouseArea { anchors.fill: parent
+  enabled: shell.inputPath.length > 0
+  onPressed: function(mouse) {
+   var x = Math.max(0, Math.min(100, mouse.x / width * 100))
+   var y = Math.max(0, Math.min(100, mouse.y / height * 100))
+   shell.saveImageState()
+   shell.cropRect = ({x: x, y: y, width: Math.min(25, 100 - x), height: Math.min(18, 100 - y)})
+  }
+  onPositionChanged: function(mouse) {
+   if (!(mouse.buttons & Qt.LeftButton)) return
+   var right = Math.max(0, Math.min(100, mouse.x / width * 100))
+   var bottom = Math.max(0, Math.min(100, mouse.y / height * 100))
+   var r = Object.assign({}, shell.cropRect)
+   r.width = Math.max(1, right - r.x)
+   r.height = Math.max(1, bottom - r.y)
+   shell.cropRect = r
+  }
+ }
  Rectangle { x: parent.width * shell.cropRect.x / 100
  y: parent.height * shell.cropRect.y / 100
  width: parent.width * shell.cropRect.width / 100
@@ -253,6 +285,13 @@ ApplicationWindow {
  x: index * (parent.width / 48)
  y: (100 - height) / 2
  color: "#55d6be" } } }
+ Timer { id: playbackTimer
+ interval: 100
+ repeat: true
+ onTriggered: {
+  shell.mediaPosition = Math.min(shell.mediaDuration, shell.mediaPosition + 0.1)
+  if (shell.mediaPosition >= shell.mediaDuration) stop()
+ } }
  Slider { objectName: "timelineScrubber"
  Layout.fillWidth: true
  from: 0
@@ -261,6 +300,8 @@ ApplicationWindow {
  onMoved: shell.mediaPosition = value }
  RowLayout { Label { text: "%1 / %2 seconds".arg(shell.mediaPosition.toFixed(1)).arg(shell.mediaDuration) }
  Item { Layout.fillWidth: true }
+ Button { text: playbackTimer.running ? "Pause" : "Play"
+ onClicked: playbackTimer.running ? playbackTimer.stop() : playbackTimer.start() }
  Button { text: "Trim at playhead"
  enabled: shell.inputPath.length > 0
  onClicked: shell.runEditorOperation("Trim") }
@@ -309,7 +350,7 @@ ApplicationWindow {
  TextField { Layout.preferredWidth: 310
  text: shell.inputPath
  placeholderText: "PDF or document path"
- onEditingFinished: shell.inputPath = text }
+ onEditingFinished: { shell.inputPath = text; shell.documentPage = 1; shell.documentPages = jobController.previewPageCount(text) } }
  Label { text: "Page %1 of %2".arg(shell.documentPage).arg(shell.documentPages)
  opacity: .7 } }
  RowLayout { Layout.fillWidth: true
@@ -327,7 +368,7 @@ ApplicationWindow {
  Layout.fillHeight: true
  ColumnLayout { anchors.fill: parent
  anchors.margins: 18
- Label { text: shell.inputPath.length ? jobController.previewFile(shell.inputPath) : "Enter a document path"
+ Label { text: shell.inputPath.length ? "%1\nKind: %2\nPages: %3".arg(jobController.previewFile(shell.inputPath)).arg(jobController.previewKind(shell.inputPath)).arg(shell.documentPages) : "Enter a document path"
  font.bold: true
  wrapMode: Text.WordWrap
  Layout.fillWidth: true }
@@ -393,7 +434,10 @@ ApplicationWindow {
  Label { text: "Graph actions"
  font.bold: true }
  Button { text: "Add transform"
- onClicked: shell.workflowNodes = shell.workflowNodes.concat(["Transform %1".arg(shell.workflowNodes.length)]) }
+ onClicked: { shell.workflowNodes = shell.workflowNodes.concat(["Transform %1".arg(shell.workflowNodes.length)]); shell.rebuildWorkflowEdges() } }
+ Button { text: "Remove last node"
+ enabled: shell.workflowNodes.length > 2
+ onClicked: { shell.workflowNodes = shell.workflowNodes.slice(0, -1); shell.rebuildWorkflowEdges() } }
  Button { text: "Validate DAG"
  onClicked: shell.notice = jobController.validateWorkflow(shell.workflowNodes) }
  Button { text: "Save version"
@@ -421,6 +465,11 @@ ApplicationWindow {
  onClicked: shell.notice = jobController.installPlugin(shell.pluginManifestPath) }
  Button { text: "Refresh"
  onClicked: shell.notice = jobController.pluginsSummary() } }
+ RowLayout { Layout.fillWidth: true
+ TextField { id: pluginIdField; Layout.fillWidth: true; placeholderText: "Installed plugin id to remove" }
+ Button { text: "Remove"
+ enabled: pluginIdField.text.length > 0
+ onClicked: shell.notice = jobController.removePlugin(pluginIdField.text) } }
  Frame { Layout.fillWidth: true
  Layout.fillHeight: true
  Label { anchors.centerIn: parent
@@ -435,7 +484,7 @@ ApplicationWindow {
  font.pixelSize: 25
  font.bold: true }
  Item { Layout.fillWidth: true }
- Button { text: "Clear history"
+ Button { objectName: "clearHistory"; text: "Clear history"
  onClicked: shell.notice = jobController.clearHistory() } }
  Label { text: "Completed and started operations are retained locally on this machine."
  opacity: .7 }
@@ -461,15 +510,18 @@ ApplicationWindow {
  font.bold: true }
  Label { text: "Preferences are local and immediately reflected in the shell."
  opacity: .7 }
- CheckBox { text: "Privacy mode (block unapproved network access)"
- checked: shell.privacyMode
- onToggled: shell.privacyMode = checked }
- CheckBox { text: "Show system tray icon"
- checked: shell.trayEnabled
- onToggled: shell.trayEnabled = checked }
+ CheckBox { objectName: "privacyMode"; text: "Privacy mode (block unapproved network access)"
+ checked: jobController.privacyMode
+ onToggled: jobController.privacyMode = checked }
+ CheckBox { objectName: "trayEnabled"; text: "Show system tray icon"
+ checked: jobController.trayEnabled
+ onToggled: jobController.trayEnabled = checked }
  CheckBox { text: "Dark theme"
  checked: shell.darkTheme
- onToggled: shell.darkTheme = checked }
+ onToggled: jobController.darkTheme = checked }
+ CheckBox { text: "Auto-rename generated outputs"
+ checked: jobController.autoRename
+ onToggled: jobController.autoRename = checked }
  Frame { Layout.fillWidth: true
  Layout.fillHeight: true
  ColumnLayout { anchors.fill: parent

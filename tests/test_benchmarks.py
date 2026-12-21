@@ -22,6 +22,7 @@ class BenchmarkResultTests(unittest.TestCase):
             "exit_code": 0,
             "wall_ms": 10.5,
             "max_rss_kib": 42,
+            "samples": [{"wall_ms": 10.5, "max_rss_kib": 42}],
         }
 
     def test_accepts_valid_result_and_thresholds(self):

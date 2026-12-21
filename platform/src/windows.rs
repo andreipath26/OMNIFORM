@@ -5,6 +5,10 @@ use super::integration::{IntegrationError, IntegrationOptions, IntegrationReport
 use std::path::PathBuf;
 use std::process::Command;
 
+const EXPLORER_KEY: &str = r"HKCU\Software\Classes\*\shell\OMNIFORM";
+const ASSOCIATION_KEY: &str = r"HKCU\Software\Classes\.omniform";
+const PROGID_KEY: &str = r"HKCU\Software\Classes\OMNIFORM.Job";
+
 const CAPABILITIES: &[CapabilityEntry] = &[
     CapabilityEntry {
         capability: Capability::FileManagerContextMenu,
@@ -60,6 +64,27 @@ fn run(command: &str, args: &[&str]) -> Result<(), IntegrationError> {
     }
 }
 
+fn exists(command: &str, args: &[&str]) -> bool {
+    Command::new(command)
+        .args(args)
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn registry_managed(key: &str) -> bool {
+    Command::new("reg")
+        .args(["query", key, "/v", "OmniformManaged"])
+        .output()
+        .map(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .to_ascii_lowercase()
+                    .contains("0x1")
+        })
+        .unwrap_or(false)
+}
+
 fn root(options: &IntegrationOptions) -> PathBuf {
     options.root.clone().unwrap_or_else(|| {
         std::env::var_os("APPDATA")
@@ -68,16 +93,70 @@ fn root(options: &IntegrationOptions) -> PathBuf {
     })
 }
 
-/// Installs a per-user Explorer verb and a Start-menu shortcut. `reg.exe` and
+/// Installs a per-user Explorer verb, `.omniform` job-file association and a
+/// Start-menu shortcut. `reg.exe` and
 /// the PowerShell ShellLink COM object are Windows-native system interfaces;
 /// no machine-wide registry key or elevation is used.
 pub fn install(options: &IntegrationOptions) -> Result<IntegrationReport, IntegrationError> {
     let exe = options.executable.to_string_lossy().replace('"', "\\\"");
     if options.root.is_none() {
-        let key = r"HKCU\Software\Classes\*\shell\OMNIFORM";
+        let key = EXPLORER_KEY;
+        for existing in [key, ASSOCIATION_KEY, PROGID_KEY] {
+            if exists("reg", &["query", existing]) && !registry_managed(existing) && !options.force
+            {
+                return Err(IntegrationError::UnsafePath(PathBuf::from(existing)));
+            }
+        }
         run(
             "reg",
             &["add", key, "/ve", "/d", "Process with OMNIFORM", "/f"],
+        )?;
+        for managed_key in [ASSOCIATION_KEY, PROGID_KEY] {
+            run(
+                "reg",
+                &[
+                    "add",
+                    managed_key,
+                    "/v",
+                    "OmniformManaged",
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    "1",
+                    "/f",
+                ],
+            )?;
+        }
+        run(
+            "reg",
+            &["add", ASSOCIATION_KEY, "/ve", "/d", "OMNIFORM.Job", "/f"],
+        )?;
+        run(
+            "reg",
+            &[
+                "add",
+                &format!(r"{ASSOCIATION_KEY}\OpenWithProgids"),
+                "/v",
+                "OMNIFORM.Job",
+                "/t",
+                "REG_NONE",
+                "/f",
+            ],
+        )?;
+        run(
+            "reg",
+            &["add", PROGID_KEY, "/ve", "/d", "OMNIFORM Job", "/f"],
+        )?;
+        run(
+            "reg",
+            &[
+                "add",
+                &format!(r"{PROGID_KEY}\shell\open\command"),
+                "/ve",
+                "/d",
+                &format!("\"{exe}\" \"%1\""),
+                "/f",
+            ],
         )?;
         run(
             "reg",
@@ -104,7 +183,7 @@ pub fn install(options: &IntegrationOptions) -> Result<IntegrationReport, Integr
                 "/f",
             ],
         )?;
-        let script = format!("$d=[Environment]::GetFolderPath('StartMenu');$p=Join-Path $d 'Programs\\OMNIFORM.lnk';$s=New-Object -ComObject WScript.Shell;$l=$s.CreateShortcut($p);$l.TargetPath=\"{exe}\";$l.WorkingDirectory=(Split-Path \"{exe}\");$l.Save()");
+        let script = format!("$d=[Environment]::GetFolderPath('StartMenu');$p=Join-Path $d 'Programs\\OMNIFORM.lnk';New-Item -ItemType Directory -Force -Path (Split-Path $p)|Out-Null;$s=New-Object -ComObject WScript.Shell;$l=$s.CreateShortcut($p);$l.TargetPath=\"{exe}\";$l.WorkingDirectory=(Split-Path \"{exe}\");$l.Save()");
         run(
             "powershell.exe",
             &[
@@ -122,11 +201,15 @@ pub fn install(options: &IntegrationOptions) -> Result<IntegrationReport, Integr
             native: true,
             changed: vec![
                 PathBuf::from(key),
+                PathBuf::from(ASSOCIATION_KEY),
+                PathBuf::from(PROGID_KEY),
                 PathBuf::from("Start Menu\\Programs\\OMNIFORM.lnk"),
             ],
         })
     } else {
         let marker = root(options).join("OMNIFORM-explorer-registration.txt");
+        let association = root(options).join("OMNIFORM-job-association.txt");
+        let shortcut = root(options).join("Start Menu/Programs/OMNIFORM.lnk");
         if marker.exists() && !options.force {
             let existing = std::fs::read_to_string(&marker).unwrap_or_default();
             if !existing.contains("managed=true") {
@@ -134,23 +217,36 @@ pub fn install(options: &IntegrationOptions) -> Result<IntegrationReport, Integr
             }
         }
         std::fs::create_dir_all(marker.parent().unwrap())?;
-        std::fs::write(&marker, format!("managed=true\nexecutable={exe}\ncontext_menu=Process with OMNIFORM\nshortcut=OMNIFORM.lnk\n"))?;
+        std::fs::write(
+            &marker,
+            format!("managed=true\nexecutable={exe}\ncontext_menu=Process with OMNIFORM\n"),
+        )?;
+        std::fs::write(
+            &association,
+            "managed=true\nextension=.omniform\nprogid=OMNIFORM.Job\n",
+        )?;
+        std::fs::create_dir_all(shortcut.parent().unwrap())?;
+        std::fs::write(&shortcut, format!("managed=true\ntarget={exe}\n"))?;
         Ok(IntegrationReport {
             platform: "windows",
             supported: true,
             native: false,
-            changed: vec![marker],
+            changed: vec![marker, association, shortcut],
         })
     }
 }
 
 pub fn uninstall(options: &IntegrationOptions) -> Result<IntegrationReport, IntegrationError> {
     if options.root.is_none() {
-        run(
-            "reg",
-            &["delete", r"HKCU\Software\Classes\*\shell\OMNIFORM", "/f"],
-        )?;
-        let script = "$p=Join-Path ([Environment]::GetFolderPath('StartMenu') ) 'Programs\\OMNIFORM.lnk'; if(Test-Path -LiteralPath $p){Remove-Item -LiteralPath $p -Force}";
+        for key in [EXPLORER_KEY, ASSOCIATION_KEY, PROGID_KEY] {
+            if exists("reg", &["query", key]) {
+                if !registry_managed(key) && !options.force {
+                    return Err(IntegrationError::UnsafePath(PathBuf::from(key)));
+                }
+                run("reg", &["delete", key, "/f"])?;
+            }
+        }
+        let script = "$p=Join-Path ([Environment]::GetFolderPath('StartMenu') ) 'Programs\\OMNIFORM.lnk'; if(Test-Path -LiteralPath $p){$s=New-Object -ComObject WScript.Shell;$l=$s.CreateShortcut($p);if($l.TargetPath -match '(?i)\\\\omniform(-desktop)?\\.exe$'){Remove-Item -LiteralPath $p -Force}}";
         run(
             "powershell.exe",
             &[
@@ -168,32 +264,46 @@ pub fn uninstall(options: &IntegrationOptions) -> Result<IntegrationReport, Inte
             native: true,
             changed: vec![
                 PathBuf::from(r"HKCU\Software\Classes\*\shell\OMNIFORM"),
+                PathBuf::from(ASSOCIATION_KEY),
+                PathBuf::from(PROGID_KEY),
                 PathBuf::from("Start Menu\\Programs\\OMNIFORM.lnk"),
             ],
         })
     } else {
         let marker = root(options).join("OMNIFORM-explorer-registration.txt");
-        if marker.exists() {
-            let managed = std::fs::read_to_string(&marker)
-                .unwrap_or_default()
-                .lines()
-                .any(|line| line == "managed=true");
-            if !managed && !options.force {
-                return Err(IntegrationError::UnsafePath(marker));
+        let association = root(options).join("OMNIFORM-job-association.txt");
+        let shortcut = root(options).join("Start Menu/Programs/OMNIFORM.lnk");
+        for path in [&marker, &association, &shortcut] {
+            if path.exists() {
+                let managed = std::fs::read_to_string(path)
+                    .unwrap_or_default()
+                    .lines()
+                    .any(|line| line == "managed=true");
+                if !managed && !options.force {
+                    return Err(IntegrationError::UnsafePath(path.to_path_buf()));
+                }
+                std::fs::remove_file(path)?;
             }
-            std::fs::remove_file(&marker)?;
         }
         Ok(IntegrationReport {
             platform: "windows",
             supported: true,
             native: false,
-            changed: vec![marker],
+            changed: vec![marker, association, shortcut],
         })
     }
 }
 
 pub fn notify(title: &str, body: &str) -> Result<(), IntegrationError> {
-    let script = format!("[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime];$xml=[Windows.Data.Xml.Dom.XmlDocument]::new();$xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>');$n=[Windows.UI.Notifications.ToastNotification]::new($xml);[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('OMNIFORM').Show($n)", title.replace('&', "&amp;"), body.replace('&', "&amp;"));
+    let xml_escape = |value: &str| {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    };
+    let script = format!("[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime];$xml=[Windows.Data.Xml.Dom.XmlDocument]::new();$xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>');$n=[Windows.UI.Notifications.ToastNotification]::new($xml);[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('OMNIFORM').Show($n)", xml_escape(title), xml_escape(body));
     run(
         "powershell.exe",
         &[
@@ -232,12 +342,12 @@ mod tests {
     fn simulated_install_round_trip_is_user_scoped() {
         let (root, options) = fixture();
         let installed = install(&options).unwrap();
-        assert_eq!(installed.changed.len(), 1);
+        assert_eq!(installed.changed.len(), 3);
         assert!(!installed.native);
         assert!(installed.changed[0].exists());
         let removed = uninstall(&options).unwrap();
-        assert_eq!(removed.changed.len(), 1);
-        assert!(!removed.changed[0].exists());
+        assert_eq!(removed.changed.len(), 3);
+        assert!(removed.changed.iter().all(|path| !path.exists()));
         std::fs::remove_dir_all(root).unwrap();
     }
 

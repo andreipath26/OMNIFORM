@@ -14,6 +14,9 @@ class JobController : public QObject {
     Q_PROPERTY(QString providerStatus READ providerStatus NOTIFY providerStatusChanged)
     Q_PROPERTY(QStringList history READ history NOTIFY historyChanged)
     Q_PROPERTY(bool autoRename READ autoRename WRITE setAutoRename NOTIFY autoRenameChanged)
+    Q_PROPERTY(bool privacyMode READ privacyMode WRITE setPrivacyMode NOTIFY privacyModeChanged)
+    Q_PROPERTY(bool trayEnabled READ trayEnabled WRITE setTrayEnabled NOTIFY trayEnabledChanged)
+    Q_PROPERTY(bool darkTheme READ darkTheme WRITE setDarkTheme NOTIFY darkThemeChanged)
     Q_PROPERTY(QString doctorSummary READ doctorSummary NOTIFY doctorSummaryChanged)
 
 public:
@@ -27,12 +30,20 @@ public:
     QStringList history() const { return m_history; }
     bool autoRename() const { return m_autoRename; }
     void setAutoRename(bool enabled);
+    bool privacyMode() const { return m_privacyMode; }
+    void setPrivacyMode(bool enabled);
+    bool trayEnabled() const { return m_trayEnabled; }
+    void setTrayEnabled(bool enabled);
+    bool darkTheme() const { return m_darkTheme; }
+    void setDarkTheme(bool enabled);
     QString doctorSummary() const { return m_doctorSummary; }
 
     Q_INVOKABLE bool operationSupported(const QString &operation) const;
     Q_INVOKABLE QString operationProvider(const QString &operation) const;
     Q_INVOKABLE QStringList availableTargets(const QString &urlOrPath) const;
     Q_INVOKABLE QString previewFile(const QString &urlOrPath) const;
+    Q_INVOKABLE int previewPageCount(const QString &urlOrPath) const;
+    Q_INVOKABLE QString previewKind(const QString &urlOrPath) const;
     Q_INVOKABLE QString persistentJobsSummary() const;
     Q_INVOKABLE QString clearPersistentJobs();
     Q_INVOKABLE QString clearHistory();
@@ -60,6 +71,9 @@ signals:
     void providerStatusChanged();
     void historyChanged();
     void autoRenameChanged();
+    void privacyModeChanged();
+    void trayEnabledChanged();
+    void darkThemeChanged();
     void doctorSummaryChanged();
 
 private:
@@ -79,6 +93,9 @@ private:
     QString m_providerStatus = QStringLiteral("omniform-core (local)");
     QStringList m_history;
     bool m_autoRename = true;
+    bool m_privacyMode = true;
+    bool m_trayEnabled = true;
+    bool m_darkTheme = false;
     QString m_doctorSummary;
     bool m_lastWasConvert = false;
     QString m_lastOperation;

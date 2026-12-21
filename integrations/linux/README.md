@@ -23,6 +23,8 @@ directories and refuses to overwrite an existing registration unless
 ./omniform-linux-integration.sh --install --force
 ```
 
-The generated registrations are a KDE service menu, a Nautilus script, and a
-user autostart desktop entry. They invoke `OMNIFORM_EXECUTABLE` (default:
-`omniform`) and do not evaluate selected filenames through a shell.
+The generated registrations are Nautilus, KDE/Dolphin service menus for both
+`kservices5` and `kservices6`, an XFCE Thunar custom action, and a user
+autostart desktop entry. They invoke `OMNIFORM_EXECUTABLE` (default:
+`omniform`) using safe argument quoting and do not evaluate selected filenames
+through a shell. `--uninstall` removes only marked OMNIFORM registrations.

@@ -124,6 +124,15 @@ fn image_and_metadata_adapters_preserve_argument_boundaries() {
             "input.jpg"
         ]
     );
+    assert_eq!(
+        args(imagemagick_apply_profile("input.jpg", "sRGB.icc", "profiled.jpg").unwrap()),
+        vec!["input.jpg", "-profile", "sRGB.icc", "profiled.jpg"]
+    );
+    assert_eq!(
+        args(imagemagick_convert_colorspace("input.jpg", "gray.jpg", "Gray").unwrap()),
+        vec!["input.jpg", "-colorspace", "Gray", "gray.jpg"]
+    );
+    assert!(imagemagick_convert_colorspace("input.jpg", "gray.jpg", "bad space").is_err());
 }
 
 #[test]
@@ -177,6 +186,10 @@ fn pdf_document_archive_font_and_mesh_adapters_are_exported_contracts() {
         vec!["x", "-y", "-bd", "-oout", "input.7z"]
     );
     assert_eq!(
+        args(seven_zip_create(&["one.txt", "two.txt"], "bundle.7z").unwrap()),
+        vec!["a", "-bd", "-y", "bundle.7z", "one.txt", "two.txt"]
+    );
+    assert_eq!(
         args(unrar_extract("input.rar", "out").unwrap()),
         vec![
             "x",
@@ -205,6 +218,16 @@ fn pdf_document_archive_font_and_mesh_adapters_are_exported_contracts() {
             "ttLib.woff2",
             "decompress",
             "input.woff2",
+            "--output-dir",
+            "fonts"
+        ]
+    );
+    assert_eq!(
+        args(fonttools_woff2_compress("input.ttf", "fonts").unwrap()),
+        vec![
+            "ttLib.woff2",
+            "compress",
+            "input.ttf",
             "--output-dir",
             "fonts"
         ]

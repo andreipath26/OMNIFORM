@@ -63,3 +63,14 @@ The optional executable paths may be pinned with `OMNIFORM_ONNXRUNTIME`,
 the Rust crate for execution: `run_onnxruntime`, `run_whisper_cpp`, and
 `run_llama_cpp_plan`. The llama adapter extracts and validates an `ActionPlan`
 before it can be consumed by the application.
+
+Runtime adapters are capability-gated and shell-free. `BinaryRuntimeAdapter`
+exposes a common contract (`RuntimeKind`, status, bounded stdout, timeout, and
+non-zero exit handling) for integrations and tests. OMNIFORM does not bundle
+these runtimes or model files: ONNX execution requires `onnxruntime_perf_test`
+(or `OMNIFORM_ONNXRUNTIME`), GGUF plans require a compatible
+`llama-cli`/`llama-server`/`main`, and transcription requires
+`whisper-cli`/`whisper`. The adapter tests use a temporary executable only to
+verify process boundaries; they are not model-inference tests. Real inference
+evidence remains dependent on installing the vendor runtime and a compatible,
+user-owned artifact.

@@ -17,3 +17,10 @@ path = "fuzz_targets/fuzz_archive_and_inspect.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_text_transforms"
+path = "fuzz_targets/fuzz_text_transforms.rs"
+test = false
+doc = false
+bench = false

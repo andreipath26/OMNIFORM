@@ -12,6 +12,11 @@ pub mod schedules;
 pub mod service;
 pub mod watches;
 
+/// Version of the persisted workflow document format.  Version 1 was the
+/// original fixture format (inputs/config fields); version 2 is the canonical
+/// `Workflow` representation used by the executor.
+pub const WORKFLOW_SCHEMA_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkflowError {
     EmptyId(&'static str),
@@ -250,6 +255,133 @@ pub struct Workflow {
     pub steps: Vec<Step>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowDocument {
+    pub schema_version: u32,
+    pub description: Option<String>,
+    pub workflow: Workflow,
+}
+
+impl WorkflowDocument {
+    pub fn new(workflow: Workflow) -> Self {
+        Self {
+            schema_version: WORKFLOW_SCHEMA_VERSION,
+            description: None,
+            workflow,
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        let description = self
+            .description
+            .as_ref()
+            .map(|v| format!(",\"description\":\"{}\"", esc(v)))
+            .unwrap_or_default();
+        format!("{{\"schema_version\":{},\"id\":\"{}\",\"name\":\"{}\",\"version\":{},\"steps\":[{}]{} }}",
+            WORKFLOW_SCHEMA_VERSION, esc(&self.workflow.id), esc(&self.workflow.name),
+            self.workflow.version, self.workflow.steps_json(), description)
+    }
+
+    /// Reads both the canonical v2 document and the original v1 fixture shape.
+    /// v1 is migrated in memory: `inputs[0]` becomes `arguments.input`, and
+    /// `config` entries become step arguments. No legacy document is silently
+    /// executed without validation.
+    pub fn from_json(input: &str) -> Result<Self, WorkflowError> {
+        let object = parse_object(input)?;
+        let schema = object
+            .get("schema_version")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| {
+                if object
+                    .get("steps")
+                    .map(|v| v.contains("\"arguments\""))
+                    .unwrap_or(false)
+                {
+                    WORKFLOW_SCHEMA_VERSION
+                } else {
+                    1
+                }
+            });
+        if schema > WORKFLOW_SCHEMA_VERSION {
+            return Err(WorkflowError::InvalidJson(format!(
+                "workflow schema {schema} is newer than supported schema {WORKFLOW_SCHEMA_VERSION}"
+            )));
+        }
+        let description = object.get("description").map(|v| unquote(v)).transpose()?;
+        if schema >= WORKFLOW_SCHEMA_VERSION {
+            let workflow = Workflow::from_json(input)?;
+            return Ok(Self {
+                schema_version: WORKFLOW_SCHEMA_VERSION,
+                description,
+                workflow,
+            });
+        }
+        let steps_raw = object
+            .get("steps")
+            .ok_or_else(|| WorkflowError::InvalidJson("missing steps".into()))?;
+        let mut steps = Vec::new();
+        for raw in split_array_objects(steps_raw)? {
+            let step = parse_object(raw)?;
+            let mut arguments = BTreeMap::new();
+            if let Some(inputs) = step.get("inputs") {
+                for (index, value) in parse_string_array(inputs)?.into_iter().enumerate() {
+                    arguments.insert(
+                        if index == 0 {
+                            "input".into()
+                        } else {
+                            format!("input{index}")
+                        },
+                        value,
+                    );
+                }
+            }
+            if let Some(config) = step.get("config") {
+                arguments.extend(parse_string_map(config)?);
+            }
+            let depends_on = step
+                .get("depends_on")
+                .map(|v| parse_string_array(v))
+                .transpose()?
+                .unwrap_or_default();
+            let condition = step
+                .get("condition")
+                .map(|v| parse_condition(v))
+                .transpose()?
+                .unwrap_or(Condition::Always);
+            steps.push(Step {
+                id: required(&step, "id")?,
+                operation: required(&step, "operation")?,
+                depends_on,
+                condition,
+                arguments,
+                max_retries: step
+                    .get("max_retries")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+            });
+        }
+        let workflow = Workflow {
+            id: required(&object, "id")?,
+            name: required(&object, "name")?,
+            version: object
+                .get("version")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1),
+            steps,
+        };
+        workflow.validate()?;
+        Ok(Self {
+            schema_version: WORKFLOW_SCHEMA_VERSION,
+            description,
+            workflow,
+        })
+    }
+
+    pub fn migrate_json(input: &str) -> Result<String, WorkflowError> {
+        Ok(Self::from_json(input)?.to_json())
+    }
+}
+
 impl Workflow {
     pub fn validate(&self) -> Result<(), WorkflowError> {
         if self.id.trim().is_empty() {
@@ -358,8 +490,11 @@ impl Workflow {
         }
         Ok(order)
     }
+    fn steps_json(&self) -> String {
+        self.steps.iter().map(|s| { let deps = s.depends_on.iter().map(|d| format!("\"{}\"", esc(d))).collect::<Vec<_>>().join(","); let args = s.arguments.iter().map(|(k,v)| format!("\"{}\":\"{}\"", esc(k), esc(v))).collect::<Vec<_>>().join(","); format!("{{\"id\":\"{}\",\"operation\":\"{}\",\"depends_on\":[{}],\"condition\":{},\"arguments\":{{{}}},\"max_retries\":{}}}", esc(&s.id), esc(&s.operation), deps, condition_json(&s.condition), args, s.max_retries) }).collect::<Vec<_>>().join(",")
+    }
     pub fn to_json(&self) -> String {
-        let steps = self.steps.iter().map(|s| { let deps = s.depends_on.iter().map(|d| format!("\"{}\"", esc(d))).collect::<Vec<_>>().join(","); let args = s.arguments.iter().map(|(k,v)| format!("\"{}\":\"{}\"", esc(k), esc(v))).collect::<Vec<_>>().join(","); format!("{{\"id\":\"{}\",\"operation\":\"{}\",\"depends_on\":[{}],\"condition\":{},\"arguments\":{{{}}}}}", esc(&s.id), esc(&s.operation), deps, condition_json(&s.condition), args) }).collect::<Vec<_>>().join(",");
+        let steps = self.steps_json();
         format!(
             "{{\"id\":\"{}\",\"name\":\"{}\",\"version\":{},\"steps\":[{}]}}",
             esc(&self.id),
@@ -715,6 +850,18 @@ mod tests {
         };
         assert_eq!(w.execution_order().unwrap(), vec!["a", "b"]);
         assert_eq!(Workflow::from_json(&w.to_json()).unwrap(), w)
+    }
+
+    #[test]
+    fn migrates_v1_fixture_and_preserves_canonical_workflow() {
+        let legacy = r#"{"schema_version":1,"id":"demo","name":"Demo","steps":[{"id":"inspect","operation":"inspect","inputs":["input.pdf"]},{"id":"convert","operation":"convert","depends_on":["inspect"],"condition":{"type":"exists","key":"ready"},"config":{"output":"out.png"}}]}"#;
+        let document = WorkflowDocument::from_json(legacy).unwrap();
+        assert_eq!(document.schema_version, WORKFLOW_SCHEMA_VERSION);
+        assert_eq!(document.workflow.steps[0].arguments["input"], "input.pdf");
+        assert_eq!(document.workflow.steps[1].arguments["output"], "out.png");
+        let round_trip = WorkflowDocument::from_json(&document.to_json()).unwrap();
+        assert_eq!(round_trip.workflow, document.workflow);
+        assert!(document.to_json().contains("\"schema_version\":2"));
     }
     #[test]
     fn rejects_cycle() {

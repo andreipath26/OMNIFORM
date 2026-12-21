@@ -37,6 +37,9 @@ def main() -> int:
         ROOT / "packaging/flatpak/org.omniform.OMNIFORM.yml.in",
         ROOT / "packaging/arch/PKGBUILD.in",
         ROOT / "packaging/scripts/verify-signatures.sh",
+        ROOT / "packaging/scripts/verify-checksums.sh",
+        ROOT / "packaging/scripts/create_artifact_manifest.py",
+        ROOT / "packaging/scripts/validate_sbom.py",
     ]
     for path in required:
         if not path.is_file():
@@ -65,8 +68,9 @@ def main() -> int:
     ):
         if "{{VERSION}}" not in template.read_text(encoding="utf-8"):
             fail(f"{template.relative_to(ROOT)} lacks a version marker")
-    if "{{CLI}}" not in (ROOT / "packaging/windows/installer.wxs.in").read_text(encoding="utf-8"):
-        fail("WiX template lacks a CLI source marker")
+    wix = (ROOT / "packaging/windows/installer.wxs.in").read_text(encoding="utf-8")
+    if "{{STAGE}}" not in wix or "omniform-desktop.exe" not in wix:
+        fail("WiX template lacks staged CLI/GUI payload wiring")
     flatpak = ROOT / "packaging/flatpak/org.omniform.OMNIFORM.yml.in"
     if "org.omniform.OMNIFORM" not in flatpak.read_text(encoding="utf-8"):
         fail("Flatpak manifest has an invalid app id")
@@ -84,8 +88,10 @@ def main() -> int:
         except (OSError, json.JSONDecodeError) as exc:
             fail(f"invalid build manifest: {exc}")
         artifacts = built.get("artifacts")
-        if built.get("product") != "OMNIFORM" or not isinstance(artifacts, list):
+        if built.get("product") != "OMNIFORM" or built.get("installers_built") is not True or not isinstance(artifacts, list):
             fail("invalid staged build manifest")
+        if not built.get("source_revision") or built.get("source_revision") == "unknown":
+            fail("staged build manifest must record a source revision")
         listed = {}
         for line in checksums.read_text(encoding="utf-8").splitlines():
             digest, separator, name = line.partition("  ")
@@ -105,6 +111,8 @@ def main() -> int:
                 fail(f"size mismatch for {path.name}")
             if digest != artifact.get("sha256") or listed.get(path.name) != digest:
                 fail(f"checksum mismatch for {path.name}")
+        if not artifacts:
+            fail("staged build manifest contains no installer artifacts")
         print(f"staged artifacts: {len(artifacts)} verified")
     else:
         print("staged artifacts: not requested")

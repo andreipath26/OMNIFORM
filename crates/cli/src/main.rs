@@ -24,22 +24,24 @@ use omniform_providers::{
     exiftool_strip_metadata, ffmpeg, ffmpeg_crop, ffmpeg_extract_audio, ffmpeg_extract_frame,
     ffmpeg_hardware_encode, ffmpeg_loudness_measure, ffmpeg_merge, ffmpeg_normalize,
     ffmpeg_normalize_with_measurement, ffmpeg_probe, ffmpeg_rotate, ffmpeg_subtitles,
-    ffmpeg_transcode, ffmpeg_trim, fontforge_convert, fonttools_woff2_decompress, imagemagick,
-    imagemagick_compress, imagemagick_convert, imagemagick_crop, imagemagick_flip,
+    ffmpeg_transcode, ffmpeg_trim, fontforge_convert, fonttools_woff2_compress,
+    fonttools_woff2_decompress, imagemagick, imagemagick_apply_profile, imagemagick_compress,
+    imagemagick_convert, imagemagick_convert_colorspace, imagemagick_crop, imagemagick_flip,
     imagemagick_redact_flattened, imagemagick_resize, imagemagick_rotate,
     imagemagick_strip_profile, imagemagick_watermark, libreoffice, libreoffice_document_to_pdf,
     mutool_clean_pdf, mutool_provider, ocrmypdf, pandoc, pandoc_convert, pdftk_fill_form, qpdf,
     qpdf_check, qpdf_compress, qpdf_decrypt, qpdf_encrypt, qpdf_extract_pages,
     qpdf_form_annotation_inspect, qpdf_json_inspect, qpdf_merge, qpdf_reorder, qpdf_rotate,
-    qpdf_split, seven_zip_extract, tesseract_ocr_pdf, unrar_extract, verapdf_validate,
-    CommandRunner, CommandSpec, Provider, SystemCommandRunner,
+    qpdf_split, seven_zip_create, seven_zip_extract, tesseract_ocr_pdf, unrar_extract,
+    verapdf_validate, CommandRunner, CommandSpec, Provider, SystemCommandRunner,
 };
 use omniform_workflows::plugins::{PluginStore, WasmRuntime};
-use omniform_workflows::service::WorkerServer;
+use omniform_workflows::service::{RunStore, WorkerServer};
 use omniform_workflows::watches::{WatchEntry, WatchStore};
 use omniform_workflows::Permission;
 use omniform_workflows::{
-    execute as execute_workflow, CancellationToken, PluginManifest, Step, StepExecutor, Workflow,
+    execute as execute_workflow, CancellationToken, PluginManifest, Step, StepExecutor,
+    WorkflowDocument,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -817,8 +819,30 @@ impl StepExecutor for CliStepExecutor {
 }
 
 fn run_workflow_cmd(args: Vec<String>) -> ExitCode {
+    if args.len() == 3 && args[0] == "migrate" {
+        let raw = match fs::read_to_string(&args[1]) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("failed to read workflow: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        return match WorkflowDocument::migrate_json(&raw).and_then(|v| {
+            fs::write(&args[2], v)
+                .map_err(|e| omniform_workflows::WorkflowError::InvalidJson(e.to_string()))
+        }) {
+            Ok(()) => {
+                println!("migrated workflow {} -> {}", args[1], args[2]);
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("workflow migration failed: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     if args.len() != 1 {
-        eprintln!("usage: omniform workflow <WORKFLOW_JSON>");
+        eprintln!("usage: omniform workflow <WORKFLOW_JSON> | workflow migrate <IN> <OUT>");
         return ExitCode::from(2);
     }
     let raw = match fs::read_to_string(&args[0]) {
@@ -828,8 +852,8 @@ fn run_workflow_cmd(args: Vec<String>) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let workflow = match Workflow::from_json(&raw) {
-        Ok(w) => w,
+    let workflow = match WorkflowDocument::from_json(&raw) {
+        Ok(document) => document.workflow,
         Err(err) => {
             eprintln!("invalid workflow: {err}");
             return ExitCode::from(1);
@@ -837,6 +861,24 @@ fn run_workflow_cmd(args: Vec<String>) -> ExitCode {
     };
     let vars = BTreeMap::new();
     let mut exec = CliStepExecutor;
+    let state = env::var_os("OMNIFORM_WORKFLOW_STATE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env::temp_dir().join("omniform-workflows"));
+    let run_id = format!("{}-{}", workflow.id, std::process::id());
+    let runs = match RunStore::new(&state) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("workflow run store failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    };
+    let _ = runs.begin(&run_id, &workflow.id, now());
     match execute_workflow(&workflow, &vars, &NoCancel, &mut exec) {
         Ok(report) => {
             println!(
@@ -844,10 +886,17 @@ fn run_workflow_cmd(args: Vec<String>) -> ExitCode {
                 workflow.name,
                 report.statuses.len()
             );
+            let _ = runs.finish(
+                &run_id,
+                now(),
+                "succeeded",
+                &format!("{} steps", report.statuses.len()),
+            );
             ExitCode::SUCCESS
         }
         Err(err) => {
             eprintln!("workflow failed: {err}");
+            let _ = runs.finish(&run_id, now(), "failed", &err.to_string());
             ExitCode::from(1)
         }
     }
@@ -1238,6 +1287,38 @@ fn edit_cmd(args: Vec<String>) -> ExitCode {
                 }
             }
         }
+        ["image", "apply-profile", input, profile, output] => {
+            let p = resolve_imagemagick();
+            match imagemagick_apply_profile(input, profile, output)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("applied ICC profile {profile}: {input} -> {output}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("edit image apply-profile failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["image", "colorspace", input, output, colorspace] => {
+            let p = resolve_imagemagick();
+            match imagemagick_convert_colorspace(input, output, colorspace)
+                .map_err(|e| e.to_string())
+                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
+            {
+                Ok(_) => {
+                    println!("converted colorspace {input} -> {output} ({colorspace})");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("edit image colorspace failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         ["media", "trim", input, output, start, dur] => {
             let p = ffmpeg("ffmpeg", runner);
             match ffmpeg_trim(input, output, start, dur)
@@ -1421,7 +1502,7 @@ fn edit_cmd(args: Vec<String>) -> ExitCode {
             }
         }
         _ => {
-            eprintln!("usage: omniform edit <image <resize|crop|rotate|compress> ... | media <trim|normalize> ... | pdf <rotate|extract-pages|redact> ...>");
+            eprintln!("usage: omniform edit <image <resize|crop|rotate|compress|apply-profile|colorspace> ... | media <trim|normalize> ... | pdf <rotate|extract-pages|redact> ...>");
             ExitCode::from(2)
         }
     }
@@ -1569,20 +1650,24 @@ fn archive_cmd(args: Vec<String>) -> ExitCode {
                 "tar" => create_tar(out, &inputs),
                 "zip" => create_zip(out, &inputs),
                 "7z" => {
-                    let mut cmd = std::process::Command::new("7z");
-                    cmd.arg("a").arg(out);
-                    for p in &inputs {
-                        cmd.arg(p);
-                    }
-                    match cmd.output() {
-                        Ok(o) if o.status.success() => Ok(inputs.len()),
-                        Ok(o) => Err(omniform_core::CoreError::InvalidInput(
-                            String::from_utf8_lossy(&o.stderr).trim().to_string(),
-                        )),
-                        Err(e) => Err(omniform_core::CoreError::InvalidInput(format!(
-                            "7z unavailable: {e}"
-                        ))),
-                    }
+                    let provider = omniform_providers::ExternalProvider::new(
+                        omniform_providers::ProviderDescriptor {
+                            id: "7z",
+                            display_name: "7-Zip",
+                            executable: "7z",
+                            capabilities: &[],
+                        },
+                        "7z",
+                        SystemCommandRunner,
+                    );
+                    seven_zip_create(&inputs, out)
+                        .map_err(|e| omniform_core::CoreError::InvalidInput(e.to_string()))
+                        .and_then(|inv| {
+                            provider
+                                .execute(&inv)
+                                .map(|_| inputs.len())
+                                .map_err(|e| omniform_core::CoreError::InvalidInput(e.to_string()))
+                        })
                 }
                 _ => {
                     eprintln!(
@@ -2484,15 +2569,22 @@ fn plugin_cmd(args: Vec<String>) -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            let wasm = dir.0.join(id).join(&manifest.entrypoint);
             let Some(runtime) = WasmRuntime::discover() else {
                 eprintln!(
                     "no WASM runtime available; install wasmtime or set OMNIFORM_WASM_RUNTIME"
                 );
                 return ExitCode::from(1);
             };
-            match runtime.execute(
-                &wasm,
+            let store = match PluginStore::new(&dir.0) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("plugin store failed: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            match runtime.execute_plugin(
+                &store,
+                &manifest,
                 &dir.1.iter().map(|x| (*x).to_string()).collect::<Vec<_>>(),
                 std::time::Duration::from_secs(30),
             ) {
@@ -3045,8 +3137,22 @@ fn schedule_cmd(args: Vec<String>) -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        [action @ ("enable" | "disable"), id] => match store.set_enabled(id, *action == "enable") {
+            Ok(true) => {
+                println!("{} schedule '{}'", action, id);
+                ExitCode::SUCCESS
+            }
+            Ok(false) => {
+                eprintln!("schedule not found: {id}");
+                ExitCode::from(1)
+            }
+            Err(err) => {
+                eprintln!("schedule update failed: {err}");
+                ExitCode::from(1)
+            }
+        },
         _ => {
-            eprintln!("usage: omniform schedule <add <ID> <WORKFLOW_JSON> <SECONDS> | list | remove <ID>> [--dir <DIR>]");
+            eprintln!("usage: omniform schedule <add <ID> <WORKFLOW_JSON> <SECONDS> | list | remove|enable|disable <ID>> [--dir <DIR>]");
             ExitCode::from(2)
         }
     }
@@ -3104,8 +3210,11 @@ fn watch_cmd(args: Vec<String>) -> ExitCode {
                     ExitCode::from(1)
                 }
             }),
+            [action @ ("enable" | "disable"), id] => store.set_enabled(id, *action == "enable").map(|ok| {
+                if ok { println!("{} watch '{}'", action, id); ExitCode::SUCCESS } else { eprintln!("watch not found: {id}"); ExitCode::from(1) }
+            }),
             _ => Err(omniform_workflows::WorkflowError::InvalidCondition(
-                "usage: watch add <ID> <FOLDER> <WORKFLOW_JSON> | list | remove <ID>".into(),
+                "usage: watch add <ID> <FOLDER> <WORKFLOW_JSON> | list | remove|enable|disable <ID>".into(),
             )),
         };
         return result.unwrap_or_else(|e| {
@@ -3185,6 +3294,19 @@ fn daemon_cmd(args: Vec<String>) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let schedules = match omniform_workflows::schedules::ScheduleStore::new(&state) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("daemon schedule state failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    };
     if once {
         for w in watches
             .load_all()
@@ -3207,25 +3329,65 @@ fn daemon_cmd(args: Vec<String>) -> ExitCode {
                 Err(e) => eprintln!("watch {}: {e}", w.id),
             }
         }
+        for schedule in schedules.due(now()).unwrap_or_default() {
+            println!(
+                "schedule {}: running {}",
+                schedule.id, schedule.workflow_path
+            );
+            let _ = run_workflow_cmd(vec![schedule.workflow_path.clone()]);
+            let _ = schedules.mark_run(&schedule.id, now());
+        }
         return ExitCode::SUCCESS;
     }
     let server = WorkerServer {
         address: address.clone(),
         state_dir: state,
     };
+    if let Err(e) = server.write_endpoint() {
+        eprintln!("daemon endpoint state failed: {e}");
+        return ExitCode::from(1);
+    }
     eprintln!("omniform worker listening on {address}");
-    match server.run(|cmd| {
-        if cmd == "ping" {
-            "pong".into()
-        } else if let Some(path) = cmd.strip_prefix("run ") {
-            match run_workflow_cmd(vec![path.into()]) {
-                ExitCode::SUCCESS => "ok".into(),
-                _ => "failed".into(),
+    let tick_watches = watches.clone();
+    let tick_schedules = schedules.clone();
+    match server.run_with_tick(
+        |cmd| {
+            if cmd == "ping" {
+                "pong".into()
+            } else if let Some(path) = cmd.strip_prefix("run ") {
+                match run_workflow_cmd(vec![path.into()]) {
+                    ExitCode::SUCCESS => "ok".into(),
+                    _ => "failed".into(),
+                }
+            } else {
+                "unknown command".into()
             }
-        } else {
-            "unknown command".into()
-        }
-    }) {
+        },
+        move || {
+            for watch in tick_watches
+                .load_all()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|w| w.enabled)
+            {
+                if let Ok(paths) = tick_watches.poll(&watch) {
+                    for path in paths {
+                        eprintln!(
+                            "watch {}: changed {} -> {}",
+                            watch.id,
+                            path.display(),
+                            watch.workflow_path
+                        );
+                        let _ = run_workflow_cmd(vec![watch.workflow_path.clone()]);
+                    }
+                }
+            }
+            for schedule in tick_schedules.due(now()).unwrap_or_default() {
+                let _ = run_workflow_cmd(vec![schedule.workflow_path.clone()]);
+                let _ = tick_schedules.mark_run(&schedule.id, now());
+            }
+        },
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("daemon failed: {e}");
@@ -3281,7 +3443,7 @@ fn presets_cmd() -> ExitCode {
 
 fn font_cmd(args: Vec<String>) -> ExitCode {
     if args.is_empty() {
-        eprintln!("usage: omniform font <inspect FONT> | convert <IN> <OUT> | decompress-woff2 <IN> <OUT_DIR>");
+        eprintln!("usage: omniform font <inspect FONT> | convert <IN> <OUT> | decompress-woff2 <IN> <OUT_DIR> | compress-woff2 <IN> <OUT_DIR>");
         return ExitCode::from(2);
     }
     if args[0] == "convert" && args.len() == 3 {
@@ -3330,12 +3492,35 @@ fn font_cmd(args: Vec<String>) -> ExitCode {
             }
         };
     }
+    if args[0] == "compress-woff2" && args.len() == 3 {
+        return match fonttools_woff2_compress(&args[1], &args[2])
+            .map_err(|e| e.to_string())
+            .and_then(|inv| {
+                std::process::Command::new("python3")
+                    .args(inv.args)
+                    .output()
+                    .map_err(|e| e.to_string())
+            }) {
+            Ok(out) if out.status.success() => {
+                println!("compressed font into {}", args[2]);
+                ExitCode::SUCCESS
+            }
+            Ok(out) => {
+                eprintln!("fontTools failed: {}", String::from_utf8_lossy(&out.stderr));
+                ExitCode::from(1)
+            }
+            Err(err) => {
+                eprintln!("fontTools failed: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let path = if args[0] == "inspect" && args.len() == 2 {
         &args[1]
     } else if args.len() == 1 {
         &args[0]
     } else {
-        eprintln!("usage: omniform font <inspect FONT> | convert <IN> <OUT> | decompress-woff2 <IN> <OUT_DIR>");
+        eprintln!("usage: omniform font <inspect FONT> | convert <IN> <OUT> | decompress-woff2 <IN> <OUT_DIR> | compress-woff2 <IN> <OUT_DIR>");
         return ExitCode::from(2);
     };
     match fs::read(path)
@@ -3449,6 +3634,7 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use omniform_workflows::Workflow;
 
     #[test]
     fn cli_convert_executes_builtin_csv_to_jsonl_and_refuses_overwrite() {
