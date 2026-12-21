@@ -16,3 +16,19 @@ version = "0.1.0"
 [[package]]
 name = "omniform-providers"
 version = "0.1.0"
+
+[[package]]
+name = "omniform-editors"
+version = "0.1.0"
+
+[[package]]
+name = "omniform-local-ai"
+version = "0.1.0"
+
+[[package]]
+name = "omniform-security"
+version = "0.1.0"
+
+[[package]]
+name = "omniform-workflows"
+version = "0.1.0"
