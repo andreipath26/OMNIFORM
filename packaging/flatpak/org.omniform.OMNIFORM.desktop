@@ -2,6 +2,6 @@
 Type=Application
 Name=OMNIFORM
 Comment=Offline-first file transformation platform
-Exec=omniform %U
+Exec=omniform-desktop %U
 Terminal=false
 Categories=Utility;FileTools;

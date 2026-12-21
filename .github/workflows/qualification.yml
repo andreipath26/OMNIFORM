@@ -7,6 +7,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - run: cargo install cargo-deny --locked
       - run: cargo deny check advisories bans sources
       - run: cargo install cargo-cyclonedx --locked
@@ -24,17 +25,44 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: jurplel/install-qt-action@v4
         with:
           version: '6.8.3'
-      - run: cargo build --locked
-      - run: cmake -S desktop/spike -B build
+      - name: Install Windows packaging tools
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: choco install wixtoolset nsis -y --no-progress
+      - run: cargo build --locked -p omniform
+      - run: cmake -S desktop -B build
       - run: cmake --build build --config Release
-      - if: runner.os != 'Windows'
-        run: QT_QPA_PLATFORM=offscreen OMNIFORM_SMOKE=1 ./build/omniform-spike "$PWD/target/debug/omniform"
-      - if: runner.os == 'Windows'
-        shell: pwsh
+      - name: Run desktop contract tests
+        run: ctest --test-dir build -C Release --output-on-failure -R "omniform-desktop-(controller-contract|qml-contract)"
+      - name: Build Windows GUI installers
+        if: runner.os == 'Windows'
+        shell: powershell
         run: |
-          $env:QT_QPA_PLATFORM="offscreen"
-          $env:OMNIFORM_SMOKE="1"
-          & ./build/Release/omniform-spike.exe "$pwd/target/debug/omniform.exe"
+          New-Item -ItemType Directory -Force dist\windows | Out-Null
+          .\packaging\scripts\build_msi.ps1 -Cli target\debug\omniform.exe -Desktop build\app\Release\omniform-desktop.exe -Output dist\windows -Version 0.1.0
+          .\packaging\scripts\build_exe.ps1 -Cli target\debug\omniform.exe -Desktop build\app\Release\omniform-desktop.exe -Output dist\windows -Version 0.1.0
+          if (-not (Test-Path dist\windows\OMNIFORM-0.1.0.msi)) { throw 'MSI was not produced' }
+          if (-not (Test-Path dist\windows\OMNIFORM-0.1.0-setup.exe)) { throw 'NSIS installer was not produced' }
+
+  platform:
+    name: Platform integration (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile platform crate and run simulated install tests
+        run: cargo test --locked -p omniform-platform --all-targets
+      - name: Lint platform crate
+        run: cargo clippy --locked -p omniform-platform --all-targets -- -D warnings
+      - name: Run native registration smoke test
+        env:
+          OMNIFORM_NATIVE_INTEGRATION_TESTS: "1"
+        run: cargo test --locked -p omniform-platform native_host_install_round_trip -- --ignored --nocapture

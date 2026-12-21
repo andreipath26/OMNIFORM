@@ -7,171 +7,492 @@ ApplicationWindow {
     id: shell
     objectName: "omniformDesktopShell"
     width: 1280
-    height: 760
-    minimumWidth: 980
-    minimumHeight: 620
+ height: 800
+ minimumWidth: 980
+ minimumHeight: 620
     visible: true
-    title: "OMNIFORM"
-    color: palette.window
-
+ title: "OMNIFORM"
+ color: shell.darkTheme ? "#111827" : "#f8fafc"
     property string activeView: "Dashboard"
     property string notice: "All operations run locally."
-    property string pluginText: ""
-    property string scheduleText: ""
-    property string historyText: ""
-    property string workflowText: ""
-    property string settingsText: ""
-
-    function refreshWorkspace() {
-        historyText = jobController.persistentJobsSummary()
-        pluginText = jobController.pluginsSummary()
-        scheduleText = jobController.schedulesSummary()
-        workflowText = "Workflow graph contract ready"
-        settingsText = jobController.doctorSummary.length > 0
-                ? jobController.doctorSummary : "Provider checks have not run yet"
-    }
-    function activate(view) {
-        activeView = view
-        if (view === "History" || view === "Dashboard") historyText = jobController.persistentJobsSummary()
-        if (view === "Plugins") pluginText = jobController.pluginsSummary()
-        if (view === "Schedules") scheduleText = jobController.schedulesSummary()
-    }
-
-    Component.onCompleted: refreshWorkspace()
-
-    header: ToolBar {
-        RowLayout {
-            anchors.fill: parent
-            anchors.leftMargin: 18
-            anchors.rightMargin: 18
-            Label { text: "OMNIFORM"; font.bold: true; font.pixelSize: 16; Layout.alignment: Qt.AlignVCenter }
-            Label { text: "Desktop"; opacity: 0.6; Layout.alignment: Qt.AlignVCenter }
-            Item { Layout.fillWidth: true }
-            Label { text: coreVersion; opacity: 0.65; Layout.alignment: Qt.AlignVCenter }
-            Button { text: "Refresh"; onClicked: refreshWorkspace() }
-        }
-    }
-
-    RowLayout {
-        anchors.fill: parent
-        spacing: 0
-
-        Frame {
-            Layout.fillHeight: true
-            Layout.preferredWidth: 190
-            padding: 12
-            ColumnLayout {
-                anchors.fill: parent
-                spacing: 4
-                Label { text: "WORKSPACE"; opacity: 0.6; font.pixelSize: 11; Layout.bottomMargin: 4 }
-                Repeater {
-                    model: ["Dashboard", "History", "Queue", "Workflows", "Plugins", "Schedules", "Settings"]
-                    delegate: Button {
-                        required property string modelData
-                        text: modelData
-                        Layout.fillWidth: true
-                        highlighted: shell.activeView === modelData
-                        onClicked: shell.activate(modelData)
-                    }
-                }
-                Item { Layout.fillHeight: true }
-                Label { text: "LOCAL / OFFLINE"; color: "#20B981"; font.bold: true; font.pixelSize: 10 }
-                Label { text: "No file upload without approval"; wrapMode: Text.WordWrap; opacity: 0.65; font.pixelSize: 10; Layout.fillWidth: true }
-            }
-        }
-
-        StackLayout {
-            id: pages
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            currentIndex: ["Dashboard", "History", "Queue", "Workflows", "Plugins", "Schedules", "Settings"].indexOf(shell.activeView)
-
-            Page { objectName: "dashboardPage"; title: "Dashboard"; Dashboard {} }
-            Page { objectName: "historyPage"; title: "History"; ContractPage { heading: "Persistent history"; description: "Completed and recovered jobs supplied by the core job store."; value: shell.historyText; actionText: "Clear history"; onAction: { shell.historyText = jobController.clearPersistentJobs(); shell.notice = "Persistent history cleared" } } }
-            Page { objectName: "queuePage"; title: "Queue"; QueuePage {} }
-            Page { objectName: "workflowPage"; title: "Workflows"; ContractPage { heading: "Workflow builder"; description: "Versioned workflow DAG contract for future visual editing and execution."; value: shell.workflowText; actionText: "Reload contract"; onAction: shell.workflowText = "Workflow graph contract ready" } }
-            Page { objectName: "pluginsPage"; title: "Plugins"; ContractPage { heading: "Plugin manager"; description: "Installed plugins and lifecycle state are owned by the core."; value: shell.pluginText; actionText: "Reload plugins"; onAction: shell.pluginText = jobController.pluginsSummary() } }
-            Page { objectName: "schedulesPage"; title: "Schedules"; ContractPage { heading: "Schedules and watches"; description: "Persistent schedules and folder-watch state exposed by the core."; value: shell.scheduleText; actionText: "Reload schedules"; onAction: shell.scheduleText = jobController.schedulesSummary() } }
-            Page { objectName: "settingsPage"; title: "Settings"; SettingsPage {} }
-        }
+    property bool darkTheme: false
+    property bool trayEnabled: true
+    property bool privacyMode: true
+    property real dpiScale: Screen.devicePixelRatio
+    property var cropRect: ({x: 0, y: 0, width: 100, height: 100})
+    property var redactionRects: []
+    property var imageUndo: []
+ property var imageRedo: []
+    property real mediaPosition: 0
+ property real mediaDuration: 120
+    property int documentPage: 1
+ property int documentPages: 4
+    property var metadata: ({Title: "Untitled", Author: "", Description: ""})
+    property var workflowNodes: ["Input", "Transform", "Output"]
+    property var workflowEdges: ["Input → Transform", "Transform → Output"]
+    property string inputPath: ""
+    property string workflowPath: "omniform-workflow.json"
+    property string pluginManifestPath: ""
+    function activate(view) { activeView = view }
+    function saveImageState() { imageUndo = imageUndo.concat([JSON.stringify(cropRect)])
+ imageRedo = [] }
+    function undoImage() { if (imageUndo.length) { imageRedo = imageRedo.concat([JSON.stringify(cropRect)])
+ cropRect = JSON.parse(imageUndo[imageUndo.length - 1])
+ imageUndo = imageUndo.slice(0, -1) } }
+    function redoImage() { if (imageRedo.length) { imageUndo = imageUndo.concat([JSON.stringify(cropRect)])
+ cropRect = JSON.parse(imageRedo[imageRedo.length - 1])
+ imageRedo = imageRedo.slice(0, -1) } }
+    function setMetadata(key, value) { var next = Object.assign({}, metadata)
+ next[key] = value
+ metadata = next }
+    function runEditorOperation(operation) {
+        if (!inputPath.trim()) { notice = "Choose an input path before editing"
+ return }
+        jobController.runOperation(operation, [inputPath])
     }
 
-    component ContractPage: Page {
-        property alias heading: titleLabel.text
-        property string description: ""
-        property string value: ""
-        property string actionText: "Refresh"
-        signal action()
-        padding: 28
-        ColumnLayout {
-            anchors.fill: parent
-            spacing: 14
-            Label { id: titleLabel; font.pixelSize: 24; font.bold: true }
-            Label { text: parent.parent.description; opacity: 0.7; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-            Frame { Layout.fillWidth: true; Layout.fillHeight: true; ScrollView { anchors.fill: parent; TextArea { text: parent.parent.parent.value.length > 0 ? parent.parent.parent.value : "No data reported by the core."; readOnly: true; wrapMode: TextArea.Wrap; selectByMouse: true } } }
-            Button { text: parent.parent.actionText; onClicked: parent.parent.action() }
-        }
-    }
-
-    component Dashboard: Page {
-        padding: 28
-        ColumnLayout {
-            anchors.fill: parent; spacing: 18
-            Label { text: "Dashboard"; font.pixelSize: 26; font.bold: true }
-            Label { text: "One desktop contract for conversion, history, workflows, plugins, and schedules."; opacity: 0.7 }
-            RowLayout { Layout.fillWidth: true; spacing: 12
-                StatCard { label: "Jobs"; value: jobController.history.length }
-                StatCard { label: "State"; value: jobController.state }
-                StatCard { label: "Progress"; value: jobController.progress + "%" }
-                StatCard { label: "Provider"; value: jobController.providerStatus }
-            }
-            Frame { Layout.fillWidth: true; Layout.fillHeight: true; ColumnLayout { anchors.fill: parent; anchors.margins: 18; spacing: 10
-                Label { text: "Workspace status"; font.pixelSize: 17; font.bold: true }
-                Label { text: shell.notice; opacity: 0.75; Layout.fillWidth: true }
-                Label { text: jobController.error.length > 0 ? jobController.error : "Ready for a desktop job."; color: jobController.error.length > 0 ? "#E05252" : "#20B981"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
-                Item { Layout.fillHeight: true }
-                RowLayout {
-                    Button { text: "Open history"; onClicked: shell.activate("History") }
-                    Button { text: "Open workflow builder"; onClicked: shell.activate("Workflows") }
-                    Button { text: "Provider check"; onClicked: { jobController.refreshProviders(); shell.settingsText = jobController.doctorSummary } }
+    header: ToolBar { RowLayout { anchors.fill: parent
+ anchors.leftMargin: 16
+ anchors.rightMargin: 16
+        Label { text: "OMNIFORM"
+ font.bold: true
+ font.pixelSize: 17 }
+ Label { text: "Desktop editor"
+ opacity: .6 }
+ Item { Layout.fillWidth: true }
+        Label { text: "DPI %1×".arg(shell.dpiScale.toFixed(2))
+ opacity: .6 }
+ Button { text: shell.darkTheme ? "Light" : "Dark"
+ onClicked: shell.darkTheme = !shell.darkTheme }
+ Button { text: "Refresh"
+ onClicked: jobController.refreshProviders() }
+    } }
+    RowLayout { anchors.fill: parent
+ spacing: 0
+        Frame { Layout.fillHeight: true
+ Layout.preferredWidth: 205
+ padding: 10
+ ColumnLayout { anchors.fill: parent
+ spacing: 3
+            Label { text: "WORKSPACE"
+ opacity: .6
+ font.pixelSize: 11
+ Layout.bottomMargin: 5 }
+            Repeater { model: ["Dashboard", "Editor", "Preview", "Workflows", "Plugins", "History", "Settings"]
+ delegate: Button { required property string modelData
+ text: modelData
+ Layout.fillWidth: true
+ highlighted: shell.activeView === modelData
+ onClicked: shell.activate(modelData) } }
+            Item { Layout.fillHeight: true }
+ CheckBox { text: "System tray"
+ checked: shell.trayEnabled
+ onToggled: shell.trayEnabled = checked }
+            Label { text: shell.privacyMode ? "● PRIVATE / LOCAL" : "○ privacy mode off"
+ color: shell.privacyMode ? "#20B981" : "#d97706"
+ font.bold: true
+ font.pixelSize: 10 }
+            Label { text: "No file upload without approval"
+ wrapMode: Text.WordWrap
+ opacity: .65
+ font.pixelSize: 10
+ Layout.fillWidth: true }
+        } }
+        StackLayout { id: pages
+ Layout.fillWidth: true
+ Layout.fillHeight: true
+ currentIndex: ["Dashboard", "Editor", "Preview", "Workflows", "Plugins", "History", "Settings"].indexOf(shell.activeView)
+            Page { objectName: "dashboardPage"
+ padding: 28
+ ColumnLayout { anchors.fill: parent
+ spacing: 16
+                Label { text: "Dashboard"
+ font.pixelSize: 27
+ font.bold: true }
+ Label { text: "Local editing, preview, and workflow composition."
+ opacity: .7 }
+                RowLayout { Layout.fillWidth: true
+ StatCard { label: "Jobs"
+ value: jobController.history.length }
+ StatCard { label: "Queue"
+ value: jobController.state }
+ StatCard { label: "Timeline"
+ value: "%1s".arg(shell.mediaPosition.toFixed(1)) }
+ StatCard { label: "Privacy"
+ value: shell.privacyMode ? "Local" : "Review" } }
+                Frame { Layout.fillWidth: true
+ Layout.fillHeight: true
+ ColumnLayout { anchors.fill: parent
+ anchors.margins: 18
+ Label { text: "Editor quick start"
+ font.pixelSize: 18
+ font.bold: true }
+ Label { text: "Every edit is previewable
+ image edits support undo/redo before execution."
+ wrapMode: Text.WordWrap
+ Layout.fillWidth: true
+ opacity: .75 }
+ RowLayout { Button { text: "Image editor"
+ onClicked: shell.activate("Editor") }
+ Button { text: "Media timeline"
+ onClicked: shell.activate("Editor") }
+ Button { text: "Document preview"
+ onClicked: shell.activate("Preview") } }
+ Item { Layout.fillHeight: true }
+ Label { text: jobController.error.length ? jobController.error : shell.notice
+ color: jobController.error.length ? "#dc4444" : "#20B981" } } }
+            } }
+            Page { id: editor
+ objectName: "editorPage"
+ property string editorMode: "Image"
+ padding: 22
+ ColumnLayout { anchors.fill: parent
+ spacing: 10
+                RowLayout { Label { text: "Interactive editor"
+ font.pixelSize: 25
+ font.bold: true }
+ Item { Layout.fillWidth: true }
+ TextField { objectName: "editorInputPath"
+ Layout.preferredWidth: 310
+ placeholderText: "Input file path"
+ text: shell.inputPath
+ onEditingFinished: shell.inputPath = text }
+ ComboBox { model: ["Image", "Media", "Metadata"]
+ currentIndex: ["Image", "Media", "Metadata"].indexOf(editor.editorMode)
+ onActivated: editor.editorMode = currentText } }
+                StackLayout { Layout.fillWidth: true
+ Layout.fillHeight: true
+ currentIndex: ["Image", "Media", "Metadata"].indexOf(editor.editorMode)
+                    Page { objectName: "imageEditorPage"
+ RowLayout { anchors.fill: parent
+ Frame { Layout.fillWidth: true
+ Layout.fillHeight: true
+ ColumnLayout { anchors.fill: parent
+ anchors.margins: 14
+ Label { text: "Image canvas · crop and redact"
+ font.bold: true
+ font.pixelSize: 17 }
+ Rectangle { Layout.fillWidth: true
+ Layout.fillHeight: true
+ color: "#18212b"
+ border.color: "#4a90e2"
+ Rectangle { x: parent.width * shell.cropRect.x / 100
+ y: parent.height * shell.cropRect.y / 100
+ width: parent.width * shell.cropRect.width / 100
+ height: parent.height * shell.cropRect.height / 100
+ color: "transparent"
+ border.color: "#55d6be"
+ border.width: 2 }
+ Label { anchors.centerIn: parent
+ text: shell.inputPath.length ? "Editing %1".arg(shell.inputPath) : "Enter an input path to edit"
+ horizontalAlignment: Text.AlignHCenter
+ color: "#b8c5d1" } }
+ RowLayout { Button { text: "Undo"
+ enabled: shell.imageUndo.length > 0
+ onClicked: shell.undoImage() }
+ Button { text: "Redo"
+ enabled: shell.imageRedo.length > 0
+ onClicked: shell.redoImage() }
+ Button { text: "Add redaction"
+ enabled: shell.inputPath.length > 0
+ onClicked: { shell.saveImageState()
+ shell.cropRect = ({x: 20, y: 20, width: 25, height: 18})
+ shell.runEditorOperation("ImageRedact") } }
+ Button { text: "Apply crop"
+ enabled: shell.inputPath.length > 0
+ onClicked: { shell.saveImageState()
+ shell.runEditorOperation("Crop") } } } } }
+ Frame { Layout.preferredWidth: 280
+ Layout.fillHeight: true
+ ColumnLayout { anchors.fill: parent
+ anchors.margins: 14
+ Label { text: "Crop rectangle (%)"
+ font.bold: true }
+ SpinBox { from: 0
+ to: 99
+ value: shell.cropRect.x
+ onValueChanged: { var r = Object.assign({}, shell.cropRect)
+ r.x = value
+ shell.cropRect = r } }
+ SpinBox { from: 0
+ to: 99
+ value: shell.cropRect.y
+ onValueChanged: { var r = Object.assign({}, shell.cropRect)
+ r.y = value
+ shell.cropRect = r } }
+ SpinBox { from: 1
+ to: 100
+ value: shell.cropRect.width
+ onValueChanged: { var r = Object.assign({}, shell.cropRect)
+ r.width = value
+ shell.cropRect = r } }
+ SpinBox { from: 1
+ to: 100
+ value: shell.cropRect.height
+ onValueChanged: { var r = Object.assign({}, shell.cropRect)
+ r.height = value
+ shell.cropRect = r } }
+ Label { text: "Edits invoke the local provider and create a derived output."
+ wrapMode: Text.WordWrap
+ opacity: .7
+ Layout.fillWidth: true }
+ Item { Layout.fillHeight: true } } } } }
+                    Page { objectName: "mediaEditorPage"
+ ColumnLayout { anchors.fill: parent
+ spacing: 12
+ Label { text: "Media timeline"
+ font.pixelSize: 18
+ font.bold: true }
+ Rectangle { Layout.fillWidth: true
+ height: 100
+ color: "#18212b"
+ Repeater { model: 48
+ delegate: Rectangle { required property int index
+ width: 4
+ height: 18 + ((index * 37) % 70)
+ x: index * (parent.width / 48)
+ y: (100 - height) / 2
+ color: "#55d6be" } } }
+ Slider { objectName: "timelineScrubber"
+ Layout.fillWidth: true
+ from: 0
+ to: shell.mediaDuration
+ value: shell.mediaPosition
+ onMoved: shell.mediaPosition = value }
+ RowLayout { Label { text: "%1 / %2 seconds".arg(shell.mediaPosition.toFixed(1)).arg(shell.mediaDuration) }
+ Item { Layout.fillWidth: true }
+ Button { text: "Trim at playhead"
+ enabled: shell.inputPath.length > 0
+ onClicked: shell.runEditorOperation("Trim") }
+ Button { text: "Normalize audio"
+ enabled: shell.inputPath.length > 0
+ onClicked: shell.runEditorOperation("Normalize") } }
+ Frame { Layout.fillWidth: true
+ Layout.fillHeight: true
+ ColumnLayout { anchors.fill: parent
+ anchors.margins: 14
+ Label { text: shell.inputPath.length ? "Provider output: %1".arg(jobController.output || "running") : "Enter an input path above"
+ font.bold: true }
+ Label { text: jobController.error.length ? jobController.error : shell.notice
+ wrapMode: Text.WordWrap
+ Layout.fillWidth: true } } } } }
+                    Page { objectName: "metadataEditorPage"
+ ColumnLayout { anchors.fill: parent
+ spacing: 12
+ Label { text: "Metadata editor"
+ font.pixelSize: 18
+ font.bold: true }
+ Repeater { model: ["Title", "Author", "Description"]
+ delegate: RowLayout { required property string modelData
+ Layout.fillWidth: true
+ Label { text: modelData
+ Layout.preferredWidth: 130 }
+ TextField { Layout.fillWidth: true
+ text: shell.metadata[modelData] || ""
+ onEditingFinished: shell.setMetadata(modelData, text) }
+ Button { text: "Clear"
+ onClicked: shell.setMetadata(modelData, "") } } }
+ Item { Layout.fillHeight: true }
+ Button { text: "Save metadata changes"
+ enabled: shell.inputPath.length > 0
+ onClicked: shell.notice = jobController.saveMetadata(shell.inputPath, shell.metadata.Title || "", shell.metadata.Author || "", shell.metadata.Description || "") } } }
                 }
             } }
+            Page { objectName: "previewPage"
+ padding: 22
+ ColumnLayout { anchors.fill: parent
+ spacing: 10
+ RowLayout { Label { text: "Multi-page preview"
+ font.pixelSize: 25
+ font.bold: true }
+ Item { Layout.fillWidth: true }
+ TextField { Layout.preferredWidth: 310
+ text: shell.inputPath
+ placeholderText: "PDF or document path"
+ onEditingFinished: shell.inputPath = text }
+ Label { text: "Page %1 of %2".arg(shell.documentPage).arg(shell.documentPages)
+ opacity: .7 } }
+ RowLayout { Layout.fillWidth: true
+ Layout.fillHeight: true
+ ListView { Layout.preferredWidth: 170
+ Layout.fillHeight: true
+ model: shell.documentPages
+ spacing: 8
+ delegate: Button { required property int modelData
+ width: parent.width
+ text: "Page %1".arg(modelData)
+ highlighted: shell.documentPage === modelData
+ onClicked: shell.documentPage = modelData } }
+ Frame { Layout.fillWidth: true
+ Layout.fillHeight: true
+ ColumnLayout { anchors.fill: parent
+ anchors.margins: 18
+ Label { text: shell.inputPath.length ? jobController.previewFile(shell.inputPath) : "Enter a document path"
+ font.bold: true
+ wrapMode: Text.WordWrap
+ Layout.fillWidth: true }
+ Rectangle { Layout.fillWidth: true
+ Layout.fillHeight: true
+ color: "white"
+ border.color: "#9ca3af"
+ Label { anchors.centerIn: parent
+ text: "Page %1\nProvider inspection is shown above".arg(shell.documentPage)
+ color: "#4b5563"
+ horizontalAlignment: Text.AlignHCenter } }
+ RowLayout { Button { text: "Previous"
+ enabled: shell.documentPage > 1
+ onClicked: shell.documentPage-- }
+ Button { text: "Next"
+ enabled: shell.documentPage < shell.documentPages
+ onClicked: shell.documentPage++ }
+ Item { Layout.fillWidth: true }
+ Button { text: "Redact"
+ enabled: shell.inputPath.length > 0
+ onClicked: shell.runEditorOperation("Redact") }
+ Button { text: "Inspect"
+ enabled: shell.inputPath.length > 0
+ onClicked: shell.notice = jobController.previewFile(shell.inputPath) } } } } } } }
+            Page { objectName: "workflowPage"
+ padding: 22
+ ColumnLayout { anchors.fill: parent
+ spacing: 12
+ RowLayout { Label { text: "Workflow DAG editor"
+ font.pixelSize: 25
+ font.bold: true }
+ Item { Layout.fillWidth: true }
+ TextField { Layout.preferredWidth: 240
+ text: shell.workflowPath
+ placeholderText: "Workflow JSON path"
+ onEditingFinished: shell.workflowPath = text }
+ Label { text: "Schema v1"
+ color: "#20B981" } }
+ RowLayout { Layout.fillWidth: true
+ Layout.fillHeight: true
+ Frame { Layout.fillWidth: true
+ Layout.fillHeight: true
+ ColumnLayout { anchors.fill: parent
+ anchors.margins: 20
+ Repeater { model: shell.workflowNodes
+ delegate: Rectangle { required property string modelData
+ Layout.fillWidth: true
+ height: 65
+ radius: 5
+ color: "#243447"
+ border.color: "#55d6be"
+ Label { anchors.centerIn: parent
+ text: modelData
+ color: "white"
+ font.bold: true } } }
+ Item { Layout.fillHeight: true }
+ Label { text: shell.workflowEdges.join("\n")
+ opacity: .75 } } }
+ Frame { Layout.preferredWidth: 260
+ Layout.fillHeight: true
+ ColumnLayout { anchors.fill: parent
+ anchors.margins: 14
+ Label { text: "Graph actions"
+ font.bold: true }
+ Button { text: "Add transform"
+ onClicked: shell.workflowNodes = shell.workflowNodes.concat(["Transform %1".arg(shell.workflowNodes.length)]) }
+ Button { text: "Validate DAG"
+ onClicked: shell.notice = jobController.validateWorkflow(shell.workflowNodes) }
+ Button { text: "Save version"
+ onClicked: shell.notice = jobController.saveWorkflow(shell.workflowPath, shell.workflowNodes) }
+ Item { Layout.fillHeight: true }
+ Label { text: shell.notice
+ wrapMode: Text.WordWrap
+ opacity: .7 } } } } } }
+            Page { objectName: "pluginPage"
+ padding: 22
+ ColumnLayout { anchors.fill: parent
+ spacing: 12
+ Label { text: "Plugin manager"
+ font.pixelSize: 25
+ font.bold: true }
+ Label { text: "Plugins require explicit permissions and remain isolated from editor sessions."
+ opacity: .7 }
+ RowLayout { Layout.fillWidth: true
+ TextField { Layout.fillWidth: true
+ text: shell.pluginManifestPath
+ placeholderText: "Plugin manifest JSON path"
+ onEditingFinished: shell.pluginManifestPath = text }
+ Button { text: "Install with approval"
+ enabled: shell.pluginManifestPath.length > 0
+ onClicked: shell.notice = jobController.installPlugin(shell.pluginManifestPath) }
+ Button { text: "Refresh"
+ onClicked: shell.notice = jobController.pluginsSummary() } }
+ Frame { Layout.fillWidth: true
+ Layout.fillHeight: true
+ Label { anchors.centerIn: parent
+ text: shell.notice.length ? shell.notice : jobController.pluginsSummary()
+ wrapMode: Text.WordWrap
+ width: parent.width - 30 } } } }
+            Page { objectName: "historyPage"
+ padding: 22
+ ColumnLayout { anchors.fill: parent
+ spacing: 12
+ RowLayout { Label { text: "Persistent job history"
+ font.pixelSize: 25
+ font.bold: true }
+ Item { Layout.fillWidth: true }
+ Button { text: "Clear history"
+ onClicked: shell.notice = jobController.clearHistory() } }
+ Label { text: "Completed and started operations are retained locally on this machine."
+ opacity: .7 }
+ Frame { Layout.fillWidth: true
+ Layout.fillHeight: true
+ ListView { anchors.fill: parent
+ anchors.margins: 14
+ model: jobController.history
+ spacing: 8
+ delegate: Label { required property string modelData
+ width: parent.width
+ text: modelData
+ elide: Text.ElideRight
+ padding: 8
+ background: Rectangle { color: shell.darkTheme ? "#1f2937" : "#e5e7eb"
+ radius: 4 } } } } } }
+            Page { objectName: "settingsPage"
+ padding: 22
+ ColumnLayout { anchors.fill: parent
+ spacing: 12
+ Label { text: "Settings & privacy"
+ font.pixelSize: 25
+ font.bold: true }
+ Label { text: "Preferences are local and immediately reflected in the shell."
+ opacity: .7 }
+ CheckBox { text: "Privacy mode (block unapproved network access)"
+ checked: shell.privacyMode
+ onToggled: shell.privacyMode = checked }
+ CheckBox { text: "Show system tray icon"
+ checked: shell.trayEnabled
+ onToggled: shell.trayEnabled = checked }
+ CheckBox { text: "Dark theme"
+ checked: shell.darkTheme
+ onToggled: shell.darkTheme = checked }
+ Frame { Layout.fillWidth: true
+ Layout.fillHeight: true
+ ColumnLayout { anchors.fill: parent
+ anchors.margins: 14
+ Label { text: "Display hooks"
+ font.bold: true }
+ Label { text: "Detected device pixel ratio: %1".arg(shell.dpiScale) }
+ Label { text: "Qt window scaling handles monitor changes."
+ opacity: .7 }
+ Item { Layout.fillHeight: true }
+ Button { text: "Run local capability check"
+ onClicked: jobController.refreshProviders() } } } } }
         }
     }
-
-    component QueuePage: Page {
-        padding: 28
-        ColumnLayout { anchors.fill: parent; spacing: 12
-            Label { text: "Batch queue"; font.pixelSize: 24; font.bold: true }
-            ProgressBar { Layout.fillWidth: true; value: jobController.progress / 100 }
-            Label { text: jobController.state; opacity: 0.75 }
-            Frame { Layout.fillWidth: true; Layout.fillHeight: true; ScrollView { anchors.fill: parent; TextArea { text: jobController.history.join("\n"); readOnly: true } } }
-            RowLayout {
-                Button { text: "Retry last"; onClicked: jobController.retryLastJob() }
-                Button { text: "Cancel"; onClicked: jobController.cancelJob() }
-            }
-        }
-    }
-
-    component SettingsPage: Page {
-        padding: 28
-        ColumnLayout { anchors.fill: parent; spacing: 14
-            Label { text: "Settings"; font.pixelSize: 24; font.bold: true }
-            Label { text: "Provider discovery and privacy settings remain explicit desktop contracts."; opacity: 0.7 }
-            CheckBox { text: "Auto-rename generated files"; checked: jobController.autoRename; onToggled: jobController.autoRename = checked }
-            Frame { Layout.fillWidth: true; Layout.fillHeight: true; ScrollView { anchors.fill: parent; TextArea { text: shell.settingsText.length > 0 ? shell.settingsText : "Run Provider check to inspect local capabilities."; readOnly: true; wrapMode: TextArea.Wrap } } }
-            Button { text: "Run provider check"; onClicked: { jobController.refreshProviders(); shell.settingsText = jobController.doctorSummary } }
-        }
-    }
-
-    component StatCard: Frame {
-        property string label: ""
-        property string value: ""
-        Layout.fillWidth: true
-        ColumnLayout {
-            anchors.fill: parent; anchors.margins: 14
-            Label { text: parent.parent.value; font.bold: true; font.pixelSize: 20 }
-            Label { text: parent.parent.label; opacity: 0.65; font.pixelSize: 11 }
-        }
-    }
+    component StatCard: Frame { property string label: ""
+ property string value: ""
+ Layout.fillWidth: true
+ ColumnLayout { anchors.fill: parent
+ anchors.margins: 14
+ Label { text: parent.parent.value
+ font.bold: true
+ font.pixelSize: 19 }
+ Label { text: parent.parent.label
+ opacity: .65
+ font.pixelSize: 11 } } }
 }

@@ -473,6 +473,402 @@ pub struct UndoStack<T> {
     future: Vec<T>,
 }
 
+/// A bounded, provider-neutral image editing session.  Providers consume the
+/// resulting state; the desktop can safely edit and preview it without
+/// decoding pixels in the core crate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageEditState {
+    pub width: u32,
+    pub height: u32,
+    pub crop: Option<RedactionRect>,
+    pub redactions: Vec<RedactionRect>,
+}
+
+impl ImageEditState {
+    pub fn new(width: u32, height: u32) -> Result<Self, EditorError> {
+        if width == 0 || height == 0 {
+            return Err(EditorError::InvalidInput(
+                "image dimensions must be positive".into(),
+            ));
+        }
+        Ok(Self {
+            width,
+            height,
+            crop: None,
+            redactions: Vec::new(),
+        })
+    }
+
+    pub fn set_crop(&mut self, rect: RedactionRect) -> Result<(), EditorError> {
+        validate_rect(rect, f64::from(self.width), f64::from(self.height), "crop")?;
+        self.crop = Some(rect);
+        Ok(())
+    }
+
+    pub fn add_redaction(&mut self, rect: RedactionRect) -> Result<(), EditorError> {
+        validate_rect(
+            rect,
+            f64::from(self.width),
+            f64::from(self.height),
+            "redaction",
+        )?;
+        self.redactions.push(rect);
+        Ok(())
+    }
+}
+
+fn validate_rect(
+    rect: RedactionRect,
+    width: f64,
+    height: f64,
+    label: &str,
+) -> Result<(), EditorError> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+        || rect.x < 0.0
+        || rect.y < 0.0
+        || rect.x + rect.width > width
+        || rect.y + rect.height > height
+    {
+        return Err(EditorError::InvalidInput(format!(
+            "{label} rectangle is outside image bounds"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaClip {
+    pub id: String,
+    pub start: f64,
+    pub end: f64,
+    pub source: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Waveform {
+    pub sample_rate: u32,
+    pub peaks: Vec<f32>,
+}
+
+impl Waveform {
+    pub fn new(sample_rate: u32, peaks: Vec<f32>) -> Result<Self, EditorError> {
+        if sample_rate == 0
+            || peaks.is_empty()
+            || peaks.iter().any(|v| !v.is_finite() || *v < 0.0 || *v > 1.0)
+        {
+            return Err(EditorError::InvalidInput(
+                "waveform requires normalized finite peaks".into(),
+            ));
+        }
+        Ok(Self { sample_rate, peaks })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaTimeline {
+    pub duration: f64,
+    pub playhead: f64,
+    pub clips: Vec<MediaClip>,
+    pub waveform: Option<Waveform>,
+}
+
+impl MediaTimeline {
+    pub fn new(duration: f64) -> Result<Self, EditorError> {
+        if !duration.is_finite() || duration <= 0.0 {
+            return Err(EditorError::InvalidInput(
+                "duration must be positive".into(),
+            ));
+        }
+        Ok(Self {
+            duration,
+            playhead: 0.0,
+            clips: Vec::new(),
+            waveform: None,
+        })
+    }
+    pub fn set_playhead(&mut self, seconds: f64) -> Result<(), EditorError> {
+        if !seconds.is_finite() || seconds < 0.0 || seconds > self.duration {
+            return Err(EditorError::InvalidInput(
+                "playhead outside timeline".into(),
+            ));
+        }
+        self.playhead = seconds;
+        Ok(())
+    }
+    pub fn add_clip(&mut self, clip: MediaClip) -> Result<(), EditorError> {
+        if !clip.start.is_finite()
+            || !clip.end.is_finite()
+            || clip.start < 0.0
+            || clip.end <= clip.start
+            || clip.end > self.duration
+            || clip.id.trim().is_empty()
+        {
+            return Err(EditorError::InvalidInput(
+                "clip outside timeline or missing id".into(),
+            ));
+        }
+        if self.clips.iter().any(|existing| existing.id == clip.id) {
+            return Err(EditorError::InvalidInput("duplicate clip id".into()));
+        }
+        self.clips.push(clip);
+        self.clips.sort_by(|a, b| a.start.total_cmp(&b.start));
+        Ok(())
+    }
+    pub fn trim_clip(&mut self, id: &str, start: f64, end: f64) -> Result<(), EditorError> {
+        let clip = self
+            .clips
+            .iter_mut()
+            .find(|clip| clip.id == id)
+            .ok_or_else(|| EditorError::InvalidInput("clip not found".into()))?;
+        if start < clip.start || end > clip.end || end <= start {
+            return Err(EditorError::InvalidInput(
+                "trim range must remain inside clip".into(),
+            ));
+        }
+        clip.start = start;
+        clip.end = end;
+        Ok(())
+    }
+
+    /// Append a source clip to the timeline, rejecting overlaps and invalid
+    /// ranges before a provider is asked to render the result.
+    pub fn merge_clip(&mut self, clip: MediaClip) -> Result<(), EditorError> {
+        if self
+            .clips
+            .iter()
+            .any(|existing| existing.end > clip.start && clip.end > existing.start)
+        {
+            return Err(EditorError::InvalidInput(
+                "merged clip overlaps an existing clip".into(),
+            ));
+        }
+        self.add_clip(clip)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewPage {
+    pub number: u32,
+    pub label: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiPagePreview {
+    pub title: String,
+    pub pages: Vec<PreviewPage>,
+    pub current_page: u32,
+}
+
+impl MultiPagePreview {
+    pub fn new(
+        title: impl Into<String>,
+        page_count: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, EditorError> {
+        if page_count == 0 || width == 0 || height == 0 {
+            return Err(EditorError::InvalidInput(
+                "preview must contain valid pages".into(),
+            ));
+        }
+        let pages = (1..=page_count)
+            .map(|number| PreviewPage {
+                number,
+                label: format!("Page {number}"),
+                width,
+                height,
+            })
+            .collect();
+        Ok(Self {
+            title: title.into(),
+            pages,
+            current_page: 1,
+        })
+    }
+    pub fn select_page(&mut self, page: u32) -> Result<(), EditorError> {
+        if self.pages.iter().any(|candidate| candidate.number == page) {
+            self.current_page = page;
+            Ok(())
+        } else {
+            Err(EditorError::InvalidInput("page does not exist".into()))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetadataEntry {
+    pub key: String,
+    pub value: String,
+    pub editable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MetadataDocument {
+    pub entries: Vec<MetadataEntry>,
+}
+
+impl MetadataDocument {
+    pub fn set(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<(), EditorError> {
+        let key = key.into();
+        if key.trim().is_empty() {
+            return Err(EditorError::InvalidInput(
+                "metadata key cannot be empty".into(),
+            ));
+        }
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.key == key) {
+            if !entry.editable {
+                return Err(EditorError::UnsafeOperation(
+                    "metadata entry is read-only".into(),
+                ));
+            }
+            entry.value = value.into();
+        } else {
+            self.entries.push(MetadataEntry {
+                key,
+                value: value.into(),
+                editable: true,
+            });
+        }
+        Ok(())
+    }
+    pub fn remove(&mut self, key: &str) -> Result<(), EditorError> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.key == key)
+            .ok_or_else(|| EditorError::InvalidInput("metadata key not found".into()))?;
+        if !self.entries[index].editable {
+            return Err(EditorError::UnsafeOperation(
+                "metadata entry is read-only".into(),
+            ));
+        }
+        self.entries.remove(index);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowNode {
+    pub id: String,
+    pub operation: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowEdge {
+    pub from: String,
+    pub to: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkflowDag {
+    pub version: u32,
+    pub nodes: Vec<WorkflowNode>,
+    pub edges: Vec<WorkflowEdge>,
+}
+
+impl WorkflowDag {
+    pub fn validate(&self) -> Result<(), EditorError> {
+        if self.version == 0 {
+            return Err(EditorError::InvalidInput(
+                "workflow schema version is required".into(),
+            ));
+        }
+        for node in &self.nodes {
+            if node.id.trim().is_empty() || node.operation.trim().is_empty() {
+                return Err(EditorError::InvalidInput(
+                    "workflow nodes require id and operation".into(),
+                ));
+            }
+        }
+        for edge in &self.edges {
+            if !self.nodes.iter().any(|n| n.id == edge.from)
+                || !self.nodes.iter().any(|n| n.id == edge.to)
+            {
+                return Err(EditorError::InvalidInput(
+                    "workflow edge references an unknown node".into(),
+                ));
+            }
+            if edge.from == edge.to {
+                return Err(EditorError::InvalidInput(
+                    "workflow cannot contain self-cycles".into(),
+                ));
+            }
+        }
+        for node in &self.nodes {
+            let mut seen = Vec::new();
+            self.visit(&node.id, &mut seen)?;
+        }
+        Ok(())
+    }
+    fn visit(&self, id: &str, path: &mut Vec<String>) -> Result<(), EditorError> {
+        if path.iter().any(|candidate| candidate == id) {
+            return Err(EditorError::InvalidInput(
+                "workflow graph contains a cycle".into(),
+            ));
+        }
+        path.push(id.to_string());
+        for edge in self.edges.iter().filter(|edge| edge.from == id) {
+            self.visit(&edge.to, path)?;
+        }
+        path.pop();
+        Ok(())
+    }
+    pub fn add_node(&mut self, node: WorkflowNode) -> Result<(), EditorError> {
+        if self.nodes.iter().any(|n| n.id == node.id) {
+            return Err(EditorError::InvalidInput("duplicate workflow node".into()));
+        }
+        self.nodes.push(node);
+        self.validate()
+    }
+    pub fn connect(
+        &mut self,
+        from: impl Into<String>,
+        to: impl Into<String>,
+    ) -> Result<(), EditorError> {
+        self.edges.push(WorkflowEdge {
+            from: from.into(),
+            to: to.into(),
+        });
+        if let Err(error) = self.validate() {
+            self.edges.pop();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Return a deterministic execution order after validating the graph.
+    pub fn execution_order(&self) -> Result<Vec<String>, EditorError> {
+        self.validate()?;
+        let mut remaining = self.nodes.iter().map(|n| n.id.clone()).collect::<Vec<_>>();
+        let mut order = Vec::with_capacity(remaining.len());
+        while !remaining.is_empty() {
+            let next = remaining
+                .iter()
+                .find(|candidate| {
+                    !self.edges.iter().any(|edge| {
+                        edge.to == **candidate && remaining.iter().any(|n| n == &edge.from)
+                    })
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    EditorError::InvalidInput("workflow graph contains a cycle".into())
+                })?;
+            remaining.retain(|node| node != &next);
+            order.push(next);
+        }
+        Ok(order)
+    }
+}
+
 impl<T: Clone> UndoStack<T> {
     pub fn new(initial: T) -> Self {
         Self {

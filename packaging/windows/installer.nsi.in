@@ -8,13 +8,16 @@ VIAddVersionKey ProductName "OMNIFORM"
 VIAddVersionKey FileDescription "OMNIFORM file transformation platform"
 Section
   SetOutPath "$INSTDIR"
-  File "{{CLI}}"
+  File /r "{{STAGE}}\*"
   CreateDirectory "$SMPROGRAMS\OMNIFORM"
-  CreateShortCut "$SMPROGRAMS\OMNIFORM\OMNIFORM.lnk" "$INSTDIR\omniform.exe"
+  CreateShortCut "$SMPROGRAMS\OMNIFORM\OMNIFORM.lnk" "$INSTDIR\omniform-desktop.exe" "omniform.exe" "$INSTDIR" SW_SHOWNORMAL
   WriteUninstaller "$INSTDIR\uninstall.exe"
 SectionEnd
 Section "Uninstall"
+  Delete "$SMPROGRAMS\OMNIFORM\OMNIFORM.lnk"
+  RMDir "$SMPROGRAMS\OMNIFORM"
   Delete "$INSTDIR\omniform.exe"
+  Delete "$INSTDIR\omniform-desktop.exe"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
 SectionEnd

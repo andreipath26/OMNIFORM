@@ -2,17 +2,25 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QProcess>
+#include <QStandardPaths>
+#include <QStandardPaths>
 #include <QUrl>
 
-#include "../spike/JobController.h"
+#include "JobController.h"
 
 int main(int argc, char **argv)
 {
     QGuiApplication app(argc, argv);
-    if (argc != 2)
-        return 2;
-
-    const QString coreExecutable = QString::fromLocal8Bit(argv[1]);
+    QString coreExecutable;
+    if (argc >= 2) {
+        coreExecutable = QString::fromLocal8Bit(argv[1]);
+    } else {
+        coreExecutable = QStandardPaths::findExecutable(QStringLiteral("omniform"));
+        if (coreExecutable.isEmpty())
+            coreExecutable = QCoreApplication::applicationDirPath() + QStringLiteral("/omniform");
+        if (coreExecutable.isEmpty())
+            coreExecutable = QStringLiteral("/usr/bin/omniform");
+    }
     QProcess versionProbe;
     versionProbe.start(coreExecutable, {QStringLiteral("--version")});
     if (!versionProbe.waitForStarted(5000) || !versionProbe.waitForFinished(5000)

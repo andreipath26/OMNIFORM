@@ -21,6 +21,29 @@ class IntegrationScriptTests(unittest.TestCase):
         ):
             self.assertTrue((ROOT / rel).exists(), f"Missing {rel}")
 
+    def test_compiled_platform_contract_is_present(self) -> None:
+        platform = ROOT / "platform" / "src"
+        integration = (platform / "integration.rs").read_text()
+        self.assertIn("pub fn install", integration)
+        self.assertIn("pub fn uninstall", integration)
+        self.assertIn("pub fn notify", integration)
+        self.assertIn("IntegrationOptions", integration)
+        linux = (platform / "linux.rs").read_text()
+        self.assertIn("nautilus/scripts/omniform", linux)
+        self.assertIn("kservices6/omniform.desktop", linux)
+        self.assertIn("Thunar/uca.xml", linux)
+        windows = (platform / "windows.rs").read_text()
+        self.assertIn("HKCU", windows)
+        self.assertIn("OMNIFORM.lnk", windows)
+        macos = (platform / "macos.rs").read_text()
+        self.assertIn("Library/Services/OMNIFORM.workflow", macos)
+        self.assertIn("document.wflow", macos)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "compiled Linux integration test requires Linux")
+    def test_linux_compiled_registration_contract_has_managed_marker(self) -> None:
+        source = (ROOT / "platform" / "src" / "linux.rs").read_text()
+        self.assertGreaterEqual(source.count("X-OMNIFORM-Managed=true"), 4)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux shell integration test requires Linux")
     def test_linux_integration_script_check_render_and_install_in_temp_home(self) -> None:
         script = ROOT / "integrations" / "linux" / "omniform-linux-integration.sh"

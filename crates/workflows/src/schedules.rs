@@ -53,15 +53,30 @@ impl ScheduleStore {
         };
         let mut out = Vec::new();
         for line in raw.lines() {
-            if line.trim().is_empty() {
+            if line.trim().is_empty() || line.starts_with('#') {
                 continue;
             }
             let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() != 4 {
-                continue;
+            if parts.len() != 4 || parts[0].trim().is_empty() || parts[1].trim().is_empty() {
+                return Err(WorkflowError::InvalidJson("invalid schedule record".into()));
             }
-            let interval_seconds = parts[2].parse::<u64>().unwrap_or(60).max(1);
-            let enabled = parts[3] == "true";
+            let interval_seconds = parts[2].parse::<u64>().map_err(|_| {
+                WorkflowError::InvalidJson("schedule interval must be an integer".into())
+            })?;
+            let enabled = match parts[3] {
+                "true" => true,
+                "false" => false,
+                _ => {
+                    return Err(WorkflowError::InvalidJson(
+                        "schedule enabled must be boolean".into(),
+                    ))
+                }
+            };
+            if interval_seconds == 0 {
+                return Err(WorkflowError::InvalidJson(
+                    "schedule interval must be > 0".into(),
+                ));
+            }
             out.push(ScheduleEntry {
                 id: parts[0].to_string(),
                 workflow_path: parts[1].to_string(),
@@ -94,8 +109,44 @@ impl ScheduleStore {
         Ok(true)
     }
 
+    /// Returns enabled schedules whose interval has elapsed. The last-run markers
+    /// are separate from the definition file so upgrading the schema is lossless.
+    pub fn due(&self, now: u64) -> Result<Vec<ScheduleEntry>, WorkflowError> {
+        Ok(self
+            .load_all()?
+            .into_iter()
+            .filter(|e| e.enabled && now.saturating_sub(self.last_run(&e.id)) >= e.interval_seconds)
+            .collect())
+    }
+    pub fn mark_run(&self, id: &str, now: u64) -> Result<(), WorkflowError> {
+        let p = self.path.with_file_name("schedule-runs.v1.tsv");
+        let mut rows = fs::read_to_string(&p)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.starts_with(&format!("{}\t", id)))
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        rows.push(format!("{}\t{}", id, now));
+        atomic(&p, format!("{}\n", rows.join("\n")).as_bytes())
+    }
+    fn last_run(&self, id: &str) -> u64 {
+        let p = self.path.with_file_name("schedule-runs.v1.tsv");
+        fs::read_to_string(p)
+            .unwrap_or_default()
+            .lines()
+            .find_map(|l| {
+                let (a, b) = l.split_once('\t')?;
+                if a == id {
+                    b.parse().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0)
+    }
+
     fn save_all(&self, list: &[ScheduleEntry]) -> Result<(), WorkflowError> {
-        let mut out = String::new();
+        let mut out = String::from("# omniform schedule store version=2\n");
         for e in list {
             out.push_str(&format!(
                 "{}\t{}\t{}\t{}\n",
@@ -105,8 +156,14 @@ impl ScheduleStore {
                 e.enabled
             ));
         }
-        fs::write(&self.path, out).map_err(|e| WorkflowError::InvalidJson(e.to_string()))
+        atomic(&self.path, out.as_bytes())
     }
+}
+
+fn atomic(path: &Path, data: &[u8]) -> Result<(), WorkflowError> {
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(&tmp, data).map_err(|e| WorkflowError::InvalidJson(e.to_string()))?;
+    fs::rename(tmp, path).map_err(|e| WorkflowError::InvalidJson(e.to_string()))
 }
 
 #[cfg(test)]
@@ -131,6 +188,44 @@ mod tests {
         assert_eq!(all[0].id, "nightly");
         assert!(store.remove("nightly").unwrap());
         assert!(store.load_all().unwrap().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_store_is_read_and_due_marker_prevents_repeat() {
+        let dir =
+            std::env::temp_dir().join(format!("omniform-sched-migrate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("schedules.tsv"), "legacy\twf.json\t5\ttrue\n").unwrap();
+        let store = ScheduleStore::new(&dir).unwrap();
+        assert_eq!(store.load_all().unwrap()[0].id, "legacy");
+        assert_eq!(store.due(10).unwrap().len(), 1);
+        store.mark_run("legacy", 10).unwrap();
+        assert!(store.due(10).unwrap().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn due_respects_interval_and_rejects_malformed_records() {
+        let dir =
+            std::env::temp_dir().join(format!("omniform-sched-invalid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("schedules.tsv"), "x\twf.json\t10\ttrue\n").unwrap();
+        let store = ScheduleStore::new(&dir).unwrap();
+        store.mark_run("x", 100).unwrap();
+        assert!(store.due(109).unwrap().is_empty());
+        assert_eq!(store.due(110).unwrap().len(), 1);
+        fs::write(
+            dir.join("schedules.tsv"),
+            "broken\twf.json\tnot-a-number\ttrue\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            store.load_all(),
+            Err(WorkflowError::InvalidJson(_))
+        ));
         let _ = fs::remove_dir_all(dir);
     }
 }

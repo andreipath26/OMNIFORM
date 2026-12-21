@@ -36,6 +36,7 @@ def main() -> int:
         ROOT / "packaging/macos/distribution.xml.in",
         ROOT / "packaging/flatpak/org.omniform.OMNIFORM.yml.in",
         ROOT / "packaging/arch/PKGBUILD.in",
+        ROOT / "packaging/scripts/verify-signatures.sh",
     ]
     for path in required:
         if not path.is_file():
@@ -64,6 +65,8 @@ def main() -> int:
     ):
         if "{{VERSION}}" not in template.read_text(encoding="utf-8"):
             fail(f"{template.relative_to(ROOT)} lacks a version marker")
+    if "{{CLI}}" not in (ROOT / "packaging/windows/installer.wxs.in").read_text(encoding="utf-8"):
+        fail("WiX template lacks a CLI source marker")
     flatpak = ROOT / "packaging/flatpak/org.omniform.OMNIFORM.yml.in"
     if "org.omniform.OMNIFORM" not in flatpak.read_text(encoding="utf-8"):
         fail("Flatpak manifest has an invalid app id")
@@ -81,7 +84,7 @@ def main() -> int:
         except (OSError, json.JSONDecodeError) as exc:
             fail(f"invalid build manifest: {exc}")
         artifacts = built.get("artifacts")
-        if built.get("product") != "OMNIFORM" or built.get("installers_built") is not False or not isinstance(artifacts, list):
+        if built.get("product") != "OMNIFORM" or not isinstance(artifacts, list):
             fail("invalid staged build manifest")
         listed = {}
         for line in checksums.read_text(encoding="utf-8").splitlines():
@@ -90,7 +93,11 @@ def main() -> int:
                 fail("malformed SHA256SUMS entry")
             listed[name] = digest
         for artifact in artifacts:
+            if not isinstance(artifact, dict) or not isinstance(artifact.get("name"), str):
+                fail("each staged artifact must have a name")
             path = artifact_dir / artifact["name"]
+            if path.parent != artifact_dir:
+                fail(f"artifact escapes staging directory: {artifact['name']}")
             if not path.is_file():
                 fail(f"missing staged artifact {artifact['name']}")
             digest = hashlib.sha256(path.read_bytes()).hexdigest()

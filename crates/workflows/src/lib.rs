@@ -7,7 +7,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
+pub mod plugins;
 pub mod schedules;
+pub mod service;
+pub mod watches;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkflowError {

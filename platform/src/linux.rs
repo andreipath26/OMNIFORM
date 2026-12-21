@@ -5,8 +5,11 @@
 //! and requires its explicit `--install` mode.
 
 use super::capabilities::{Capability, CapabilityEntry, CapabilityStatus, PlatformCapabilities};
+use super::integration::{IntegrationError, IntegrationOptions, IntegrationReport};
 use std::env;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopEnvironment {
@@ -121,6 +124,116 @@ pub fn registration_root(config_home: &Path) -> &Path {
     config_home
 }
 
+fn write_managed(
+    path: &Path,
+    content: &str,
+    executable: bool,
+    force: bool,
+) -> Result<(), IntegrationError> {
+    if path.exists() && !force {
+        let existing = fs::read_to_string(path).unwrap_or_default();
+        if !existing.contains("X-OMNIFORM-Managed=true") {
+            return Err(IntegrationError::UnsafePath(path.to_path_buf()));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(&temporary, content)?;
+    if executable {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755))?;
+    } else {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644))?;
+    }
+    fs::rename(temporary, path)?;
+    Ok(())
+}
+
+fn roots(options: &IntegrationOptions) -> (PathBuf, PathBuf) {
+    if let Some(root) = &options.root {
+        return (root.join("config"), root.join("data"));
+    }
+    let config = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from(".config"));
+    let data = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from(".local/share"));
+    (config, data)
+}
+
+pub fn install(options: &IntegrationOptions) -> Result<IntegrationReport, IntegrationError> {
+    let (config, data) = roots(options);
+    let exe = options.executable.to_string_lossy();
+    let files = vec![
+        (data.join("nautilus/scripts/omniform"), format!("#!/bin/sh\n# X-OMNIFORM-Managed=true\nexec \"{}\" \"$@\"\n", exe), true),
+        (data.join("kservices6/omniform.desktop"), format!("[Desktop Entry]\nType=Service\nX-OMNIFORM-Managed=true\nName=Process with OMNIFORM\nServiceTypes=KonqPopupMenu/Plugin\nMimeType=all/all;\nActions=omniform;\n\n[Desktop Action omniform]\nName=Process with OMNIFORM\nExec=\"{}\" %F\n", exe), false),
+        (config.join("Thunar/uca.xml"), format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- X-OMNIFORM-Managed=true -->\n<actions><action><icon>system-run</icon><name>Process with OMNIFORM</name><command>\"{}\" %F</command><patterns>*</patterns><directories/></action></actions>\n", exe), false),
+        (config.join("autostart/omniform-background.desktop"), format!("[Desktop Entry]\nType=Application\nX-OMNIFORM-Managed=true\nName=OMNIFORM background service\nExec=\"{}\" --background\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n", exe), false),
+    ];
+    let mut changed = Vec::new();
+    for (path, content, executable) in files {
+        write_managed(&path, &content, executable, options.force)?;
+        changed.push(path);
+    }
+    Ok(IntegrationReport {
+        platform: "linux",
+        supported: true,
+        native: true,
+        changed,
+    })
+}
+
+pub fn uninstall(options: &IntegrationOptions) -> Result<IntegrationReport, IntegrationError> {
+    let (config, data) = roots(options);
+    let paths = [
+        data.join("nautilus/scripts/omniform"),
+        data.join("kservices6/omniform.desktop"),
+        config.join("Thunar/uca.xml"),
+        config.join("autostart/omniform-background.desktop"),
+    ];
+    let mut changed = Vec::new();
+    for path in paths {
+        if path.exists() {
+            let content = fs::read_to_string(&path).unwrap_or_default();
+            if !content.contains("X-OMNIFORM-Managed=true") && !options.force {
+                return Err(IntegrationError::UnsafePath(path));
+            }
+            fs::remove_file(&path)?;
+            changed.push(path);
+        }
+    }
+    Ok(IntegrationReport {
+        platform: "linux",
+        supported: true,
+        native: true,
+        changed,
+    })
+}
+
+pub fn notify(title: &str, body: &str) -> Result<(), IntegrationError> {
+    let status = Command::new("notify-send")
+        .arg(title)
+        .arg(body)
+        .status()
+        .map_err(|error| IntegrationError::Native {
+            operation: "notify-send".into(),
+            detail: error.to_string(),
+        })?;
+    status
+        .success()
+        .then_some(())
+        .ok_or_else(|| IntegrationError::Native {
+            operation: "notify-send".into(),
+            detail: format!("exit status {status}"),
+        })
+}
+
 pub fn capabilities() -> PlatformCapabilities {
     const CAPABILITIES: &[CapabilityEntry] = &[
         CapabilityEntry {
@@ -171,5 +284,67 @@ mod tests {
     fn registration_root_is_the_supplied_path() {
         let path = Path::new("/tmp/omniform-config");
         assert_eq!(registration_root(path), path);
+    }
+
+    #[test]
+    fn compiled_install_and_uninstall_are_atomic_and_user_scoped() {
+        let root = std::env::temp_dir().join(format!("omniform-platform-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe = root.join("omniform");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&exe, b"binary").unwrap();
+        let mut options = IntegrationOptions::new(&exe);
+        options.root = Some(root.join("home"));
+        let report = super::install(&options).unwrap();
+        assert_eq!(report.changed.len(), 4);
+        assert!(report.changed.iter().all(|path| path.exists()));
+        let removed = super::uninstall(&options).unwrap();
+        assert_eq!(removed.changed.len(), 4);
+        assert!(removed.changed.iter().all(|path| !path.exists()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uninstall_refuses_an_unmanaged_registration() {
+        let root = std::env::temp_dir().join(format!(
+            "omniform-platform-linux-unmanaged-{}",
+            std::process::id()
+        ));
+        let exe = root.join("omniform");
+        std::fs::create_dir_all(root.join("home/data/nautilus/scripts")).unwrap();
+        std::fs::write(&exe, b"binary").unwrap();
+        let mut options = IntegrationOptions::new(&exe);
+        options.root = Some(root.join("home"));
+        let path = root.join("home/data/nautilus/scripts/omniform");
+        std::fs::write(&path, b"#!/bin/sh\n# user content\n").unwrap();
+        let error = super::uninstall(&options).unwrap_err();
+        assert!(matches!(error, IntegrationError::UnsafePath(found) if found == path));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "writes an isolated XDG profile and exercises the host registration path"]
+    fn native_host_install_round_trip() {
+        if std::env::var_os("OMNIFORM_NATIVE_INTEGRATION_TESTS").is_none() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "omniform-platform-linux-native-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let exe = root.join("omniform");
+        std::fs::write(&exe, b"binary").unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+        std::env::set_var("XDG_DATA_HOME", root.join("data"));
+        let options = IntegrationOptions::new(&exe);
+        let installed = super::install(&options).unwrap();
+        assert!(installed.native);
+        assert_eq!(installed.changed.len(), 4);
+        let removed = super::uninstall(&options).unwrap();
+        assert_eq!(removed.changed.len(), 4);
+        std::env::remove_var("XDG_CONFIG_HOME");
+        std::env::remove_var("XDG_DATA_HOME");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

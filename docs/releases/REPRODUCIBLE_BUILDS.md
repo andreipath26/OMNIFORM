@@ -1,8 +1,9 @@
 # Reproducible-build notes
 
-The release workflow currently builds unsigned CLI and desktop prototype
-artifacts. These requirements also define the release contract for future DEB,
-AppImage, MSI, and DMG builders.
+The release workflow builds native package formats and fails closed when the
+required detached-signing key is absent. macOS PKG builds additionally require
+an Apple Installer signing identity. These requirements still define the
+reproducible-build contract for every package job.
 
 ## Required inputs
 

@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +187,25 @@ pub struct ValidatedCommand {
     pub args: Vec<String>,
 }
 
+/// Probes an allowlisted executable before a provider is started. A command
+/// that is merely named in policy is not considered capable until it responds
+/// successfully to `--version` or `--help`.
+pub fn require_executable(
+    policy: &ProviderCommandPolicy,
+    executable: &str,
+) -> Result<PathBuf, PolicyError> {
+    policy.validate(executable, std::iter::empty::<&str>())?;
+    let output = Command::new(executable)
+        .arg("--version")
+        .output()
+        .or_else(|_| Command::new(executable).arg("--help").output())
+        .map_err(|error| PolicyError::Io(format!("capability probe failed: {error}")))?;
+    if !output.status.success() {
+        return Err(PolicyError::UnsupportedCommand);
+    }
+    Ok(PathBuf::from(executable))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceBudget {
     pub cpu: CpuBudget,
@@ -347,6 +367,11 @@ mod tests {
             .unwrap();
         assert_eq!(command.args[1], "file with spaces");
         assert!(policy.validate("sh", []).is_err());
+    }
+    #[test]
+    fn executable_capability_probe_fails_closed_for_missing_binary() {
+        let policy = ProviderCommandPolicy::new(["definitely-not-an-omniform-binary"]);
+        assert!(require_executable(&policy, "definitely-not-an-omniform-binary").is_err());
     }
     #[test]
     fn validates_budgets() {

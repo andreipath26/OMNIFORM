@@ -6,6 +6,7 @@
 //! keeping the same contract.
 
 pub mod capabilities;
+pub mod integration;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -18,6 +19,7 @@ pub mod windows;
 pub mod unsupported;
 
 pub use capabilities::{Capability, CapabilityStatus, PlatformCapabilities};
+pub use integration::{IntegrationError, IntegrationOptions, IntegrationReport};
 
 /// Returns the capability report for the current host.
 pub fn current_capabilities() -> PlatformCapabilities {

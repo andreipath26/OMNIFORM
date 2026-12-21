@@ -1,5 +1,7 @@
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
+#include <QTemporaryDir>
 #include <iostream>
 #include "JobController.h"
 
@@ -20,6 +22,11 @@ int main(int argc, char **argv) {
     }
     if (ctrl.operationSupported(QStringLiteral("NonExistentOp"))) {
         return fail("NonExistentOp must not be supported");
+    }
+    if (!ctrl.operationSupported(QStringLiteral("Trim"))
+        || !ctrl.operationSupported(QStringLiteral("ImageRedact"))
+        || !ctrl.operationSupported(QStringLiteral("Normalize"))) {
+        return fail("media editor operations must be wired");
     }
     if (!ctrl.autoRename()) {
         return fail("autoRename must default to true");
@@ -42,6 +49,38 @@ int main(int argc, char **argv) {
     (void)ctrl.persistentJobsSummary();
     (void)ctrl.pluginsSummary();
     (void)ctrl.schedulesSummary();
+
+    QTemporaryDir temp;
+    if (!temp.isValid()) {
+        return fail("temporary test directory unavailable");
+    }
+    const QString input = temp.filePath(QStringLiteral("source.bin"));
+    QFile source(input);
+    if (!source.open(QIODevice::WriteOnly)) {
+        return fail("failed to create metadata source");
+    }
+    source.write("source");
+    source.close();
+    const QString metadataResult = ctrl.saveMetadata(input, QStringLiteral("Title"),
+                                                     QStringLiteral("Author"), QStringLiteral("Body"));
+    if (!metadataResult.startsWith(QStringLiteral("metadata saved:"))
+        || !QFile::exists(input + QStringLiteral(".omniform-metadata.json"))) {
+        return fail("metadata save must create a durable sidecar");
+    }
+    if (!ctrl.validateWorkflow({QStringLiteral("Input"), QStringLiteral("Output")})
+             .startsWith(QStringLiteral("workflow valid"))) {
+        return fail("valid workflow was rejected");
+    }
+    const QString workflow = temp.filePath(QStringLiteral("workflow.json"));
+    if (!ctrl.saveWorkflow(workflow, {QStringLiteral("Input"), QStringLiteral("Output")})
+             .startsWith(QStringLiteral("workflow saved:"))
+        || !QFile::exists(workflow)) {
+        return fail("workflow save must create a JSON file");
+    }
+    if (!ctrl.validateWorkflow({QStringLiteral("Input"), QStringLiteral("Input")})
+             .startsWith(QStringLiteral("workflow invalid:"))) {
+        return fail("duplicate workflow nodes must be rejected");
+    }
 
     ctrl.cancelJob();
     return 0;

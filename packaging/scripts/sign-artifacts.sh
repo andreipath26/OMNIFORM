@@ -36,8 +36,11 @@ if (( ${#artifacts[@]} == 0 )); then
   if (( required )); then exit 66; fi
   exit 0
 fi
+signed=0
 for artifact in "${artifacts[@]}"; do
-  [[ -f "$artifact" && "$artifact" != *.sig ]] || continue
+  [[ -f "$artifact" && "$artifact" != *.sig && "$(basename "$artifact")" != "SHA256SUMS" ]] || continue
   gpg --batch --yes --local-user "$key" --detach-sign --output "$artifact.sig" "$artifact"
+  signed=$((signed + 1))
 done
-echo "detached signatures generated"
+(( signed > 0 )) || { echo "no signable artifacts found" >&2; exit 66; }
+echo "detached signatures generated for $signed artifact(s)"
