@@ -2,6 +2,93 @@ use crate::runner::{build_spec, CommandRunner};
 use crate::{Capability, CommandSpec, Invocation, ProcessOutput, Provider, ProviderDescriptor, ProviderError, ProviderStatus, SystemCommandRunner};
 use std::path::{Path, PathBuf};
 
+/// Build an FFmpeg transcode invocation.
+///
+/// The returned values are kept as separate arguments and are never passed
+/// through a shell. `-y` is intentional: callers should choose a distinct
+/// output path or explicitly use the operation's overwrite semantics.
+pub fn ffmpeg_transcode(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<Invocation, ProviderError> {
+    let input = validate_input("ffmpeg", input.as_ref())?;
+    let output = validate_output("ffmpeg", output.as_ref(), &[input])?;
+    Ok(Invocation::new(vec!["-nostdin".to_owned(), "-y".to_owned(), "-i".to_owned(), input, output]))
+}
+
+/// Build an FFmpeg metadata/stream probe invocation producing JSON on stdout.
+pub fn ffmpeg_probe(input: impl AsRef<Path>) -> Result<Invocation, ProviderError> {
+    let input = validate_input("ffmpeg", input.as_ref())?;
+    Ok(Invocation::new(vec!["-v", "error", "-show_format", "-show_streams", "-of", "json", &input]))
+}
+
+/// Build an FFmpeg invocation that removes video and writes the audio stream.
+pub fn ffmpeg_extract_audio(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<Invocation, ProviderError> {
+    let input = validate_input("ffmpeg", input.as_ref())?;
+    let output = validate_output("ffmpeg", output.as_ref(), &[input])?;
+    Ok(Invocation::new(vec!["-nostdin".to_owned(), "-y".to_owned(), "-i".to_owned(), input, "-vn".to_owned(), output]))
+}
+
+/// Build a headless LibreOffice document-to-PDF conversion.
+///
+/// LibreOffice chooses the output filename from the input stem. The supplied
+/// output is therefore validated as the expected destination, while its
+/// parent directory is passed using `--outdir`.
+pub fn libreoffice_document_to_pdf(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<Invocation, ProviderError> {
+    let input = validate_input("libreoffice", input.as_ref())?;
+    let output_path = output.as_ref();
+    let output = validate_output("libreoffice", output_path, &[input])?;
+    if output_path.extension().and_then(|extension| extension.to_str()).map(|extension| extension.eq_ignore_ascii_case("pdf")) != Some(true) {
+        return Err(ProviderError::InvalidPath { provider: "libreoffice", path: output_path.to_path_buf(), message: "document output must use a .pdf extension" });
+    }
+    let outdir = output_path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    Ok(Invocation::new(vec!["--headless", "--convert-to", "pdf", "--outdir", path_text(outdir), input.as_str()]))
+}
+
+/// Build a QPDF page-merge invocation.
+pub fn qpdf_merge(inputs: &[impl AsRef<Path>], output: impl AsRef<Path>) -> Result<Invocation, ProviderError> {
+    if inputs.is_empty() {
+        return Err(ProviderError::InvalidPath { provider: "qpdf", path: PathBuf::new(), message: "merge requires at least one input" });
+    }
+    let inputs: Vec<String> = inputs.iter().map(|path| validate_input("qpdf", path.as_ref())).collect::<Result<_, _>>()?;
+    let output = validate_output("qpdf", output.as_ref(), &inputs)?;
+    let mut args = vec!["--empty".to_owned(), "--pages".to_owned()];
+    args.extend(inputs);
+    args.extend(["--".to_owned(), output]);
+    Ok(Invocation::new(args))
+}
+
+/// Build a QPDF structural validation invocation.
+pub fn qpdf_check(input: impl AsRef<Path>) -> Result<Invocation, ProviderError> {
+    let input = validate_input("qpdf", input.as_ref())?;
+    Ok(Invocation::new(vec!["--check", input.as_str()]))
+}
+
+fn validate_input(provider: &'static str, path: &Path) -> Result<String, ProviderError> {
+    validate_path(provider, path, "input path must not be empty")
+}
+
+fn validate_output(provider: &'static str, path: &Path, inputs: &[String]) -> Result<String, ProviderError> {
+    let output = validate_path(provider, path, "output path must not be empty")?;
+    if inputs.iter().any(|input| input == &output) {
+        return Err(ProviderError::InvalidPath { provider, path: path.to_path_buf(), message: "output path must differ from every input" });
+    }
+    Ok(output)
+}
+
+fn validate_path(provider: &'static str, path: &Path, empty_message: &'static str) -> Result<String, ProviderError> {
+    if path.as_os_str().is_empty() {
+        return Err(ProviderError::InvalidPath { provider, path: path.to_path_buf(), message: empty_message });
+    }
+    let text = path.to_string_lossy();
+    if text.contains('\0') {
+        return Err(ProviderError::InvalidPath { provider, path: path.to_path_buf(), message: "path must not contain NUL" });
+    }
+    if text.chars().any(|character| character.is_control()) {
+        return Err(ProviderError::InvalidPath { provider, path: path.to_path_buf(), message: "path must not contain control characters" });
+    }
+    Ok(text.into_owned())
+}
+
+fn path_text(path: &Path) -> String { path.to_string_lossy().into_owned() }
+
 const FFMPEG_CAPABILITIES: &[Capability] = &[
     Capability { id: "transcode", description: "Transcode audio and video" },
     Capability { id: "probe", description: "Inspect multimedia streams and metadata" },
