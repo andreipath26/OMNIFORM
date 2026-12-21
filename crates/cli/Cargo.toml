@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 [dependencies]
 omniform-core = { version = "0.1.0", path = "../core" }
+omniform-editors = { version = "0.1.0", path = "../editors" }
 omniform-platform = { version = "0.1.0", path = "../../platform" }
 omniform-providers = { version = "0.1.0", path = "../providers" }
 omniform-workflows = { version = "0.1.0", path = "../workflows" }

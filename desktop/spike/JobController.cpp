@@ -7,11 +7,11 @@ JobController::JobController(QString coreExecutable, QObject *parent)
     : QObject(parent), m_coreExecutable(std::move(coreExecutable)) {}
 
 bool JobController::operationSupported(const QString &operation) const {
-    return operation == QLatin1String("Metadata");
+    return operation == QLatin1String("Metadata") || operation == QLatin1String("Convert");
 }
 
 QString JobController::operationProvider(const QString &operation) const {
-    if (operation == QLatin1String("Metadata")) {
+    if (operation == QLatin1String("Metadata") || operation == QLatin1String("Convert")) {
         return QStringLiteral("omniform-core (local)");
     }
     return QStringLiteral("not registered");
@@ -46,6 +46,32 @@ void JobController::runOperation(const QString &operation, const QStringList &ur
         return;
     }
 
+    QStringList args;
+    if (operation == QLatin1String("Convert")) {
+        const QString &inputPath = localPaths.first();
+        QString targetExt;
+        if (inputPath.endsWith(QLatin1String(".csv"), Qt::CaseInsensitive)) {
+            targetExt = QStringLiteral(".jsonl");
+        } else if (inputPath.endsWith(QLatin1String(".tsv"), Qt::CaseInsensitive)) {
+            targetExt = QStringLiteral(".csv");
+        } else if (inputPath.endsWith(QLatin1String(".bmp"), Qt::CaseInsensitive)) {
+            targetExt = QStringLiteral(".ppm");
+        } else if (inputPath.endsWith(QLatin1String(".ppm"), Qt::CaseInsensitive)) {
+            targetExt = QStringLiteral(".bmp");
+        } else if (inputPath.endsWith(QLatin1String(".json"), Qt::CaseInsensitive)) {
+            targetExt = QStringLiteral(".formatted.json");
+        } else {
+            setState(QStringLiteral("failed"));
+            setProgress(0);
+            setOutput(QString());
+            setError(QStringLiteral("No default built-in target format for ") + inputPath);
+            return;
+        }
+        args << QStringLiteral("convert") << inputPath << (inputPath + targetExt);
+    } else {
+        args << QStringLiteral("inspect") << localPaths;
+    }
+
     if (m_process) {
         m_process->kill();
         m_process->deleteLater();
@@ -57,10 +83,6 @@ void JobController::runOperation(const QString &operation, const QStringList &ur
     setOutput(QString());
     setError(QString());
     setProviderStatus(operationProvider(operation));
-
-    QStringList args;
-    args.append(QStringLiteral("inspect"));
-    args.append(localPaths);
 
     m_process = new QProcess(this);
     connect(m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),

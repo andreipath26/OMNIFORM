@@ -1,9 +1,11 @@
 use omniform_core::data::{
-    bmp_to_ppm, csv_to_jsonl, csv_to_tsv, format_json, ppm_to_bmp, sha256_hex, tsv_to_csv,
+    bmp_to_ppm, csv_to_jsonl, csv_to_tsv, dedupe_lines, format_json, ppm_to_bmp, sha256_hex,
+    tsv_to_csv,
 };
 use omniform_core::graph::ConversionGraph;
 use omniform_core::store::JobStore;
 use omniform_core::{atomic_write, inspect_file, Job, VERSION};
+use omniform_editors::{EditorOperation, JobPlan, OverwritePolicy};
 use omniform_providers::{
     ffmpeg, ffmpeg_transcode, libreoffice, libreoffice_document_to_pdf, qpdf, qpdf_check, Provider,
     SystemCommandRunner,
@@ -23,6 +25,9 @@ fn main() -> ExitCode {
         Some("inspect") => inspect(args.collect()),
         Some("doctor") => doctor(),
         Some("convert") => convert(args.collect()),
+        Some("batch") => batch_convert(args.collect()),
+        Some("dedupe") => dedupe_cmd(args.collect()),
+        Some("copy") => copy_cmd(args.collect()),
         Some("hash") => hash_files(args.collect()),
         Some("graph") => query_graph(args.collect()),
         Some("workflow") => run_workflow_cmd(args.collect()),
@@ -466,9 +471,161 @@ fn list_jobs(args: Vec<String>) -> ExitCode {
     }
 }
 
+fn batch_convert(args: Vec<String>) -> ExitCode {
+    let mut to_ext: Option<String> = None;
+    let mut outdir: Option<PathBuf> = None;
+    let mut force = false;
+    let mut inputs = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--to" => to_ext = iter.next(),
+            "--outdir" => outdir = iter.next().map(PathBuf::from),
+            "--force" | "-f" => force = true,
+            _ => inputs.push(PathBuf::from(arg)),
+        }
+    }
+    let Some(ext) = to_ext else {
+        eprintln!("usage: omniform batch <FILE>... --to <EXT> [--outdir <DIR>] [--force]");
+        return ExitCode::from(2);
+    };
+    if inputs.is_empty() {
+        eprintln!("batch requires at least one input file");
+        return ExitCode::from(2);
+    }
+    match execute_batch(&inputs, &ext, outdir.as_deref(), force) {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("batch failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn execute_batch(
+    inputs: &[PathBuf],
+    to_ext: &str,
+    outdir: Option<&Path>,
+    force: bool,
+) -> Result<Vec<String>, String> {
+    let ext = to_ext.trim_start_matches('.').to_ascii_lowercase();
+    if ext.is_empty() {
+        return Err("target extension must not be empty".into());
+    }
+    if let Some(dir) = outdir {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let mut summaries = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let stem = input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("invalid input filename: {}", input.display()))?;
+        let target_dir = outdir.unwrap_or_else(|| input.parent().unwrap_or_else(|| Path::new(".")));
+        let output = target_dir.join(format!("{stem}.{ext}"));
+        summaries.push(execute_convert(input, &output, force, false)?);
+    }
+    Ok(summaries)
+}
+
+fn dedupe_cmd(args: Vec<String>) -> ExitCode {
+    let mut force = false;
+    let mut positional = Vec::new();
+    for arg in args {
+        if arg == "--force" || arg == "-f" {
+            force = true;
+        } else {
+            positional.push(arg);
+        }
+    }
+    if positional.len() != 2 {
+        eprintln!("usage: omniform dedupe <INPUT> <OUTPUT> [--force]");
+        return ExitCode::from(2);
+    }
+    let input = Path::new(&positional[0]);
+    let output = Path::new(&positional[1]);
+    if input == output {
+        eprintln!("dedupe failed: output path must differ from input path");
+        return ExitCode::from(1);
+    }
+    if output.exists() {
+        if !force {
+            eprintln!("dedupe failed: output already exists: {}", output.display());
+            return ExitCode::from(1);
+        }
+        if let Err(err) = fs::remove_file(output) {
+            eprintln!("dedupe failed: {err}");
+            return ExitCode::from(1);
+        }
+    }
+    match fs::read_to_string(input) {
+        Ok(content) => {
+            let deduped = dedupe_lines(&content);
+            if let Err(err) = atomic_write(output, deduped.as_bytes()) {
+                eprintln!("dedupe failed: {err}");
+                return ExitCode::from(1);
+            }
+            println!("deduplicated {} -> {}", input.display(), output.display());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("dedupe failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn copy_cmd(args: Vec<String>) -> ExitCode {
+    let mut backup = false;
+    let mut positional = Vec::new();
+    for arg in args {
+        if arg == "--backup" {
+            backup = true;
+        } else {
+            positional.push(arg);
+        }
+    }
+    if positional.len() != 2 {
+        eprintln!("usage: omniform copy <INPUT> <OUTPUT> [--backup]");
+        return ExitCode::from(2);
+    }
+    let policy = if backup {
+        OverwritePolicy::BackupThenReplace
+    } else {
+        OverwritePolicy::Never
+    };
+    let plan = match JobPlan::build(
+        Path::new(&positional[0]),
+        Path::new(&positional[1]),
+        EditorOperation::Copy,
+        policy,
+    ) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("copy failed: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    match plan.execute_copy() {
+        Ok(()) => {
+            println!("copied {} -> {}", positional[0], positional[1]);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("copy failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn print_help() {
     println!(
-        "OMNIFORM {VERSION}\n\nUSAGE:\n    omniform inspect <FILE>...\n    omniform convert <INPUT> <OUTPUT> [--force] [--compact]\n    omniform hash <FILE>...\n    omniform graph <FROM> [<TO>]\n    omniform workflow <WORKFLOW_JSON>\n    omniform jobs [--dir <STATE_DIR>]\n    omniform doctor\n    omniform --version\n    omniform --help\n\nCOMMANDS:\n    inspect    Detect file kind, MIME type and basic metadata\n    convert    Convert a file non-destructively with loss awareness\n    hash       Compute SHA-256 checksums\n    graph      Query supported conversion paths and loss profiles\n    workflow   Validate and execute a local workflow DAG JSON file\n    jobs       Inspect and recover persisted job records\n    doctor     Check the local runtime, temp workspace, and providers"
+        "OMNIFORM {VERSION}\n\nUSAGE:\n    omniform inspect <FILE>...\n    omniform convert <INPUT> <OUTPUT> [--force] [--compact]\n    omniform batch <FILE>... --to <EXT> [--outdir <DIR>] [--force]\n    omniform dedupe <INPUT> <OUTPUT> [--force]\n    omniform copy <INPUT> <OUTPUT> [--backup]\n    omniform hash <FILE>...\n    omniform graph <FROM> [<TO>]\n    omniform workflow <WORKFLOW_JSON>\n    omniform jobs [--dir <STATE_DIR>]\n    omniform doctor\n    omniform --version\n    omniform --help\n\nCOMMANDS:\n    inspect    Detect file kind, MIME type and basic metadata\n    convert    Convert a file non-destructively with loss awareness\n    batch      Batch-convert multiple files to a target extension\n    dedupe     Deduplicate lines in a text file atomically\n    copy       Byte-preserving atomic copy with optional backup\n    hash       Compute SHA-256 checksums\n    graph      Query supported conversion paths and loss profiles\n    workflow   Validate and execute a local workflow DAG JSON file\n    jobs       Inspect and recover persisted job records\n    doctor     Check the local runtime, temp workspace, and providers"
     );
 }
 
@@ -516,6 +673,30 @@ mod tests {
         let report = execute_workflow(&wf, &BTreeMap::new(), &NoCancel, &mut exec).unwrap();
         assert_eq!(report.statuses.len(), 2);
         assert_eq!(fs::read_to_string(&output).unwrap(), "col1\tcol2\n1\t2");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cli_batch_converts_multiple_files_into_outdir() {
+        let dir = env::temp_dir().join(format!("omniform-cli-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let outdir = dir.join("out");
+        fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("a.csv");
+        let f2 = dir.join("b.csv");
+        fs::write(&f1, "k,v\n1,2\n").unwrap();
+        fs::write(&f2, "k,v\n3,4\n").unwrap();
+
+        let res = execute_batch(&[f1, f2], "tsv", Some(&outdir), false).unwrap();
+        assert_eq!(res.len(), 2);
+        assert_eq!(
+            fs::read_to_string(outdir.join("a.tsv")).unwrap(),
+            "k\tv\n1\t2"
+        );
+        assert_eq!(
+            fs::read_to_string(outdir.join("b.tsv")).unwrap(),
+            "k\tv\n3\t4"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }
