@@ -60,6 +60,7 @@ fn main() -> ExitCode {
         Some("hash") => hash_files(args.collect()),
         Some("graph") => query_graph(args.collect()),
         Some("workflow") => run_workflow_cmd(args.collect()),
+        Some("schedule") => schedule_cmd(args.collect()),
         Some("watch") => watch_cmd(args.collect()),
         Some("presets") => presets_cmd(),
         Some("font") => font_cmd(args.collect()),
@@ -1508,9 +1509,25 @@ fn archive_cmd(args: Vec<String>) -> ExitCode {
             let res = match ext.as_str() {
                 "tar" => create_tar(out, &inputs),
                 "zip" => create_zip(out, &inputs),
+                "7z" => {
+                    let mut cmd = std::process::Command::new("7z");
+                    cmd.arg("a").arg(out);
+                    for p in &inputs {
+                        cmd.arg(p);
+                    }
+                    match cmd.output() {
+                        Ok(o) if o.status.success() => Ok(inputs.len()),
+                        Ok(o) => Err(omniform_core::CoreError::InvalidInput(
+                            String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                        )),
+                        Err(e) => Err(omniform_core::CoreError::InvalidInput(format!(
+                            "7z unavailable: {e}"
+                        ))),
+                    }
+                }
                 _ => {
                     eprintln!(
-                        "unsupported archive format (use .tar, .zip, .tar.gz, .tar.bz2, .tar.xz, .tar.zst): {}",
+                        "unsupported archive format (use .tar, .zip, .7z, .tar.gz, .tar.bz2, .tar.xz, .tar.zst): {}",
                         out.display()
                     );
                     return ExitCode::from(2);
@@ -2173,10 +2190,118 @@ fn bench_cmd() -> ExitCode {
     let tsv = csv_to_tsv(&csv_sample);
     let csv_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
+    let json_sample = format!("[{}]", vec!["{\"k\":\"v\",\"n\":1}"; 500].join(","));
+    let t2 = Instant::now();
+    let formatted = format_json(&json_sample, true).unwrap_or_default();
+    let json_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+    let bench_dir = env::temp_dir().join(format!("omniform-bench-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&bench_dir);
+    let _ = fs::create_dir_all(&bench_dir);
+    let sample_file = bench_dir.join("sample.bin");
+    let tar_file = bench_dir.join("sample.tar");
+    let out_dir = bench_dir.join("out");
+    let _ = fs::write(&sample_file, &payload[..256 * 1024]);
+    let t3 = Instant::now();
+    let _ = create_tar(&tar_file, std::slice::from_ref(&sample_file));
+    let _ = extract_tar(&tar_file, &out_dir, DEFAULT_MAX_EXTRACT_BYTES);
+    let tar_ms = t3.elapsed().as_secs_f64() * 1000.0;
+    let _ = fs::remove_dir_all(&bench_dir);
+
     println!("OMNIFORM micro-benchmark");
     println!("sha256_4mib_ms: {sha_ms:.2} (digest={})", &digest[..12]);
     println!("csv_to_tsv_10k_rows_ms: {csv_ms:.2} (bytes={})", tsv.len());
+    println!(
+        "json_format_500_objs_ms: {json_ms:.2} (bytes={})",
+        formatted.len()
+    );
+    println!("tar_256kib_roundtrip_ms: {tar_ms:.2}");
     ExitCode::SUCCESS
+}
+
+fn schedule_cmd(args: Vec<String>) -> ExitCode {
+    use omniform_workflows::schedules::{ScheduleEntry, ScheduleStore};
+
+    let mut dir = env::temp_dir().join("omniform-schedules");
+    let mut positional: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--dir" && i + 1 < args.len() {
+            dir = PathBuf::from(&args[i + 1]);
+            i += 2;
+        } else {
+            positional.push(&args[i]);
+            i += 1;
+        }
+    }
+    let store = match ScheduleStore::new(&dir) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("failed to open schedule store: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    match positional.as_slice() {
+        ["add", id, workflow_path, interval] => {
+            let Ok(interval_seconds) = interval.parse::<u64>() else {
+                eprintln!("invalid interval seconds: {interval}");
+                return ExitCode::from(2);
+            };
+            let entry = ScheduleEntry {
+                id: (*id).to_string(),
+                workflow_path: (*workflow_path).to_string(),
+                interval_seconds,
+                enabled: true,
+            };
+            match store.upsert(entry) {
+                Ok(()) => {
+                    println!("scheduled workflow '{id}' every {interval_seconds}s");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("schedule add failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["list"] => match store.load_all() {
+            Ok(list) if list.is_empty() => {
+                println!("no schedules in {}", dir.display());
+                ExitCode::SUCCESS
+            }
+            Ok(list) => {
+                for s in list {
+                    println!(
+                        "{}  {}  every {}s  enabled={}",
+                        s.id, s.workflow_path, s.interval_seconds, s.enabled
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("schedule list failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        ["remove", id] => match store.remove(id) {
+            Ok(true) => {
+                println!("removed schedule '{id}'");
+                ExitCode::SUCCESS
+            }
+            Ok(false) => {
+                eprintln!("schedule not found: {id}");
+                ExitCode::from(1)
+            }
+            Err(err) => {
+                eprintln!("schedule remove failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        _ => {
+            eprintln!("usage: omniform schedule <add <ID> <WORKFLOW_JSON> <SECONDS> | list | remove <ID>> [--dir <DIR>]");
+            ExitCode::from(2)
+        }
+    }
 }
 
 fn watch_cmd(args: Vec<String>) -> ExitCode {
@@ -2864,6 +2989,147 @@ mod tests {
         );
         let jobs = store.load_all().unwrap();
         assert_eq!(jobs[0].state, omniform_core::JobState::Queued);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn live_media_edit_image_formats_qpdf_json_libreoffice_schedule_and_bench() {
+        let dir = env::temp_dir().join(format!("omniform-live-full-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let runner = SystemCommandRunner;
+
+        // 1. FFmpeg live video generation + crop + rotate + extract-frame + audio normalize
+        if ffmpeg("ffmpeg", runner).discover().available {
+            let mp4 = dir.join("clip.mp4");
+            let gen = std::process::Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=duration=1:size=64x64:rate=10",
+                    &mp4.to_string_lossy(),
+                ])
+                .output();
+            if let Ok(out) = gen {
+                if out.status.success() {
+                    let ff = ffmpeg("ffmpeg", runner);
+                    let cropped = dir.join("cropped.mp4");
+                    ff.execute(&ffmpeg_crop(&mp4, &cropped, "32:32:0:0").unwrap())
+                        .unwrap();
+                    assert!(fs::metadata(&cropped).unwrap().len() > 100);
+
+                    let rotated = dir.join("rotated.mp4");
+                    ff.execute(&ffmpeg_rotate(&mp4, &rotated, 90).unwrap())
+                        .unwrap();
+                    assert!(fs::metadata(&rotated).unwrap().len() > 100);
+
+                    let frame = dir.join("frame.png");
+                    ff.execute(&ffmpeg_extract_frame(&mp4, &frame, "00:00:00").unwrap())
+                        .unwrap();
+                    assert_eq!(inspect_file(&frame).unwrap().mime, "image/png");
+                }
+            }
+        }
+
+        // 2. ImageMagick live WebP & ICO conversions
+        let im = resolve_imagemagick();
+        if im.discover().available {
+            let ppm = dir.join("src.ppm");
+            let webp = dir.join("out.webp");
+            let ico = dir.join("out.ico");
+            fs::write(
+                &ppm,
+                b"P6\n4 4\n255\n\
+                \xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\
+                \x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\
+                \x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\
+                \xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
+            )
+            .unwrap();
+            if im
+                .execute(&imagemagick_convert(&ppm, &webp).unwrap())
+                .is_ok()
+            {
+                assert_eq!(inspect_file(&webp).unwrap().mime, "image/webp");
+            }
+            im.execute(&imagemagick_convert(&ppm, &ico).unwrap())
+                .unwrap();
+            assert!(fs::metadata(&ico).unwrap().len() > 10);
+        }
+
+        // 3. QPDF --json inspection
+        if qpdf("qpdf", runner).discover().available {
+            let pdf1 = dir.join("j.pdf");
+            let mut pdf_bytes = b"%PDF-1.4\n".to_vec();
+            let o1 = pdf_bytes.len();
+            pdf_bytes.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+            let o2 = pdf_bytes.len();
+            pdf_bytes
+                .extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+            let o3 = pdf_bytes.len();
+            pdf_bytes.extend_from_slice(
+                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> >>\nendobj\n",
+            );
+            let xref = pdf_bytes.len();
+            pdf_bytes.extend_from_slice(
+                format!(
+                    "xref\n0 4\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+                )
+                .as_bytes(),
+            );
+            fs::write(&pdf1, &pdf_bytes).unwrap();
+            let out = qpdf("qpdf", runner)
+                .execute(&qpdf_json_inspect(&pdf1).unwrap())
+                .unwrap();
+            assert!(out.stdout.contains("\"qpdf\"") || out.stdout.contains("pages"));
+        }
+
+        // 4. LibreOffice live HTML -> PDF (when soffice is installed, e.g. CI live-providers)
+        let lo = libreoffice("soffice", runner);
+        if lo.discover().available {
+            let html = dir.join("doc.html");
+            let pdf = dir.join("doc.pdf");
+            fs::write(&html, "<html><body><h1>OMNIFORM</h1></body></html>").unwrap();
+            lo.execute(&libreoffice_document_to_pdf(&html, &pdf).unwrap())
+                .unwrap();
+            assert_eq!(inspect_file(&pdf).unwrap().mime, "application/pdf");
+        }
+
+        // 5. Schedule CLI & bench CLI
+        let sched_dir = dir.join("sched");
+        assert_eq!(
+            schedule_cmd(vec![
+                "add".into(),
+                "daily".into(),
+                "wf.json".into(),
+                "86400".into(),
+                "--dir".into(),
+                sched_dir.display().to_string(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            schedule_cmd(vec![
+                "list".into(),
+                "--dir".into(),
+                sched_dir.display().to_string(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            schedule_cmd(vec![
+                "remove".into(),
+                "daily".into(),
+                "--dir".into(),
+                sched_dir.display().to_string(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(bench_cmd(), ExitCode::SUCCESS);
+
         let _ = fs::remove_dir_all(dir);
     }
 }

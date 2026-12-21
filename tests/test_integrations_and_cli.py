@@ -83,6 +83,7 @@ class IntegrationScriptTests(unittest.TestCase):
             "packaging/scripts/build_rpm.sh",
             "packaging/scripts/build_appimage.sh",
             "packaging/scripts/build_arch.sh",
+            "packaging/scripts/build_dmg.sh",
         ):
             path = ROOT / rel
             self.assertTrue(path.exists(), f"Missing {path}")

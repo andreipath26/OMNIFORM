@@ -39,6 +39,10 @@ int main(int argc, char **argv) {
         return fail("refreshProviders should populate doctorSummary");
     }
 
+    (void)ctrl.persistentJobsSummary();
+    (void)ctrl.pluginsSummary();
+    (void)ctrl.schedulesSummary();
+
     ctrl.cancelJob();
     return 0;
 }
