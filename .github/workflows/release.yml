@@ -1,4 +1,4 @@
-name: Release packaging smoke
+name: Release build and validation
 
 on:
   workflow_dispatch:
@@ -9,44 +9,100 @@ on:
 permissions:
   contents: read
 
-# This workflow validates release metadata and installer smoke definitions.
-# It deliberately does not build or publish installers.
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  metadata:
-    name: Validate release metadata
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+            architecture: x86_64
+            cli: target/release/omniform
+            desktop: build/desktop/omniform-spike
+          - os: windows-latest
+            platform: windows
+            architecture: x86_64
+            cli: target/release/omniform.exe
+            desktop: build/desktop/omniform-spike.exe
+          - os: macos-13
+            platform: macos
+            architecture: x86_64
+            cli: target/release/omniform
+            desktop: build/desktop/omniform-spike
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install desktop build prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes cmake ninja-build
+      - name: Install Qt 6
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.2"
+          modules: "qtquickcontrols2"
+          cache: true
+      - name: Build Rust CLI
+        run: cargo build --locked --release -p omniform
+      - name: Verify CLI smoke command
+        shell: bash
+        run: |
+          set -euo pipefail
+          "${{ matrix.cli }}" --version
+          "${{ matrix.cli }}" --help >/dev/null
+      - name: Configure desktop prototype
+        shell: bash
+        run: cmake -S desktop/spike -B build/desktop -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build desktop prototype
+        shell: bash
+        run: cmake --build build/desktop --config Release --parallel
+      - name: Stage artifacts and validate manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          python packaging/scripts/stage_release.py \
+            --platform "${{ matrix.platform }}" \
+            --architecture "${{ matrix.architecture }}" \
+            --cli "${{ matrix.cli }}" \
+            --desktop "${{ matrix.desktop }}" \
+            --output dist \
+            --source-revision "$GITHUB_SHA"
+          python packaging/scripts/validate_release.py --artifact-dir dist
+      - name: Upload unsigned build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: omniform-${{ matrix.platform }}-${{ matrix.architecture }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  aggregate:
+    name: Validate release build set
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Validate packaging scaffolding
+      - name: Validate repository release metadata
         run: python packaging/scripts/validate_release.py
-      - name: Check shell syntax
+      - name: Check packaging script syntax
         run: bash -n packaging/scripts/checksums.sh packaging/scripts/sign-artifacts.sh
-      - name: Verify installer builds are not claimed
-        run: '! grep -R -E "installers_built[[:space:]]*=[[:space:]]*true" packaging'
-
-  installer-smoke:
-    name: Installer smoke definition (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Confirm platform metadata exists
-        shell: bash
+      - name: Verify publishing remains absent
         run: |
-          set -euo pipefail
-          test -f packaging/release-manifest.toml
-          test -f packaging/deb/control.in
-          test -f packaging/appimage/AppRun.in
-          test -f packaging/windows/installer.wxs.in
-          test -f packaging/macos/Info.plist.in
-      - name: Report scaffolding-only status
-        shell: bash
-        run: |
-          echo "Installer smoke definitions are present."
-          echo "No DEB, AppImage, MSI, or DMG was built by this workflow."
+          ! grep -R -E "uses:.*softprops/action-gh-release|gh release create|installers_built[[:space:]]*=[[:space:]]*true" .github/workflows packaging
+      - name: Report successful build validation
+        run: echo "All platform build and artifact-validation jobs passed; no release was published."
