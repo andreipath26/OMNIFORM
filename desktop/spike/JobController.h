@@ -33,6 +33,12 @@ public:
     Q_INVOKABLE QString operationProvider(const QString &operation) const;
     Q_INVOKABLE QStringList availableTargets(const QString &urlOrPath) const;
     Q_INVOKABLE QString previewFile(const QString &urlOrPath) const;
+    Q_INVOKABLE QString persistentJobsSummary() const;
+    Q_INVOKABLE QString clearPersistentJobs();
+    Q_INVOKABLE QString pluginsSummary() const;
+    Q_INVOKABLE QString schedulesSummary() const;
+    Q_INVOKABLE QString aiRuntimesSummary() const;
+    Q_INVOKABLE QString revokeAiProvider(const QString &providerId);
     Q_INVOKABLE void runOperation(const QString &operation, const QStringList &urls);
     Q_INVOKABLE void runConvert(const QString &url, const QString &targetExt);
     Q_INVOKABLE void retryLastJob();

@@ -67,6 +67,34 @@ class IntegrationScriptTests(unittest.TestCase):
             )
             self.assertEqual(install.returncode, 0, install.stdout + install.stderr)
 
+            uninstall = subprocess.run(
+                ["bash", str(script), "--uninstall"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(uninstall.returncode, 0, uninstall.stdout + uninstall.stderr)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "bash syntax check requires Linux")
+    def test_packaging_scripts_have_valid_bash_syntax(self) -> None:
+        for rel in (
+            "packaging/scripts/build_deb.sh",
+            "packaging/scripts/build_rpm.sh",
+            "packaging/scripts/build_appimage.sh",
+            "packaging/scripts/build_arch.sh",
+            "packaging/scripts/build_dmg.sh",
+        ):
+            path = ROOT / rel
+            self.assertTrue(path.exists(), f"Missing {path}")
+            syntax = subprocess.run(
+                ["bash", "-n", str(path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

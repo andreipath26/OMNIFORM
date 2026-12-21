@@ -24,17 +24,17 @@ jobs:
             platform: linux
             architecture: x86_64
             cli: target/release/omniform
-            desktop: build/desktop/omniform-spike
+            desktop: build/desktop/omniform-desktop
           - os: windows-latest
             platform: windows
             architecture: x86_64
             cli: target/release/omniform.exe
-            desktop: build/desktop/omniform-spike.exe
+            desktop: build/desktop/omniform-desktop.exe
           - os: macos-13
             platform: macos
             architecture: x86_64
             cli: target/release/omniform
-            desktop: build/desktop/omniform-spike
+            desktop: build/desktop/omniform-desktop
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,7 +64,7 @@ jobs:
           "${{ matrix.cli }}" --help >/dev/null
       - name: Configure desktop prototype
         shell: bash
-        run: cmake -S desktop/spike -B build/desktop -G Ninja -DCMAKE_BUILD_TYPE=Release
+          run: cmake -S desktop -B build/desktop -G Ninja -DCMAKE_BUILD_TYPE=Release
       - name: Build desktop prototype
         shell: bash
         run: cmake --build build/desktop --config Release --parallel

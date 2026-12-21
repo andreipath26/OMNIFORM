@@ -8,7 +8,7 @@ fn manifest(path: std::path::PathBuf) -> ModelManifest {
         version: "1.0.0".into(),
         format: ModelFormat::Onnx,
         artifact: path,
-        sha256: Some("a".repeat(64)),
+        sha256: Some("f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d".into()),
         capabilities: vec![ModelCapability {
             task: Task::Transcription,
             input_mime: "audio/wav",

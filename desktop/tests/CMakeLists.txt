@@ -1,0 +1,35 @@
+add_executable(omniform-desktop-smoke-core ../spike/smoke_core.cpp)
+
+add_test(NAME omniform-desktop-production-qml-smoke
+    COMMAND ${CMAKE_COMMAND} -E env
+        QT_QPA_PLATFORM=offscreen
+        OMNIFORM_SMOKE=1
+        $<TARGET_FILE:omniform-desktop>
+        $<TARGET_FILE:omniform-desktop-smoke-core>
+)
+set_tests_properties(omniform-desktop-production-qml-smoke PROPERTIES
+    TIMEOUT 20 LABELS "desktop;qml;production;smoke"
+)
+
+add_executable(omniform-desktop-controller-test
+    ../spike/controller_test.cpp
+    ../spike/JobController.cpp
+    ../spike/JobController.h
+)
+target_link_libraries(omniform-desktop-controller-test PRIVATE Qt6::Core)
+target_include_directories(omniform-desktop-controller-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../spike)
+add_test(NAME omniform-desktop-controller-contract
+    COMMAND $<TARGET_FILE:omniform-desktop-controller-test>
+        $<TARGET_FILE:omniform-desktop-smoke-core>
+)
+set_tests_properties(omniform-desktop-controller-contract PROPERTIES
+    TIMEOUT 20 LABELS "desktop;controller;contract"
+)
+
+add_test(NAME omniform-desktop-qml-contract
+    COMMAND ${CMAKE_COMMAND} -DMAIN_QML=${CMAKE_CURRENT_SOURCE_DIR}/../app/Main.qml
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/qml_contract.cmake
+)
+set_tests_properties(omniform-desktop-qml-contract PROPERTIES
+    LABELS "desktop;qml;contract"
+)

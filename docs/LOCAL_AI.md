@@ -1,0 +1,54 @@
+# OMNIFORM Local AI & User-Owned Models
+
+OMNIFORM is **offline-first**: AI assists the deterministic Rust conversion engine and never replaces or bypasses it. No models are downloaded silently, and no network requests or file uploads occur without explicit user configuration and consent.
+
+## Local Model Catalog
+
+Built-in profiles in `omniform-local-ai::catalog`:
+
+- `qwen3-0.6b` — Fast command router (`llama.cpp/gguf`, recommended)
+- `qwen3-1.7b` — Multi-step workflow planner (`llama.cpp/gguf`, recommended)
+- `functiongemma-270m` — Specialized OMNIFORM action router (`llama.cpp/gguf`, recommended)
+- `pp-ocrv5-mobile` — OCR and document layout extraction (`onnxruntime`, recommended)
+- `whisper-tiny` / `whisper-base` — Offline transcription and voice commands (`whisper.cpp`)
+- `multilingual-e5-small` — Multilingual semantic embeddings (`onnxruntime`, optional)
+- `mobileclip-s0` — Visual embeddings and image tagging (`onnxruntime`, optional)
+- `florence-2-base` — Document/image understanding (`onnxruntime`, experimental)
+
+## Strict AI Action-Plan Contract
+
+Models propose JSON action plans; only the Rust core validates and executes them (`omniform-local-ai::plan`):
+
+- Allowlisted operations only (`inspect`, `convert`, `batch_convert`, `resize`, `crop`, `rotate`, `compress`, `extract`, `merge`, `split`, `transcribe`, `ocr`, `metadata_inspect`, `metadata_strip`, `archive_create`, `archive_extract`, `workflow_create`, `search`).
+- Rejects shell metacharacters, `..` path traversal, out-of-scope paths, unapproved `network_required: true`, destructive operations without `requires_confirmation: true`, and oversized plans (> 64 KiB).
+
+## User-Owned Remote Providers & API-Key Security
+
+Supported compatibility types: `openai-compatible`, `openrouter`, `anthropic`, `google-gemini`, `ollama`, `lm-studio`, `custom`.
+
+- **No plaintext secrets on disk**: `ai-providers.json` stores only non-secret credential references (e.g. `omniform/provider/openai-compatible/my-openai`).
+- **Native credential stores**: Linux `secret-tool` (libsecret), macOS `security` (Keychain), Windows `cmdkey` (Credential Manager). If unavailable, OMNIFORM fails clearly without falling back to plaintext files.
+- **No CLI-arg secrets**: `--api-key` is rejected on the CLI. Use `OMNIFORM_AI_API_KEY` or `--stdin`.
+- **Explicit network & data consent**: Remote access is disabled by default and requires explicit enablement and consent, revocable via `omniform ai provider revoke <ID>`.
+
+## CLI Usage
+
+```bash
+omniform ai models
+omniform ai models --installed
+omniform ai models inspect qwen3-0.6b
+omniform ai runtimes
+omniform ai check /path/to/model.onnx --sha256 <64-hex-chars>
+omniform ai plan validate plan.json
+omniform ai plan explain plan.json
+omniform ai providers
+OMNIFORM_AI_API_KEY=... omniform ai provider add --id my-openai --endpoint https://api.openai.com/v1 --model gpt-4o-mini --api-type openai-compatible --network-permitted
+omniform ai provider status my-openai
+omniform ai provider test my-openai
+omniform ai provider revoke my-openai
+omniform ai provider remove my-openai
+```
+
+## Missing Runtime Behavior
+
+Runtime adapters (`onnxruntime`, `whisper.cpp`, `llama.cpp`) probe the local system and report explicit `runtime unavailable` errors when missing. OMNIFORM never simulates or fakes AI inference.

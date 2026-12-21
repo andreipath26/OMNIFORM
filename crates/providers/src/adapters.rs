@@ -550,6 +550,26 @@ pub fn ffmpeg_subtitles(
     ]))
 }
 
+/// Build a QPDF `--json` structural, form, and metadata inspection invocation.
+pub fn qpdf_json_inspect(input: impl AsRef<Path>) -> Result<Invocation, ProviderError> {
+    let input = validate_input("qpdf", input.as_ref())?;
+    Ok(Invocation::new(vec!["--json".to_owned(), input]))
+}
+
+/// Build a Tesseract OCR invocation producing a searchable PDF (`output_stem.pdf`).
+pub fn tesseract_ocr_pdf(
+    input: impl AsRef<Path>,
+    output_stem: impl AsRef<Path>,
+) -> Result<Invocation, ProviderError> {
+    let input = validate_input("tesseract", input.as_ref())?;
+    let stem = validate_output(
+        "tesseract",
+        output_stem.as_ref(),
+        std::slice::from_ref(&input),
+    )?;
+    Ok(Invocation::new(vec![input, stem, "pdf".to_owned()]))
+}
+
 fn validate_input(provider: &'static str, path: &Path) -> Result<String, ProviderError> {
     validate_path(provider, path, "input path must not be empty")
 }

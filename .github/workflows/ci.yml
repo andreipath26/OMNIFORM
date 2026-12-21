@@ -23,6 +23,44 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg qpdf imagemagick pandoc libimage-exiftool-perl
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg qpdf imagemagick pandoc libimage-exiftool-perl p7zip-full zstd libreoffice-writer
       - run: cargo test -p omniform
       - run: cargo run -p omniform -- doctor
+
+  live-format-matrix:
+    name: Live format matrix (${{ matrix.tool }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tool: archives
+            packages: p7zip-full zstd gzip bzip2 xz-utils
+          - tool: office
+            packages: libreoffice-writer libreoffice-calc libreoffice-impress pandoc
+          - tool: pdf
+            packages: qpdf tesseract-ocr
+          - tool: media
+            packages: ffmpeg
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install live providers
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.packages }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and run provider diagnostics
+        run: |
+          cargo test --workspace
+          cargo run -p omniform -- doctor
+      - name: Validate provider documentation
+        run: python3 -m unittest discover -s tests -p '*.py' -v
+
+  fuzz-smoke:
+    name: Parser fuzz smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Run bounded fuzz smoke
+        run: cargo fuzz run fuzz_archive_and_inspect --fuzz-dir fuzz -- -max_total_time=30 -runs=0

@@ -155,6 +155,38 @@ pub fn sha256_file(path: impl AsRef<std::path::Path>) -> Result<String, CoreErro
     Ok(hasher.finalize())
 }
 
+/// Stream a CSV file to TSV line-by-line with bounded memory and atomic output publication.
+pub fn stream_csv_to_tsv(
+    input: impl AsRef<std::path::Path>,
+    output: impl AsRef<std::path::Path>,
+) -> Result<usize, CoreError> {
+    use std::io::{BufRead, Write};
+    let in_file = std::fs::File::open(input.as_ref())?;
+    let reader = std::io::BufReader::new(in_file);
+    let mut staged = crate::AtomicOutput::create(output.as_ref())?;
+    let mut rows = 0usize;
+    {
+        let mut writer = std::io::BufWriter::new(&mut staged);
+        for line_res in reader.lines() {
+            let line = line_res?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let parsed = parse_delimited(&line, ',');
+            if let Some(row) = parsed.into_iter().next() {
+                if rows > 0 {
+                    writer.write_all(b"\n")?;
+                }
+                write!(writer, "{}", row.join("\t"))?;
+                rows += 1;
+            }
+        }
+        writer.flush()?;
+    }
+    staged.commit()?;
+    Ok(rows)
+}
+
 /// Convert CSV text to TSV, respecting quoted fields.
 pub fn csv_to_tsv(input: &str) -> String {
     parse_delimited(input, ',')

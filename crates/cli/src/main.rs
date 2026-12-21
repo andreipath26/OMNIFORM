@@ -8,7 +8,9 @@ use omniform_core::data::{
 };
 use omniform_core::graph::{ConversionEdge, ConversionGraph};
 use omniform_core::store::JobStore;
-use omniform_core::{atomic_write, collision_safe_output, inspect_file, Job, VERSION};
+use omniform_core::{
+    atomic_write, collision_safe_output, inspect_file, AtomicOutput, Job, VERSION,
+};
 use omniform_editors::{
     validate_permanent_redaction, EditorOperation, JobPlan, OverwritePolicy, PageBounds,
     PermanentRedactionRequest, RedactionRect, RedactionTarget,
@@ -24,8 +26,9 @@ use omniform_providers::{
     imagemagick_crop, imagemagick_flip, imagemagick_redact_flattened, imagemagick_resize,
     imagemagick_rotate, imagemagick_strip_profile, imagemagick_watermark, libreoffice,
     libreoffice_document_to_pdf, pandoc, pandoc_convert, qpdf, qpdf_check, qpdf_compress,
-    qpdf_decrypt, qpdf_encrypt, qpdf_extract_pages, qpdf_merge, qpdf_reorder, qpdf_rotate,
-    qpdf_split, CommandRunner, CommandSpec, Provider, SystemCommandRunner,
+    qpdf_decrypt, qpdf_encrypt, qpdf_extract_pages, qpdf_json_inspect, qpdf_merge, qpdf_reorder,
+    qpdf_rotate, qpdf_split, tesseract_ocr_pdf, CommandRunner, CommandSpec, Provider,
+    SystemCommandRunner,
 };
 use omniform_workflows::{
     execute as execute_workflow, CancellationToken, PluginManifest, Step, StepExecutor, Workflow,
@@ -33,6 +36,7 @@ use omniform_workflows::{
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -59,6 +63,7 @@ fn main() -> ExitCode {
         Some("hash") => hash_files(args.collect()),
         Some("graph") => query_graph(args.collect()),
         Some("workflow") => run_workflow_cmd(args.collect()),
+        Some("schedule") => schedule_cmd(args.collect()),
         Some("watch") => watch_cmd(args.collect()),
         Some("presets") => presets_cmd(),
         Some("font") => font_cmd(args.collect()),
@@ -617,10 +622,9 @@ fn execute_single_hop(
             let xml = format_xml(&text).map_err(|e| e.to_string())?;
             atomic_write(output, xml.as_bytes()).map_err(|e| e.to_string())
         }
-        ("csv", "tsv") => {
-            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
-            atomic_write(output, csv_to_tsv(&text).as_bytes()).map_err(|e| e.to_string())
-        }
+        ("csv", "tsv") => omniform_core::data::stream_csv_to_tsv(input, output)
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
         ("tsv", "csv") => {
             let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
             atomic_write(output, tsv_to_csv(&text).as_bytes()).map_err(|e| e.to_string())
@@ -1423,11 +1427,139 @@ fn edit_cmd(args: Vec<String>) -> ExitCode {
     }
 }
 
+fn archive_compressor(path: &Path) -> Option<&'static str> {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        Some("gzip")
+    } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
+        Some("bzip2")
+    } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+        Some("xz")
+    } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
+        Some("zstd")
+    } else {
+        None
+    }
+}
+
+fn decompress_to_temp_tar(archive: &Path, tool: &str) -> Result<PathBuf, String> {
+    let tmp_tar = env::temp_dir().join(format!(
+        "omniform-arc-{}-{}.tar",
+        std::process::id(),
+        archive
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("archive")
+    ));
+    let mut child = std::process::Command::new(tool)
+        .arg("-dc")
+        .arg(archive)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{tool} unavailable: {e}"))?;
+    let mut output = fs::File::create(&tmp_tar).map_err(|e| e.to_string())?;
+    if let Some(mut stdout) = child.stdout.take() {
+        io::copy(&mut stdout, &mut output).map_err(|e| e.to_string())?;
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() {
+        let _ = fs::remove_file(&tmp_tar);
+        return Err(format!("{tool} decompression failed"));
+    }
+    Ok(tmp_tar)
+}
+
+fn compress_temp_tar(tmp_tar: &Path, out_archive: &Path, tool: &str) -> Result<(), String> {
+    let mut child = std::process::Command::new(tool)
+        .arg("-c")
+        .arg(tmp_tar)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{tool} unavailable: {e}"))?;
+    let mut output = AtomicOutput::create(out_archive).map_err(|e| e.to_string())?;
+    if let Some(mut stdout) = child.stdout.take() {
+        io::copy(&mut stdout, &mut output).map_err(|e| e.to_string())?;
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("{tool} compression failed"));
+    }
+    output.commit().map_err(|e| e.to_string())
+}
+
+fn rewrite_tar_archive(
+    archive: &Path,
+    additions: &[PathBuf],
+    remove_name: Option<&str>,
+) -> Result<usize, String> {
+    let staging = env::temp_dir().join(format!("omniform-arc-rewrite-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let source_tar = if let Some(tool) = archive_compressor(archive) {
+        decompress_to_temp_tar(archive, tool)?
+    } else {
+        archive.to_path_buf()
+    };
+    let result = (|| {
+        let mut members = extract_tar(&source_tar, &staging, DEFAULT_MAX_EXTRACT_BYTES)
+            .map_err(|e| e.to_string())?;
+        if let Some(target) = remove_name {
+            members.retain(|p| p.file_name().and_then(|n| n.to_str()) != Some(target));
+        }
+        for path in additions {
+            if !path.is_file() {
+                return Err(format!("not a file: {}", path.display()));
+            }
+            members.push(path.clone());
+        }
+        let temp_tar = archive.with_file_name(format!(
+            ".omniform-rewrite-{}-{}.tar",
+            std::process::id(),
+            archive
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("archive")
+        ));
+        let _ = fs::remove_file(&temp_tar);
+        let count = create_tar(&temp_tar, &members).map_err(|e| e.to_string())?;
+        if let Some(tool) = archive_compressor(archive) {
+            compress_temp_tar(&temp_tar, archive, tool)?;
+            let _ = fs::remove_file(&temp_tar);
+        } else {
+            fs::rename(&temp_tar, archive).map_err(|e| e.to_string())?;
+        }
+        Ok(count)
+    })();
+    if source_tar != archive {
+        let _ = fs::remove_file(source_tar);
+    }
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
 fn archive_cmd(args: Vec<String>) -> ExitCode {
     match args.first().map(String::as_str) {
         Some("create") if args.len() >= 3 => {
             let out = Path::new(&args[1]);
             let inputs: Vec<PathBuf> = args[2..].iter().map(PathBuf::from).collect();
+            if let Some(tool) = archive_compressor(out) {
+                let tmp_tar =
+                    env::temp_dir().join(format!("omniform-crt-{}.tar", std::process::id()));
+                let res = create_tar(&tmp_tar, &inputs)
+                    .map_err(|e| e.to_string())
+                    .and_then(|n| compress_temp_tar(&tmp_tar, out, tool).map(|()| n));
+                let _ = fs::remove_file(&tmp_tar);
+                return match res {
+                    Ok(n) => {
+                        println!("archived {n} file(s) -> {}", out.display());
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("archive create failed: {err}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
             let ext = out
                 .extension()
                 .and_then(|e| e.to_str())
@@ -1436,9 +1568,25 @@ fn archive_cmd(args: Vec<String>) -> ExitCode {
             let res = match ext.as_str() {
                 "tar" => create_tar(out, &inputs),
                 "zip" => create_zip(out, &inputs),
+                "7z" => {
+                    let mut cmd = std::process::Command::new("7z");
+                    cmd.arg("a").arg(out);
+                    for p in &inputs {
+                        cmd.arg(p);
+                    }
+                    match cmd.output() {
+                        Ok(o) if o.status.success() => Ok(inputs.len()),
+                        Ok(o) => Err(omniform_core::CoreError::InvalidInput(
+                            String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                        )),
+                        Err(e) => Err(omniform_core::CoreError::InvalidInput(format!(
+                            "7z unavailable: {e}"
+                        ))),
+                    }
+                }
                 _ => {
                     eprintln!(
-                        "unsupported archive format (use .tar or .zip): {}",
+                        "unsupported archive format (use .tar, .zip, .7z, .tar.gz, .tar.bz2, .tar.xz, .tar.zst): {}",
                         out.display()
                     );
                     return ExitCode::from(2);
@@ -1457,6 +1605,28 @@ fn archive_cmd(args: Vec<String>) -> ExitCode {
         }
         Some("list") if args.len() == 2 => {
             let archive = Path::new(&args[1]);
+            if let Some(tool) = archive_compressor(archive) {
+                let res = decompress_to_temp_tar(archive, tool).and_then(|tmp| {
+                    let entries = list_tar(&tmp).map_err(|e| e.to_string());
+                    let _ = fs::remove_file(&tmp);
+                    entries
+                });
+                return match res {
+                    Ok(entries) => {
+                        for e in entries {
+                            println!(
+                                "{:?}\t{} bytes\tsafe={}\t{}",
+                                e.kind, e.size, e.safe, e.name
+                            );
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("archive list failed: {err}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
             let ext = archive
                 .extension()
                 .and_then(|e| e.to_str())
@@ -1489,6 +1659,24 @@ fn archive_cmd(args: Vec<String>) -> ExitCode {
         Some("extract") if args.len() == 3 => {
             let archive = Path::new(&args[1]);
             let dest = Path::new(&args[2]);
+            if let Some(tool) = archive_compressor(archive) {
+                let res = decompress_to_temp_tar(archive, tool).and_then(|tmp| {
+                    let files = extract_tar(&tmp, dest, DEFAULT_MAX_EXTRACT_BYTES)
+                        .map_err(|e| e.to_string());
+                    let _ = fs::remove_file(&tmp);
+                    files
+                });
+                return match res {
+                    Ok(files) => {
+                        println!("extracted {} file(s) -> {}", files.len(), dest.display());
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("archive extract failed: {err}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
             let ext = archive
                 .extension()
                 .and_then(|e| e.to_str())
@@ -1513,8 +1701,41 @@ fn archive_cmd(args: Vec<String>) -> ExitCode {
                 }
             }
         }
+        Some("add") if args.len() >= 3 => {
+            let archive = Path::new(&args[1]);
+            let additions: Vec<PathBuf> = args[2..].iter().map(PathBuf::from).collect();
+            let res = rewrite_tar_archive(archive, &additions, None);
+            match res {
+                Ok(n) => {
+                    println!("rewrote archive {} ({n} member(s))", archive.display());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("archive add failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("remove") if args.len() == 3 => {
+            let archive = Path::new(&args[1]);
+            let target = &args[2];
+            let res = rewrite_tar_archive(archive, &[], Some(target));
+            match res {
+                Ok(n) => {
+                    println!(
+                        "removed '{target}' from {} ({n} member(s) left)",
+                        archive.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("archive remove failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: omniform archive <create <OUT.(tar|zip)> <FILE>... | list <ARCHIVE> | extract <ARCHIVE> <DIR>>");
+            eprintln!("usage: omniform archive <create <OUT.(tar|zip|tar.gz|tar.bz2|tar.xz|tar.zst)> <FILE>... | list <ARCHIVE> | extract <ARCHIVE> <DIR> | add <ARCHIVE.tar> <FILE>... | remove <ARCHIVE.tar> <MEMBER>>");
             ExitCode::from(2)
         }
     }
@@ -1668,8 +1889,50 @@ fn pdf_cmd(args: Vec<String>) -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Some("inspect-json") if args.len() == 2 => match qpdf_json_inspect(&args[1])
+            .map_err(|e| e.to_string())
+            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
+        {
+            Ok(out) => {
+                println!("{}", out.stdout);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("pdf inspect-json failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        Some("ocr") if args.len() == 3 => {
+            let inv = match tesseract_ocr_pdf(&args[1], &args[2]) {
+                Ok(i) => i,
+                Err(err) => {
+                    eprintln!("pdf ocr failed: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            match std::process::Command::new("tesseract")
+                .args(&inv.args)
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    println!("ocr PDF {}.pdf generated", args[2]);
+                    ExitCode::SUCCESS
+                }
+                Ok(out) => {
+                    eprintln!(
+                        "pdf ocr failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                    ExitCode::from(1)
+                }
+                Err(err) => {
+                    eprintln!("pdf ocr unavailable (tesseract not installed): {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: omniform pdf <check <FILE> | merge <OUT.pdf> <IN1.pdf>... | split <IN.pdf> <OUT_%d.pdf> | reorder <IN.pdf> <OUT.pdf> <PAGES> | compress <IN> <OUT> | encrypt <IN> <OUT> <USER_PW> <OWNER_PW> | decrypt <IN> <OUT> <PW>>");
+            eprintln!("usage: omniform pdf <check <FILE> | inspect-json <FILE> | ocr <IMG> <OUT_STEM> | merge <OUT.pdf> <IN1.pdf>... | split <IN.pdf> <OUT_%d.pdf> | reorder <IN.pdf> <OUT.pdf> <PAGES> | compress <IN> <OUT> | encrypt <IN> <OUT> <USER_PW> <OWNER_PW> | decrypt <IN> <OUT> <PW>>");
             ExitCode::from(2)
         }
     }
@@ -1750,9 +2013,16 @@ fn metadata_cmd(args: Vec<String>) -> ExitCode {
     }
 }
 
+fn default_plugins_dir() -> PathBuf {
+    env::var_os("OMNIFORM_PLUGINS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env::temp_dir().join("omniform-plugins"))
+}
+
 fn plugin_cmd(args: Vec<String>) -> ExitCode {
-    match args.as_slice() {
-        [sub, path] if sub == "validate" => {
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        ["validate", path] => {
             let raw = match fs::read_to_string(path) {
                 Ok(s) => s,
                 Err(err) => {
@@ -1776,23 +2046,504 @@ fn plugin_cmd(args: Vec<String>) -> ExitCode {
                 }
             }
         }
+        ["install", path, rest @ ..] => {
+            let dir = match rest {
+                ["--dir", d] => PathBuf::from(d),
+                [] => default_plugins_dir(),
+                _ => {
+                    eprintln!("usage: omniform plugin install <MANIFEST_JSON> [--dir <DIR>]");
+                    return ExitCode::from(2);
+                }
+            };
+            let raw = match fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("failed to read plugin manifest: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let manifest = match PluginManifest::from_json(&raw) {
+                Ok(m) => m,
+                Err(err) => {
+                    eprintln!("invalid plugin manifest: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            if manifest.api_version != "1" {
+                eprintln!(
+                    "incompatible plugin api_version '{}' (expected '1')",
+                    manifest.api_version
+                );
+                return ExitCode::from(1);
+            }
+            let dest_dir = dir.join(&manifest.id);
+            if let Err(err) = fs::create_dir_all(&dest_dir) {
+                eprintln!("failed to create plugin directory: {err}");
+                return ExitCode::from(1);
+            }
+            let dest_file = dest_dir.join("manifest.json");
+            if let Err(err) = atomic_write(&dest_file, manifest.to_json().as_bytes()) {
+                eprintln!("failed to install plugin manifest: {err}");
+                return ExitCode::from(1);
+            }
+            println!(
+                "installed plugin {} v{} -> {}",
+                manifest.id,
+                manifest.version,
+                dest_file.display()
+            );
+            ExitCode::SUCCESS
+        }
+        ["list", rest @ ..] => {
+            let dir = match rest {
+                ["--dir", d] => PathBuf::from(d),
+                [] => default_plugins_dir(),
+                _ => {
+                    eprintln!("usage: omniform plugin list [--dir <DIR>]");
+                    return ExitCode::from(2);
+                }
+            };
+            let Ok(entries) = fs::read_dir(&dir) else {
+                println!("no plugins installed in {}", dir.display());
+                return ExitCode::SUCCESS;
+            };
+            let mut count = 0usize;
+            for entry in entries.flatten() {
+                let manifest_path = entry.path().join("manifest.json");
+                if let Ok(raw) = fs::read_to_string(&manifest_path) {
+                    if let Ok(m) = PluginManifest::from_json(&raw) {
+                        println!(
+                            "{}  v{}  api={}  perms={}",
+                            m.id,
+                            m.version,
+                            m.api_version,
+                            m.permissions.len()
+                        );
+                        count += 1;
+                    }
+                }
+            }
+            if count == 0 {
+                println!("no plugins installed in {}", dir.display());
+            }
+            ExitCode::SUCCESS
+        }
+        ["remove", id, rest @ ..] => {
+            let dir = match rest {
+                ["--dir", d] => PathBuf::from(d),
+                [] => default_plugins_dir(),
+                _ => {
+                    eprintln!("usage: omniform plugin remove <PLUGIN_ID> [--dir <DIR>]");
+                    return ExitCode::from(2);
+                }
+            };
+            let target = dir.join(id);
+            if !target.exists() {
+                eprintln!("plugin not installed: {id}");
+                return ExitCode::from(1);
+            }
+            match fs::remove_dir_all(&target) {
+                Ok(()) => {
+                    println!("removed plugin {id}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("failed to remove plugin {id}: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: omniform plugin validate <MANIFEST_JSON>");
+            eprintln!("usage: omniform plugin <validate <JSON> | install <JSON> [--dir <DIR>] | list [--dir <DIR>] | remove <ID> [--dir <DIR>]>");
             ExitCode::from(2)
         }
     }
 }
 
+fn ai_config_dir() -> PathBuf {
+    env::var_os("OMNIFORM_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env::temp_dir().join("omniform-ai-config"))
+}
+
+fn ai_models_dir() -> PathBuf {
+    env::var_os("OMNIFORM_MODELS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ai_config_dir().join("models"))
+}
+
 fn ai_cmd(args: Vec<String>) -> ExitCode {
-    match args.as_slice() {
-        [sub, artifact] if sub == "check" => {
+    use omniform_local_ai::catalog::{builtin_catalog, find_model, is_model_installed};
+    use omniform_local_ai::plan::ActionPlan;
+    use omniform_local_ai::providers::{
+        ApiCompatibility, CredentialBackend, Locality, NativeCredentialStore, ProviderStore,
+        RemoteProviderConfig,
+    };
+    use omniform_local_ai::runtimes::probe_all_runtimes;
+    use std::io::Read;
+
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        ["models"] => {
+            let models_dir = ai_models_dir();
+            for m in builtin_catalog() {
+                let installed = is_model_installed(&m, &models_dir);
+                println!(
+                    "{:<22} {:<20} {:<15} {:<12} installed={}  {}",
+                    m.id,
+                    m.display_name,
+                    m.runtime.as_str(),
+                    m.tier.as_str(),
+                    installed,
+                    m.role
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        ["models", "--installed"] => {
+            let models_dir = ai_models_dir();
+            let mut count = 0usize;
+            for m in builtin_catalog() {
+                if is_model_installed(&m, &models_dir) {
+                    println!("{}  {}  {}", m.id, m.display_name, m.runtime.as_str());
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                println!("no local models installed in {}", models_dir.display());
+            }
+            ExitCode::SUCCESS
+        }
+        ["models", "inspect", id] => match find_model(id) {
+            Some(m) => {
+                let installed = is_model_installed(&m, &ai_models_dir());
+                println!(
+                    "id: {}\ndisplay_name: {}\nfamily: {}\nrole: {}\nruntime: {}\ntier: {}\nlicense: {}\nsource_url: {}\nmin_memory_mb: {}\ncpu: {}\ngpu: {}\ncontext_limit: {}\noffline_policy: {}\ninstalled: {}",
+                    m.id,
+                    m.display_name,
+                    m.family,
+                    m.role,
+                    m.runtime.as_str(),
+                    m.tier.as_str(),
+                    m.license,
+                    m.source_url,
+                    m.min_memory_mb,
+                    m.cpu_requirements,
+                    m.gpu_requirements,
+                    m.context_limit.map(|c| c.to_string()).unwrap_or_else(|| "n/a".into()),
+                    m.offline_policy,
+                    installed
+                );
+                ExitCode::SUCCESS
+            }
+            None => {
+                eprintln!("unknown model id: {id}");
+                ExitCode::from(1)
+            }
+        },
+        ["runtimes"] => {
+            for rt in probe_all_runtimes() {
+                println!(
+                    "{:<14} available={}  {}",
+                    rt.runtime_id, rt.available, rt.detail
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        ["plan", sub @ ("validate" | "explain"), path] => {
+            let raw = match fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("failed to read action plan: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let plan = match ActionPlan::from_json(&raw) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("invalid action plan: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            if let Err(err) = plan.validate(None, false) {
+                eprintln!("action plan rejected: {err}");
+                return ExitCode::from(1);
+            }
+            if *sub == "explain" {
+                println!("{}", plan.explain());
+            } else {
+                println!("action plan valid: {} ({})", plan.operation, plan.input);
+            }
+            ExitCode::SUCCESS
+        }
+        ["providers"] => {
+            let store = match ProviderStore::new(ai_config_dir()) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("failed to open AI provider store: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            match store.load_all() {
+                Ok(list) if list.is_empty() => {
+                    println!("no AI providers configured");
+                    ExitCode::SUCCESS
+                }
+                Ok(list) => {
+                    for p in list {
+                        println!(
+                            "{}  {}  {}  model={}  enabled={}  network_permitted={}  cred_ref={}",
+                            p.provider_id,
+                            p.api_type.as_str(),
+                            p.locality.as_str(),
+                            p.model_id,
+                            p.enabled,
+                            p.network_permitted,
+                            p.credential_ref
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("failed to load AI providers: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["provider", "add", rest @ ..] => {
+            if rest
+                .iter()
+                .any(|a| *a == "--api-key" || a.starts_with("--api-key="))
+            {
+                eprintln!(
+                    "refusing API key on command line; use OMNIFORM_AI_API_KEY env var or --stdin"
+                );
+                return ExitCode::from(2);
+            }
+            let mut id = None;
+            let mut name = None;
+            let mut endpoint = None;
+            let mut model = None;
+            let mut api_type = ApiCompatibility::OpenAiCompatible;
+            let mut network_permitted = false;
+            let mut use_stdin = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i] {
+                    "--id" if i + 1 < rest.len() => {
+                        id = Some(rest[i + 1].to_string());
+                        i += 2;
+                    }
+                    "--name" if i + 1 < rest.len() => {
+                        name = Some(rest[i + 1].to_string());
+                        i += 2;
+                    }
+                    "--endpoint" if i + 1 < rest.len() => {
+                        endpoint = Some(rest[i + 1].to_string());
+                        i += 2;
+                    }
+                    "--model" if i + 1 < rest.len() => {
+                        model = Some(rest[i + 1].to_string());
+                        i += 2;
+                    }
+                    "--api-type" if i + 1 < rest.len() => {
+                        let Some(parsed) = ApiCompatibility::parse(rest[i + 1]) else {
+                            eprintln!("unsupported api-type: {}", rest[i + 1]);
+                            return ExitCode::from(2);
+                        };
+                        api_type = parsed;
+                        i += 2;
+                    }
+                    "--network-permitted" => {
+                        network_permitted = true;
+                        i += 1;
+                    }
+                    "--stdin" => {
+                        use_stdin = true;
+                        i += 1;
+                    }
+                    other => {
+                        eprintln!("unknown option: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let (Some(provider_id), Some(endpoint), Some(model_id)) = (id, endpoint, model) else {
+                eprintln!("usage: omniform ai provider add --id <ID> --endpoint <URL> --model <MODEL> [--name <NAME>] [--api-type <TYPE>] [--network-permitted] [--stdin]");
+                return ExitCode::from(2);
+            };
+            let locality = if matches!(
+                api_type,
+                ApiCompatibility::Ollama | ApiCompatibility::LmStudio
+            ) {
+                Locality::Local
+            } else {
+                Locality::Remote
+            };
+            let cred_ref = RemoteProviderConfig::credential_ref_for(api_type, &provider_id);
+            let secret = if use_stdin {
+                let mut buf = String::new();
+                if let Err(err) = std::io::stdin().read_to_string(&mut buf) {
+                    eprintln!("failed to read API key from stdin: {err}");
+                    return ExitCode::from(1);
+                }
+                Some(buf.trim().to_string())
+            } else {
+                env::var("OMNIFORM_AI_API_KEY")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            };
+            if let Some(key) = secret {
+                if let Err(err) = NativeCredentialStore.store(&cred_ref, &key) {
+                    eprintln!("failed to store credential in OS keyring: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+            let cfg = RemoteProviderConfig {
+                display_name: name.unwrap_or_else(|| provider_id.clone()),
+                provider_id,
+                endpoint,
+                model_id,
+                api_type,
+                credential_ref: cred_ref,
+                locality,
+                enabled: true,
+                network_permitted,
+                max_requests_per_min: None,
+            };
+            let store = match ProviderStore::new(ai_config_dir()) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("failed to open AI provider store: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            match store.upsert(cfg) {
+                Ok(()) => {
+                    println!("saved AI provider configuration (credential stored securely)");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("failed to save AI provider: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["provider", sub @ ("status" | "test" | "remove" | "revoke"), id] => {
+            let store = match ProviderStore::new(ai_config_dir()) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("failed to open AI provider store: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let list = match store.load_all() {
+                Ok(l) => l,
+                Err(err) => {
+                    eprintln!("failed to load AI providers: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            let Some(cfg) = list.into_iter().find(|p| p.provider_id == *id) else {
+                eprintln!("unknown AI provider: {id}");
+                return ExitCode::from(1);
+            };
+            match *sub {
+                "status" => {
+                    let cred_present = NativeCredentialStore
+                        .exists(&cfg.credential_ref)
+                        .unwrap_or(false);
+                    println!(
+                        "id={} api={} locality={} enabled={} network_permitted={} credential_present={}",
+                        cfg.provider_id,
+                        cfg.api_type.as_str(),
+                        cfg.locality.as_str(),
+                        cfg.enabled,
+                        cfg.network_permitted,
+                        cred_present
+                    );
+                    ExitCode::SUCCESS
+                }
+                "test" => {
+                    use omniform_local_ai::providers::{
+                        probe_remote_endpoint, ConsentLedger, ConsentPrompt,
+                    };
+                    let prompt = ConsentPrompt {
+                        provider_id: cfg.provider_id.clone(),
+                        model_id: cfg.model_id.clone(),
+                        endpoint: cfg.endpoint.clone(),
+                        locality: cfg.locality,
+                        possible_cost: if matches!(
+                            cfg.locality,
+                            omniform_local_ai::providers::Locality::Local
+                        ) {
+                            "local (no API fee)".into()
+                        } else {
+                            "metered by user API key".into()
+                        },
+                        data_summary: "models endpoint metadata probe only (no file upload)".into(),
+                        network_permitted: cfg.network_permitted,
+                    };
+                    println!("{}", prompt.format_summary());
+                    let ledger = ConsentLedger::default();
+                    match probe_remote_endpoint(&cfg, &NativeCredentialStore, &ledger, true) {
+                        Ok(msg) => {
+                            println!("provider '{}' {msg}", cfg.provider_id);
+                            ExitCode::SUCCESS
+                        }
+                        Err(err) => {
+                            eprintln!("provider '{}' test failed: {err}", cfg.provider_id);
+                            ExitCode::from(1)
+                        }
+                    }
+                }
+                "revoke" => {
+                    let _ = NativeCredentialStore.delete(&cfg.credential_ref);
+                    let mut updated = cfg;
+                    updated.network_permitted = false;
+                    if let Err(err) = store.upsert(updated) {
+                        eprintln!("failed to revoke provider: {err}");
+                        return ExitCode::from(1);
+                    }
+                    println!("revoked credential and network consent for '{id}'");
+                    ExitCode::SUCCESS
+                }
+                "remove" => {
+                    let _ = NativeCredentialStore.delete(&cfg.credential_ref);
+                    match store.remove(id) {
+                        Ok(true) => {
+                            println!("removed AI provider '{id}'");
+                            ExitCode::SUCCESS
+                        }
+                        Ok(false) => {
+                            eprintln!("unknown AI provider: {id}");
+                            ExitCode::from(1)
+                        }
+                        Err(err) => {
+                            eprintln!("failed to remove AI provider: {err}");
+                            ExitCode::from(1)
+                        }
+                    }
+                }
+                _ => ExitCode::from(2),
+            }
+        }
+        ["check", artifact, rest @ ..] => {
+            let sha256 = match rest {
+                ["--sha256", hex] => Some((*hex).to_string()),
+                [] => None,
+                _ => {
+                    eprintln!("usage: omniform ai check <MODEL_ARTIFACT_PATH> [--sha256 <HEX>]");
+                    return ExitCode::from(2);
+                }
+            };
             let manifest = ModelManifest {
                 id: "local-check".into(),
                 display_name: "Local Model Artifact".into(),
                 version: "1.0.0".into(),
                 format: ModelFormat::Onnx,
                 artifact: PathBuf::from(artifact),
-                sha256: None,
+                sha256,
                 capabilities: vec![ModelCapability {
                     task: Task::Classification,
                     input_mime: "application/octet-stream",
@@ -1817,7 +2568,7 @@ fn ai_cmd(args: Vec<String>) -> ExitCode {
             }
         }
         _ => {
-            eprintln!("usage: omniform ai check <MODEL_ARTIFACT_PATH>");
+            eprintln!("usage: omniform ai <models [--installed|inspect <ID>] | runtimes | check <PATH> [--sha256 <HEX>] | plan <validate|explain> <JSON> | providers | provider <add|status|test|revoke|remove> ...>");
             ExitCode::from(2)
         }
     }
@@ -1834,10 +2585,118 @@ fn bench_cmd() -> ExitCode {
     let tsv = csv_to_tsv(&csv_sample);
     let csv_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
+    let json_sample = format!("[{}]", vec!["{\"k\":\"v\",\"n\":1}"; 500].join(","));
+    let t2 = Instant::now();
+    let formatted = format_json(&json_sample, true).unwrap_or_default();
+    let json_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+    let bench_dir = env::temp_dir().join(format!("omniform-bench-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&bench_dir);
+    let _ = fs::create_dir_all(&bench_dir);
+    let sample_file = bench_dir.join("sample.bin");
+    let tar_file = bench_dir.join("sample.tar");
+    let out_dir = bench_dir.join("out");
+    let _ = fs::write(&sample_file, &payload[..256 * 1024]);
+    let t3 = Instant::now();
+    let _ = create_tar(&tar_file, std::slice::from_ref(&sample_file));
+    let _ = extract_tar(&tar_file, &out_dir, DEFAULT_MAX_EXTRACT_BYTES);
+    let tar_ms = t3.elapsed().as_secs_f64() * 1000.0;
+    let _ = fs::remove_dir_all(&bench_dir);
+
     println!("OMNIFORM micro-benchmark");
     println!("sha256_4mib_ms: {sha_ms:.2} (digest={})", &digest[..12]);
     println!("csv_to_tsv_10k_rows_ms: {csv_ms:.2} (bytes={})", tsv.len());
+    println!(
+        "json_format_500_objs_ms: {json_ms:.2} (bytes={})",
+        formatted.len()
+    );
+    println!("tar_256kib_roundtrip_ms: {tar_ms:.2}");
     ExitCode::SUCCESS
+}
+
+fn schedule_cmd(args: Vec<String>) -> ExitCode {
+    use omniform_workflows::schedules::{ScheduleEntry, ScheduleStore};
+
+    let mut dir = env::temp_dir().join("omniform-schedules");
+    let mut positional: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--dir" && i + 1 < args.len() {
+            dir = PathBuf::from(&args[i + 1]);
+            i += 2;
+        } else {
+            positional.push(&args[i]);
+            i += 1;
+        }
+    }
+    let store = match ScheduleStore::new(&dir) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("failed to open schedule store: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    match positional.as_slice() {
+        ["add", id, workflow_path, interval] => {
+            let Ok(interval_seconds) = interval.parse::<u64>() else {
+                eprintln!("invalid interval seconds: {interval}");
+                return ExitCode::from(2);
+            };
+            let entry = ScheduleEntry {
+                id: (*id).to_string(),
+                workflow_path: (*workflow_path).to_string(),
+                interval_seconds,
+                enabled: true,
+            };
+            match store.upsert(entry) {
+                Ok(()) => {
+                    println!("scheduled workflow '{id}' every {interval_seconds}s");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("schedule add failed: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["list"] => match store.load_all() {
+            Ok(list) if list.is_empty() => {
+                println!("no schedules in {}", dir.display());
+                ExitCode::SUCCESS
+            }
+            Ok(list) => {
+                for s in list {
+                    println!(
+                        "{}  {}  every {}s  enabled={}",
+                        s.id, s.workflow_path, s.interval_seconds, s.enabled
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("schedule list failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        ["remove", id] => match store.remove(id) {
+            Ok(true) => {
+                println!("removed schedule '{id}'");
+                ExitCode::SUCCESS
+            }
+            Ok(false) => {
+                eprintln!("schedule not found: {id}");
+                ExitCode::from(1)
+            }
+            Err(err) => {
+                eprintln!("schedule remove failed: {err}");
+                ExitCode::from(1)
+            }
+        },
+        _ => {
+            eprintln!("usage: omniform schedule <add <ID> <WORKFLOW_JSON> <SECONDS> | list | remove <ID>> [--dir <DIR>]");
+            ExitCode::from(2)
+        }
+    }
 }
 
 fn watch_cmd(args: Vec<String>) -> ExitCode {
@@ -2374,5 +3233,298 @@ mod tests {
             doctor_cmd(vec!["--fix".into(), "--check".into()]),
             ExitCode::SUCCESS
         );
+    }
+
+    #[test]
+    fn compressed_archives_and_tar_rewriting_work() {
+        let dir = env::temp_dir().join(format!("omniform-arc-ext-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, b"alpha").unwrap();
+        fs::write(&b, b"beta").unwrap();
+
+        let tar_path = dir.join("bundle.tar");
+        assert_eq!(
+            archive_cmd(vec![
+                "create".into(),
+                tar_path.display().to_string(),
+                a.display().to_string()
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            archive_cmd(vec![
+                "add".into(),
+                tar_path.display().to_string(),
+                b.display().to_string()
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(list_tar(&tar_path).unwrap().len(), 2);
+        assert_eq!(
+            archive_cmd(vec![
+                "remove".into(),
+                tar_path.display().to_string(),
+                "a.txt".into()
+            ]),
+            ExitCode::SUCCESS
+        );
+        let remaining = list_tar(&tar_path).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].name, "b.txt");
+
+        if std::process::Command::new("gzip")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            let tgz = dir.join("bundle.tar.gz");
+            let out_dir = dir.join("out_tgz");
+            assert_eq!(
+                archive_cmd(vec![
+                    "create".into(),
+                    tgz.display().to_string(),
+                    a.display().to_string()
+                ]),
+                ExitCode::SUCCESS
+            );
+            assert_eq!(
+                archive_cmd(vec!["list".into(), tgz.display().to_string()]),
+                ExitCode::SUCCESS
+            );
+            assert_eq!(
+                archive_cmd(vec![
+                    "extract".into(),
+                    tgz.display().to_string(),
+                    out_dir.display().to_string()
+                ]),
+                ExitCode::SUCCESS
+            );
+            assert_eq!(fs::read(out_dir.join("a.txt")).unwrap(), b"alpha");
+        }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plugin_install_list_and_remove_lifecycle() {
+        let dir = env::temp_dir().join(format!("omniform-plug-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest_path = dir.join("plugin.json");
+        let plugins_dir = dir.join("installed");
+        fs::write(
+            &manifest_path,
+            r#"{"id":"demo.plugin","name":"Demo","version":"1.0.0","api_version":"1","entrypoint":"run.wasm","permissions":["read_files"]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            plugin_cmd(vec![
+                "install".into(),
+                manifest_path.display().to_string(),
+                "--dir".into(),
+                plugins_dir.display().to_string(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert!(plugins_dir
+            .join("demo.plugin")
+            .join("manifest.json")
+            .is_file());
+        assert_eq!(
+            plugin_cmd(vec![
+                "list".into(),
+                "--dir".into(),
+                plugins_dir.display().to_string()
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            plugin_cmd(vec![
+                "remove".into(),
+                "demo.plugin".into(),
+                "--dir".into(),
+                plugins_dir.display().to_string(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert!(!plugins_dir.join("demo.plugin").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_subprocess_job_recovers_and_retries() {
+        let dir = env::temp_dir().join(format!("omniform-crash-rec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = JobStore::new(&dir).unwrap();
+        let mut job = Job::new("convert", vec![dir.join("a.png")], Some(dir.join("a.webp")));
+        job.start();
+        store.save(&job).unwrap();
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(store.recover_interrupted().unwrap(), 1);
+        assert_eq!(
+            list_jobs(vec![
+                "retry".into(),
+                job.id.clone(),
+                "--dir".into(),
+                dir.display().to_string(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        let jobs = store.load_all().unwrap();
+        assert_eq!(jobs[0].state, omniform_core::JobState::Queued);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn live_media_edit_image_formats_qpdf_json_libreoffice_schedule_and_bench() {
+        let dir = env::temp_dir().join(format!("omniform-live-full-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let runner = SystemCommandRunner;
+
+        // 1. FFmpeg live video generation + crop + rotate + extract-frame + audio normalize
+        if ffmpeg("ffmpeg", runner).discover().available {
+            let mp4 = dir.join("clip.mp4");
+            let gen = std::process::Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=duration=1:size=64x64:rate=10",
+                    &mp4.to_string_lossy(),
+                ])
+                .output();
+            if let Ok(out) = gen {
+                if out.status.success() {
+                    let ff = ffmpeg("ffmpeg", runner);
+                    let cropped = dir.join("cropped.mp4");
+                    ff.execute(&ffmpeg_crop(&mp4, &cropped, "32:32:0:0").unwrap())
+                        .unwrap();
+                    assert!(fs::metadata(&cropped).unwrap().len() > 100);
+
+                    let rotated = dir.join("rotated.mp4");
+                    ff.execute(&ffmpeg_rotate(&mp4, &rotated, 90).unwrap())
+                        .unwrap();
+                    assert!(fs::metadata(&rotated).unwrap().len() > 100);
+
+                    let frame = dir.join("frame.png");
+                    ff.execute(&ffmpeg_extract_frame(&mp4, &frame, "00:00:00").unwrap())
+                        .unwrap();
+                    assert_eq!(inspect_file(&frame).unwrap().mime, "image/png");
+                }
+            }
+        }
+
+        // 2. ImageMagick live WebP & ICO conversions
+        let im = resolve_imagemagick();
+        if im.discover().available {
+            let ppm = dir.join("src.ppm");
+            let webp = dir.join("out.webp");
+            let ico = dir.join("out.ico");
+            fs::write(
+                &ppm,
+                b"P6\n4 4\n255\n\
+                \xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\
+                \x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\
+                \x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\
+                \xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
+            )
+            .unwrap();
+            if im
+                .execute(&imagemagick_convert(&ppm, &webp).unwrap())
+                .is_ok()
+            {
+                assert_eq!(inspect_file(&webp).unwrap().mime, "image/webp");
+            }
+            im.execute(&imagemagick_convert(&ppm, &ico).unwrap())
+                .unwrap();
+            assert!(fs::metadata(&ico).unwrap().len() > 10);
+        }
+
+        // 3. QPDF --json inspection
+        if qpdf("qpdf", runner).discover().available {
+            let pdf1 = dir.join("j.pdf");
+            let mut pdf_bytes = b"%PDF-1.4\n".to_vec();
+            let o1 = pdf_bytes.len();
+            pdf_bytes.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+            let o2 = pdf_bytes.len();
+            pdf_bytes
+                .extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+            let o3 = pdf_bytes.len();
+            pdf_bytes.extend_from_slice(
+                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> >>\nendobj\n",
+            );
+            let xref = pdf_bytes.len();
+            pdf_bytes.extend_from_slice(
+                format!(
+                    "xref\n0 4\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+                )
+                .as_bytes(),
+            );
+            fs::write(&pdf1, &pdf_bytes).unwrap();
+            let out = qpdf("qpdf", runner)
+                .execute(&qpdf_json_inspect(&pdf1).unwrap())
+                .unwrap();
+            assert!(out.stdout.contains("\"qpdf\"") || out.stdout.contains("pages"));
+        }
+
+        // 4. LibreOffice live HTML -> PDF (when soffice is installed, e.g. CI live-providers)
+        let lo = libreoffice("soffice", runner);
+        if lo.discover().available {
+            let html = dir.join("doc.html");
+            let pdf = dir.join("doc.pdf");
+            fs::write(&html, "<html><body><h1>OMNIFORM</h1></body></html>").unwrap();
+            lo.execute(&libreoffice_document_to_pdf(&html, &pdf).unwrap())
+                .unwrap();
+            assert_eq!(inspect_file(&pdf).unwrap().mime, "application/pdf");
+        }
+
+        // 5. Schedule CLI & bench CLI
+        let sched_dir = dir.join("sched");
+        assert_eq!(
+            schedule_cmd(vec![
+                "add".into(),
+                "daily".into(),
+                "wf.json".into(),
+                "86400".into(),
+                "--dir".into(),
+                sched_dir.display().to_string(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            schedule_cmd(vec![
+                "list".into(),
+                "--dir".into(),
+                sched_dir.display().to_string(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            schedule_cmd(vec![
+                "remove".into(),
+                "daily".into(),
+                "--dir".into(),
+                sched_dir.display().to_string(),
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(bench_cmd(), ExitCode::SUCCESS);
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

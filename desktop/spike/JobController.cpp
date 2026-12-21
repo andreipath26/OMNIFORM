@@ -353,3 +353,59 @@ QString JobController::previewFile(const QString &urlOrPath) const {
     }
     return QString::fromUtf8(probe.readAllStandardOutput()).trimmed();
 }
+
+QString JobController::persistentJobsSummary() const {
+    QProcess probe;
+    probe.start(m_coreExecutable, {QStringLiteral("jobs")});
+    if (!probe.waitForStarted(2000) || !probe.waitForFinished(3000) || probe.exitCode() != 0) {
+        return QString();
+    }
+    return QString::fromUtf8(probe.readAllStandardOutput()).trimmed();
+}
+
+QString JobController::clearPersistentJobs() {
+    QProcess proc;
+    proc.start(m_coreExecutable, {QStringLiteral("jobs"), QStringLiteral("clear")});
+    if (!proc.waitForStarted(2000) || !proc.waitForFinished(3000)) {
+        return QString();
+    }
+    return QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+}
+
+QString JobController::pluginsSummary() const {
+    QProcess probe;
+    probe.start(m_coreExecutable, {QStringLiteral("plugin"), QStringLiteral("list")});
+    if (!probe.waitForStarted(2000) || !probe.waitForFinished(3000) || probe.exitCode() != 0) {
+        return QString();
+    }
+    return QString::fromUtf8(probe.readAllStandardOutput()).trimmed();
+}
+
+QString JobController::schedulesSummary() const {
+    QProcess probe;
+    probe.start(m_coreExecutable, {QStringLiteral("schedule"), QStringLiteral("list")});
+    if (!probe.waitForStarted(2000) || !probe.waitForFinished(3000) || probe.exitCode() != 0) {
+        return QString();
+    }
+    return QString::fromUtf8(probe.readAllStandardOutput()).trimmed();
+}
+
+QString JobController::aiRuntimesSummary() const {
+    QProcess probe;
+    probe.start(m_coreExecutable, {QStringLiteral("ai"), QStringLiteral("runtimes")});
+    if (!probe.waitForStarted(2000) || !probe.waitForFinished(3000) || probe.exitCode() != 0) {
+        return QString();
+    }
+    return QString::fromUtf8(probe.readAllStandardOutput()).trimmed();
+}
+
+QString JobController::revokeAiProvider(const QString &providerId) {
+    QProcess proc;
+    proc.start(m_coreExecutable, {QStringLiteral("ai"), QStringLiteral("provider"), QStringLiteral("revoke"), providerId});
+    if (!proc.waitForStarted(2000) || !proc.waitForFinished(3000)) {
+        return QStringLiteral("failed to invoke revoke");
+    }
+    const QString out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+    const QString err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+    return out.isEmpty() ? err : out;
+}

@@ -25,6 +25,9 @@ version = "0.1.0"
 [[package]]
 name = "omniform-local-ai"
 version = "0.1.0"
+dependencies = [
+ "omniform-core",
+]
 
 [[package]]
 name = "omniform-local-ai-contract-tests"

@@ -1,0 +1,24 @@
+app-id: org.omniform.OMNIFORM
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: omniform
+finish-args:
+  - --filesystem=home
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+modules:
+  - name: omniform
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 omniform /app/bin/omniform
+      - install -Dm644 org.omniform.OMNIFORM.desktop /app/share/applications/org.omniform.OMNIFORM.desktop
+      - install -Dm644 org.omniform.OMNIFORM.metainfo.xml /app/share/metainfo/org.omniform.OMNIFORM.metainfo.xml
+    sources:
+      - type: file
+        path: omniform
+      - type: file
+        path: org.omniform.OMNIFORM.desktop
+      - type: file
+        path: org.omniform.OMNIFORM.metainfo.xml
