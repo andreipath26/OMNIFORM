@@ -22,11 +22,11 @@ Window {
     readonly property color accent: "#d98545"
     readonly property var operations: [
         { name: "Convert", icon: "⇄", hint: "Convert to a supported target format", supported: jobController.operationSupported("Convert"), provider: jobController.operationProvider("Convert") },
-        { name: "Compress", icon: "◌", hint: "Unavailable: compression provider is not registered", supported: jobController.operationSupported("Compress"), provider: jobController.operationProvider("Compress") },
+        { name: "Compress", icon: "◌", hint: "Archive selected files into a .tar bundle", supported: jobController.operationSupported("Compress"), provider: jobController.operationProvider("Compress") },
         { name: "Resize", icon: "↗", hint: "Unavailable: resize provider is not registered", supported: jobController.operationSupported("Resize"), provider: jobController.operationProvider("Resize") },
         { name: "Metadata", icon: "ⓘ", hint: "Inspect file metadata locally", supported: jobController.operationSupported("Metadata"), provider: jobController.operationProvider("Metadata") },
         { name: "Merge", icon: "⊕", hint: "Unavailable: merge provider is not registered", supported: jobController.operationSupported("Merge"), provider: jobController.operationProvider("Merge") },
-        { name: "Extract", icon: "↓", hint: "Unavailable: extraction provider is not registered", supported: jobController.operationSupported("Extract"), provider: jobController.operationProvider("Extract") },
+        { name: "Extract", icon: "↓", hint: "Safely extract .tar or .zip archive", supported: jobController.operationSupported("Extract"), provider: jobController.operationProvider("Extract") },
         { name: "Redact", icon: "▰", hint: "Unavailable: editor provider is not registered", supported: jobController.operationSupported("Redact"), provider: jobController.operationProvider("Redact") },
         { name: "Crop", icon: "⌗", hint: "Unavailable: crop provider is not registered", supported: jobController.operationSupported("Crop"), provider: jobController.operationProvider("Crop") }
     ]
@@ -221,6 +221,11 @@ Window {
                         text: "Clear"
                         visible: filesModel.count > 0
                         onClicked: { filesModel.clear(); shell.refreshTargets(); shell.statusMessage = "Selection cleared" }
+                    }
+                    Button {
+                        text: "Cancel"
+                        visible: jobController.state === "running" || jobController.state === "queued"
+                        onClicked: { jobController.cancelJob(); shell.statusMessage = "Job cancelled" }
                     }
                     Button {
                         text: "Run"

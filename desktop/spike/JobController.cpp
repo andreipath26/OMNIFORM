@@ -7,11 +7,17 @@ JobController::JobController(QString coreExecutable, QObject *parent)
     : QObject(parent), m_coreExecutable(std::move(coreExecutable)) {}
 
 bool JobController::operationSupported(const QString &operation) const {
-    return operation == QLatin1String("Metadata") || operation == QLatin1String("Convert");
+    return operation == QLatin1String("Metadata")
+           || operation == QLatin1String("Convert")
+           || operation == QLatin1String("Compress")
+           || operation == QLatin1String("Extract");
 }
 
 QString JobController::operationProvider(const QString &operation) const {
-    if (operation == QLatin1String("Metadata") || operation == QLatin1String("Convert")) {
+    if (operation == QLatin1String("Metadata")
+        || operation == QLatin1String("Convert")
+        || operation == QLatin1String("Compress")
+        || operation == QLatin1String("Extract")) {
         return QStringLiteral("omniform-core (local)");
     }
     return QStringLiteral("not registered");
@@ -159,6 +165,12 @@ void JobController::runOperation(const QString &operation, const QStringList &ur
         setOutput(QString());
         setError(QStringLiteral("No conversion targets registered for ") + localPaths.first());
         return;
+    } else if (operation == QLatin1String("Compress")) {
+        const QString first = localPaths.first();
+        args << QStringLiteral("archive") << QStringLiteral("create") << (first + QStringLiteral(".tar")) << localPaths;
+    } else if (operation == QLatin1String("Extract")) {
+        const QString first = localPaths.first();
+        args << QStringLiteral("archive") << QStringLiteral("extract") << first << (first + QStringLiteral("_extracted"));
     } else {
         args << QStringLiteral("inspect") << localPaths;
     }
@@ -243,5 +255,16 @@ void JobController::setProviderStatus(const QString &status) {
     if (m_providerStatus != status) {
         m_providerStatus = status;
         emit providerStatusChanged();
+    }
+}
+
+void JobController::cancelJob() {
+    if (m_process) {
+        m_process->kill();
+        m_process->deleteLater();
+        m_process = nullptr;
+        setProgress(0);
+        setState(QStringLiteral("cancelled"));
+        setError(QStringLiteral("Job cancelled by user"));
     }
 }

@@ -145,6 +145,34 @@ pub fn dedupe_lines(input: &str) -> String {
     out.join("\n")
 }
 
+/// Group identical files by byte length then SHA-256 digest without modifying any file.
+pub fn find_duplicates(
+    paths: &[std::path::PathBuf],
+) -> Result<Vec<(String, Vec<std::path::PathBuf>)>, CoreError> {
+    use std::collections::BTreeMap;
+    let mut by_size: BTreeMap<u64, Vec<std::path::PathBuf>> = BTreeMap::new();
+    for path in paths {
+        if path.is_file() {
+            let len = std::fs::metadata(path)?.len();
+            by_size.entry(len).or_default().push(path.clone());
+        }
+    }
+    let mut by_hash: BTreeMap<String, Vec<std::path::PathBuf>> = BTreeMap::new();
+    for (_, group) in by_size {
+        if group.len() < 2 {
+            continue;
+        }
+        for path in group {
+            let bytes = std::fs::read(&path)?;
+            by_hash.entry(sha256_hex(&bytes)).or_default().push(path);
+        }
+    }
+    Ok(by_hash
+        .into_iter()
+        .filter(|(_, paths)| paths.len() > 1)
+        .collect())
+}
+
 /// Convert Markdown text to a standalone UTF-8 HTML5 document.
 pub fn markdown_to_html(input: &str) -> String {
     let mut body = String::new();

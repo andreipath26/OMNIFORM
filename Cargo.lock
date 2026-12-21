@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "omniform-core",
  "omniform-editors",
+ "omniform-local-ai",
  "omniform-platform",
  "omniform-providers",
  "omniform-workflows",
