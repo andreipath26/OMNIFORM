@@ -100,7 +100,7 @@ class PathPolicyTests(unittest.TestCase):
     def test_destination_remains_inside_root(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            self.assertEqual(safe_destination(root, "nested/result.txt"), root / "nested" / "result.txt")
+            self.assertEqual(safe_destination(root, "nested/result.txt"), root.resolve() / "nested" / "result.txt")
             for value in self.cases["archive_members"]["unsafe"]:
                 with self.subTest(value=value), self.assertRaises(ValueError):
                     safe_destination(root, value)

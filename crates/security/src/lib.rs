@@ -320,7 +320,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         assert_eq!(
             contained_path(&root, "new/nested.txt").unwrap(),
-            root.join("new/nested.txt")
+            root.canonicalize().unwrap().join("new").join("nested.txt")
         );
         #[cfg(unix)]
         {
