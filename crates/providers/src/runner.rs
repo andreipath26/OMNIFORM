@@ -136,14 +136,13 @@ pub(crate) fn build_spec(program: &Path, args: &[String]) -> CommandSpec {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
-    #[cfg(unix)]
     #[test]
     fn cancellable_runner_kills_process_and_enforces_timeout() {
         let cancel = Arc::new(AtomicBool::new(false));
