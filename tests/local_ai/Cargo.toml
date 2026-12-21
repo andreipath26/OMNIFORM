@@ -2,6 +2,7 @@
 name = "omniform-local-ai-contract-tests"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 
 [dependencies]
 omniform-local-ai = { version = "0.1.0", path = "../../crates/local-ai" }

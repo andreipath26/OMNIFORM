@@ -237,10 +237,30 @@ Window {
                         Label { text: filesModel.count === 0 ? "Drop files anywhere in the shell" : "Files ready for " + shell.selectedOperation; color: "white"; font.pixelSize: 13 }
                         Label { text: shell.statusMessage; color: "#9ba9b8"; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
                     }
+                    CheckBox {
+                        text: "Auto-rename"
+                        checked: jobController.autoRename
+                        onToggled: jobController.autoRename = checked
+                        Accessible.name: "Auto-rename colliding output files"
+                    }
+                    Button {
+                        text: "Providers"
+                        onClicked: {
+                            jobController.refreshProviders()
+                            shell.statusMessage = jobController.doctorSummary.split("\n").slice(0, 2).join(" | ")
+                        }
+                        Accessible.name: "Check local provider availability"
+                    }
                     Button {
                         text: "Clear"
                         visible: filesModel.count > 0
                         onClicked: { filesModel.clear(); shell.refreshTargets(); shell.statusMessage = "Selection cleared" }
+                    }
+                    Button {
+                        text: "Retry"
+                        visible: jobController.state === "failed" || jobController.state === "cancelled"
+                        onClicked: { jobController.retryLastJob(); shell.statusMessage = "Retrying last job" }
+                        Accessible.name: "Retry failed or cancelled job"
                     }
                     Button {
                         text: "Cancel"
