@@ -117,7 +117,6 @@ fn atomic_output_publishes_only_on_commit_and_preserves_existing_output_on_failu
         .write_all(b"partial replacement")
         .expect("write replacement output");
     assert!(replacement.commit().is_err(), "existing output must not be replaced");
-    drop(replacement);
     assert_eq!(fs::read(&output).expect("read preserved output"), b"complete result");
     assert_eq!(fs::read_dir(&dir).expect("read output directory").count(), 1);
 
