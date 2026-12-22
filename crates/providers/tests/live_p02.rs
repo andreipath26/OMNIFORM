@@ -26,6 +26,14 @@ fn tool(name: &str) -> Option<String> {
         .map(|_| name.to_owned())
 }
 
+fn require_tool(name: &str) -> Option<String> {
+    let found = tool(name);
+    if found.is_none() && std::env::var_os("OMNIFORM_P02_STRICT").is_some() {
+        panic!("P02 qualification dependency is missing: {name}");
+    }
+    found
+}
+
 /// Debian/Ubuntu commonly expose ImageMagick 6 as `convert`, while newer
 /// installations expose ImageMagick 7 as `magick`.  The production CLI already
 /// supports both names; the live qualification suite must use the same
@@ -53,7 +61,7 @@ fn invoke(program: &str, inv: Invocation) -> ProcessOutput {
 
 #[test]
 fn compressed_tar_codecs_round_trip_through_safe_validator() {
-    let Some(_tar) = tool("tar") else {
+    let Some(_tar) = require_tool("tar") else {
         eprintln!("skip: tar absent");
         return;
     };
@@ -68,7 +76,7 @@ fn compressed_tar_codecs_round_trip_through_safe_validator() {
         ("xz", "xz", vec!["-c"]),
         ("zstd", "zst", vec!["-q", "-c"]),
     ] {
-        if tool(codec).is_none() {
+        if require_tool(codec).is_none() {
             eprintln!("skip codec: {codec} absent");
             continue;
         }
@@ -108,7 +116,7 @@ fn compressed_tar_codecs_round_trip_through_safe_validator() {
 
 #[test]
 fn image_format_matrix_converts_and_preserves_valid_output() {
-    let Some(magick) = image_tool() else {
+    let Some(magick) = image_tool().or_else(|| require_tool("convert")) else {
         eprintln!("skip: ImageMagick absent");
         return;
     };
@@ -144,7 +152,7 @@ fn image_format_matrix_converts_and_preserves_valid_output() {
     assert!(gray.is_file() && inspect_file(&gray).unwrap().readable);
     let svg = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/p02/sample.svg");
     let svg_out = dir.join("sample-from-svg.png");
-    if tool("rsvg-convert").is_some() {
+    if require_tool("rsvg-convert").is_some() {
         invoke(&magick, imagemagick_convert(&svg, &svg_out).unwrap());
         assert!(svg_out.is_file() && inspect_file(&svg_out).unwrap().readable);
     } else {
@@ -158,7 +166,7 @@ fn seven_zip_and_pdf_hooks_execute_when_their_dependencies_exist() {
     let dir = temp("pdf-archive");
     let src = dir.join("payload.txt");
     fs::write(&src, b"P02 safe extraction").unwrap();
-    if let Some(sevenz) = tool("7z") {
+    if let Some(sevenz) = require_tool("7z") {
         let archive = dir.join("payload.7z");
         let made = Command::new(&sevenz)
             .args([
@@ -205,7 +213,7 @@ fn seven_zip_and_pdf_hooks_execute_when_their_dependencies_exist() {
                 .unwrap();
             if made_pdf.status.success() {
                 let pdf = dir.join("input.pdf");
-                if let Some(mutool) = tool("mutool") {
+                if let Some(mutool) = require_tool("mutool") {
                     invoke(
                         &mutool,
                         mutool_clean_pdf(&pdf, dir.join("clean.pdf")).unwrap(),
@@ -214,12 +222,12 @@ fn seven_zip_and_pdf_hooks_execute_when_their_dependencies_exist() {
                 } else {
                     eprintln!("skip: mutool absent");
                 }
-                if let Some(qpdf) = tool("qpdf") {
+                if let Some(qpdf) = require_tool("qpdf") {
                     invoke(&qpdf, qpdf_form_annotation_inspect(&pdf).unwrap());
                 } else {
                     eprintln!("skip: qpdf absent");
                 }
-                if let Some(ocr) = tool("ocrmypdf") {
+                if let Some(ocr) = require_tool("ocrmypdf") {
                     invoke(&ocr, ocrmypdf(&pdf, dir.join("pdfa.pdf")).unwrap());
                     assert!(dir.join("pdfa.pdf").is_file());
                 } else {
@@ -240,7 +248,7 @@ fn seven_zip_and_pdf_hooks_execute_when_their_dependencies_exist() {
 
 #[test]
 fn audio_video_merge_loudness_and_hardware_encoder_are_live() {
-    let Some(ffmpeg) = tool("ffmpeg") else {
+    let Some(ffmpeg) = require_tool("ffmpeg") else {
         eprintln!("skip: ffmpeg absent");
         return;
     };
@@ -298,7 +306,7 @@ fn audio_video_merge_loudness_and_hardware_encoder_are_live() {
 
 #[test]
 fn video_merge_adapter_executes_against_two_real_media_fixtures() {
-    let Some(ffmpeg) = tool("ffmpeg") else {
+    let Some(ffmpeg) = require_tool("ffmpeg") else {
         eprintln!("skip: ffmpeg absent");
         return;
     };
@@ -347,7 +355,7 @@ fn video_merge_adapter_executes_against_two_real_media_fixtures() {
 fn office_epub_latex_and_pdf_operations_are_live_when_installed() {
     let dir = temp("documents");
     let tex = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/p02/sample.tex");
-    if let Some(pandoc) = tool("pandoc") {
+    if let Some(pandoc) = require_tool("pandoc") {
         let markdown = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/p02/sample.md");
         let docx = dir.join("sample.docx");
         invoke(&pandoc, pandoc_convert(&markdown, &docx).unwrap());
@@ -358,7 +366,7 @@ fn office_epub_latex_and_pdf_operations_are_live_when_installed() {
     } else {
         eprintln!("skip: pandoc absent");
     }
-    if let Some(soffice) = tool("soffice") {
+    if let Some(soffice) = require_tool("soffice") {
         let out = dir.join("pdf");
         fs::create_dir_all(&out).unwrap();
         invoke(&soffice, libreoffice_convert(&tex, &out, "pdf").unwrap());
@@ -366,7 +374,7 @@ fn office_epub_latex_and_pdf_operations_are_live_when_installed() {
     } else {
         eprintln!("skip: LibreOffice absent");
     }
-    if let Some(tess) = tool("tesseract") {
+    if let Some(tess) = require_tool("tesseract") {
         let image = dir.join("ocr.png");
         let Some(magick) = image_tool() else {
             eprintln!("skip OCR fixture: ImageMagick absent");
@@ -404,7 +412,7 @@ fn office_epub_latex_and_pdf_operations_are_live_when_installed() {
 
 #[test]
 fn tesseract_fixture_produces_a_real_searchable_pdf_when_available() {
-    let (Some(magick), Some(tesseract)) = (image_tool(), tool("tesseract")) else {
+    let (Some(magick), Some(tesseract)) = (image_tool(), require_tool("tesseract")) else {
         eprintln!("skip: ImageMagick or Tesseract absent");
         return;
     };
@@ -435,7 +443,7 @@ fn tesseract_fixture_produces_a_real_searchable_pdf_when_available() {
 
 #[test]
 fn font_and_mesh_matrix_is_inspection_or_conversion_not_a_false_positive() {
-    if let Some(fontforge) = tool("fontforge") {
+    if let Some(fontforge) = require_tool("fontforge") {
         let font = Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
         if font.is_file() {
             let dir = temp("font");
@@ -447,7 +455,7 @@ fn font_and_mesh_matrix_is_inspection_or_conversion_not_a_false_positive() {
     } else {
         eprintln!("skip: fontforge absent");
     }
-    if let Some(_python) = tool("python3") {
+    if let Some(_python) = require_tool("python3") {
         let font = Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
         if font.is_file() {
             let dir = temp("woff2");
@@ -462,7 +470,7 @@ fn font_and_mesh_matrix_is_inspection_or_conversion_not_a_false_positive() {
             let _ = fs::remove_dir_all(dir);
         }
     }
-    if let Some(assimp) = tool("assimp") {
+    if let Some(assimp) = require_tool("assimp") {
         let dir = temp("mesh");
         let obj = dir.join("triangle.obj");
         fs::write(&obj, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
@@ -473,5 +481,35 @@ fn font_and_mesh_matrix_is_inspection_or_conversion_not_a_false_positive() {
         let _ = fs::remove_dir_all(dir);
     } else {
         eprintln!("skip: assimp absent");
+    }
+}
+
+#[test]
+fn strict_runner_has_every_declared_provider_dependency() {
+    let tools = [
+        ("ffmpeg", ["-version"].as_slice()),
+        ("qpdf", ["--version"].as_slice()),
+        ("convert", ["--version"].as_slice()),
+        ("rsvg-convert", ["--version"].as_slice()),
+        ("pandoc", ["--version"].as_slice()),
+        ("soffice", ["--version"].as_slice()),
+        ("exiftool", ["-ver"].as_slice()),
+        ("ocrmypdf", ["--version"].as_slice()),
+        ("tesseract", ["--version"].as_slice()),
+        ("pdftk", ["--version"].as_slice()),
+        ("mutool", ["-v"].as_slice()),
+        ("7z", ["i"].as_slice()),
+        ("gzip", ["--version"].as_slice()),
+        ("bzip2", ["--version"].as_slice()),
+        ("xz", ["--version"].as_slice()),
+        ("zstd", ["--version"].as_slice()),
+        ("fontforge", ["--version"].as_slice()),
+        ("python3", ["--version"].as_slice()),
+        ("assimp", ["version"].as_slice()),
+    ];
+    for (name, args) in tools {
+        let Some(path) = require_tool(name) else { continue };
+        let output = Command::new(path).args(args).output().unwrap();
+        assert!(output.status.success(), "{name} dependency probe failed: {}", String::from_utf8_lossy(&output.stderr));
     }
 }

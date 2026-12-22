@@ -4,7 +4,7 @@ All external providers are invoked as isolated child processes via structured ar
 
 | Provider | Binary (`PATH`) | Version Probe Flag | Adapter/CLI Operations | License Boundary |
 |---|---|---|---|---|
-| `builtin-data` | Built-in | N/A | JSON, YAML, TOML, XML, CSV, TSV, JSONL, MD, HTML, TXT, `dedupe`, `filter-csv`, SHA-256; bounded streaming is currently implemented only for CSV → TSV and CSV → JSONL (plus SHA-256) | `Apache-2.0` |
+| `builtin-data` | Built-in | N/A | JSON, YAML, TOML, XML, CSV, TSV, JSONL, MD, HTML, TXT, `dedupe`, `filter-csv`, SHA-256; bounded streaming is currently implemented only for CSV â TSV and CSV â JSONL (plus SHA-256) | `Apache-2.0` |
 | `builtin-image` | Built-in | N/A | 24-bit `bmp <-> ppm` | `Apache-2.0` |
 | `builtin-archive` | Built-in | N/A | POSIX ustar `.tar` (`create`, `list`, `extract`, `add`, `remove`) & stored `.zip` (`create`, `list`, `extract`) plus safe-validator handoff for gzip/bzip2/xz/zstd streams | `Apache-2.0` |
 | `ffmpeg` | `ffmpeg` / `ffprobe` | `-version` | Transcode, concat merge, audio extraction, frame extraction, probe, trim, crop, rotate, subtitles, measured loudness normalization, explicit hardware encoder selection | `LGPL-2.1+` / `GPL-2.0+` (external) |
@@ -51,3 +51,19 @@ edges; the presence of an adapter does not imply arbitrary conversion between
 every format listed in `docs/FORMATS.md`. Invocation contracts are covered by
 `crates/providers/tests/adapter_contracts.rs` and installed-provider execution
 is covered by `live_p02.rs` where the binary is available.
+
+## P02 qualification boundary
+
+The executable dependency set and live-runner groups are machine-readable in
+`tests/provider_matrix.json`. The `live-providers` CI job installs that set and
+sets `OMNIFORM_P02_STRICT=1`; missing declared dependencies therefore fail the
+qualification job instead of being silently skipped. The live suite exercises
+the installed archive, image, media, PDF OCR/cleaning, office/ebook/LaTeX,
+font, and mesh paths.
+
+RAR creation is intentionally not claimed: the supported Ubuntu runner has no
+redistributable RAR creator. The `unrar` adapter remains available for a user
+installation and validates member names before extraction. `veraPDF` remains a
+host-installed PDF/A validator because it is not an Ubuntu archive package.
+Likewise, CI proves explicit FFmpeg encoder selection and successful encoding;
+it does not claim hardware acceleration from a software-only runner.

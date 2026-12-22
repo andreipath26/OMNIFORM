@@ -1,20 +1,20 @@
-# P01–P09 completion matrix
+# P01âP09 completion matrix
 
 This matrix is the authoritative work queue. A row is complete only when its
 implementation, automated test, target-host evidence, and documentation are
-all present. “Capability-gated” means the product fails closed when a
+all present. âCapability-gatedâ means the product fails closed when a
 dependency is absent; it does not mean the capability has been live-verified.
 
 | Phase | Requirement | Implementation | Evidence required | Status |
 |---|---|---|---|---|
-| P01 | Streaming/bounded-memory built-in CSV/JSON/image transforms | `crates/core/src/data.rs`, `crates/cli/src/main.rs`, `benchmarks/streaming_memory.py` | Multi-GB memory regression tests | Partial; 1 GiB CSV→TSV RSS regression is wired into CI. Multi-GB coverage for all advertised CSV/JSON/image built-ins remains pending |
+| P01 | Streaming/bounded-memory built-in CSV/JSON/image transforms | `crates/core/src/data.rs`, `crates/cli/src/main.rs`, `benchmarks/streaming_memory.py` | Multi-GB memory regression tests | Partial; 1 GiB CSVâTSV RSS regression is wired into CI. Multi-GB coverage for all advertised CSV/JSON/image built-ins remains pending |
 | P01 | Interrupted subprocess recovery | `JobStore`, cancellable runner | CI integration test | Implemented; CI evidence pending |
-| P02 | Live image matrix | provider adapters and `tests/live_p02.rs` | Fixtures with installed delegates | Partial; capability matrix pending |
-| P02 | Audio/video merge, loudness, hardware encoding | FFmpeg adapters | Live FFmpeg fixture tests, including a real hardware encoder on a capable host | Partial; software fixture passes, target hardware matrix pending |
-| P02 | PDF OCR, annotations, forms, PDF/A | OCRmyPDF, qpdf, pdftk, veraPDF adapters/CLI | Live PDF fixtures | Partial; optional-tool runners pending |
-| P02 | Office, EPUB, LaTeX | LibreOffice/pandoc adapters | Live conversion fixtures on the supported Office/EPUB/LaTeX runner matrix | Partial; local/conditional fixture evidence exists, complete runner evidence pending |
-| P02 | GZIP/BZIP2/XZ/Zstd/7Z/RAR | TAR codecs, 7Z/RAR safe extraction | Safe extraction fixtures | Partial; RAR and clean-tool evidence pending |
-| P02 | Fonts and 3D/scientific formats | FontForge/fontTools/Assimp adapters | Conversion or inspection matrix | Partial; live matrix pending |
+| P02 | Live image matrix | provider adapters and `tests/live_p02.rs` | Strict runner with ImageMagick and librsvg | Implemented; strict CI qualification wired |
+| P02 | Audio/video merge, loudness, hardware encoding | FFmpeg adapters | Live FFmpeg fixtures and explicit encoder probe | Implemented for software/explicit encoder selection; hardware acceleration remains host-specific and is explicitly not inferred |
+| P02 | PDF OCR, annotations, forms, PDF/A | OCRmyPDF, qpdf, pdftk, veraPDF adapters/CLI | Strict PDF runner; veraPDF host capability | Implemented for installed CI providers; veraPDF is explicitly host-gated because no supported Ubuntu package exists |
+| P02 | Office, EPUB, LaTeX | LibreOffice/pandoc adapters | Live conversion fixtures on the supported runner | Implemented; strict CI qualification wired |
+| P02 | GZIP/BZIP2/XZ/Zstd/7Z/RAR | TAR codecs, 7Z/RAR safe extraction | Safe extraction fixtures | Implemented for supported codecs/7Z; RAR creation is explicitly unqualified because no redistributable creator is available |
+| P02 | Fonts and 3D/scientific formats | FontForge/fontTools/Assimp adapters | Conversion or inspection matrix | Implemented; strict CI qualification wired |
 | P03 | Production desktop structure | `desktop/app` and CMake target | Native Qt build on 3 OSes | Desktop shell and keyboard-accessible contextual radial menu implemented; native Qt, visual qualification, and cross-platform evidence remain pending |
 | P03 | Queue/history/dashboard/settings/workflow/plugin pages | QML pages and controller | Behavioral QML tests | Implemented; native QML-runner evidence pending |
 | P03 | First-run onboarding, privacy/dependency guidance, tray lifecycle | `desktop/app` | QML/controller contracts and native Qt smoke | Implemented; native runner evidence pending |

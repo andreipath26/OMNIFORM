@@ -21,12 +21,17 @@ jobs:
       - run: cargo +stable run -p omniform -- --version
   live-providers:
     runs-on: ubuntu-latest
+    env:
+      OMNIFORM_P02_STRICT: "1"
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg qpdf imagemagick librsvg2-bin pandoc libimage-exiftool-perl p7zip-full zstd gzip bzip2 xz-utils libreoffice-writer libreoffice-calc libreoffice-impress python3-fonttools tesseract-ocr
+      # mupdf-tools provides mutool; pdftk-java provides pdftk.
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg qpdf imagemagick librsvg2-bin pandoc libimage-exiftool-perl p7zip-full zstd gzip bzip2 xz-utils libreoffice-writer libreoffice-calc libreoffice-impress python3-fonttools tesseract-ocr ocrmypdf pdftk-java mupdf-tools fontforge assimp-utils
       - run: cargo test -p omniform
       - name: Run provider live qualification instead of only CLI tests
         run: cargo test -p omniform-providers --test live_p02 -- --nocapture
+      - name: Verify provider matrix manifest
+        run: python3 -m unittest discover -s tests -p '*.py' -v
       - run: cargo run -p omniform -- doctor
 
   live-format-matrix:
@@ -41,11 +46,13 @@ jobs:
           - tool: office
             packages: libreoffice-writer libreoffice-calc libreoffice-impress pandoc
           - tool: pdf
-            packages: qpdf tesseract-ocr
+            packages: qpdf tesseract-ocr ocrmypdf pdftk-java mupdf-tools
           - tool: media
             packages: ffmpeg
           - tool: images
             packages: imagemagick librsvg2-bin
+          - tool: specialist
+            packages: libimage-exiftool-perl fontforge assimp-utils python3-fonttools
     steps:
       - uses: actions/checkout@v4
       - name: Install live providers
