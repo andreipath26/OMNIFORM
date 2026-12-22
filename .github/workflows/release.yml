@@ -362,6 +362,10 @@ jobs:
 
   publish:
     name: Publish GitHub release
+    # Manual runs may qualify packages from a branch, but publication is only
+    # valid for a version tag. Keep the release boundary explicit and cheap to
+    # reason about before invoking gh release create below.
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [sbom, desktop-packaging-contract, linux, arch, windows, macos]
     runs-on: ubuntu-latest
     steps:

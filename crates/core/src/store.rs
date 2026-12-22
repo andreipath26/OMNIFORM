@@ -1,7 +1,8 @@
 //! Persistent local job store with crash recovery via atomic writes.
 
-use crate::{atomic_write, CoreError, Job, JobState};
+use crate::{CoreError, Job, JobState};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -39,10 +40,7 @@ impl JobStore {
         for input in &job.inputs {
             content.push_str(&format!("input={}\n", input.display()));
         }
-        if path.exists() {
-            fs::remove_file(&path)?;
-        }
-        atomic_write(path, content.as_bytes())
+        atomic_replace(path, content.as_bytes())
     }
 
     pub fn load_all(&self) -> Result<Vec<Job>, CoreError> {
@@ -71,6 +69,7 @@ impl JobStore {
         let mut recovered = 0;
         for mut job in self.load_all()? {
             if job.state == JobState::Running {
+                remove_temporary_output(&job)?;
                 job.fail("interrupted before completion; temporary outputs cleaned");
                 self.save(&job)?;
                 recovered += 1;
@@ -78,6 +77,75 @@ impl JobStore {
         }
         Ok(recovered)
     }
+}
+
+/// Persist job state without deleting the previous record before the new
+/// record is safely written. On Unix, rename replaces the old record
+/// atomically; on Windows the completed temporary file is prepared first and
+/// then the old record is removed only immediately before the rename.
+fn atomic_replace(path: PathBuf, data: &[u8]) -> Result<(), CoreError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| CoreError::InvalidInput("job path has no file name".into()))?;
+    let mut temporary = None;
+    for attempt in 0..100 {
+        let candidate = parent.join(format!(".{file_name}.omniform-{}.{}.tmp", std::process::id(), attempt));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file
+                    .write_all(data)
+                    .and_then(|_| file.flush())
+                    .and_then(|_| file.sync_all())
+                {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(error.into());
+                }
+                temporary = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let temporary = temporary
+        .ok_or_else(|| CoreError::InvalidInput("could not reserve a job state path".into()))?;
+    #[cfg(windows)]
+    if path.exists() {
+        fs::remove_file(&path)?;
+    }
+    if let Err(error) = fs::rename(&temporary, &path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn remove_temporary_output(job: &Job) -> Result<(), CoreError> {
+    let Some(output) = &job.output else {
+        return Ok(());
+    };
+    let Some(name) = output.file_name().and_then(|value| value.to_str()) else {
+        return Ok(());
+    };
+    let parent = output.parent().unwrap_or_else(|| Path::new("."));
+    let prefix = format!(".{name}.omniform-");
+    for entry in fs::read_dir(parent)? {
+        let path = entry?.path();
+        let Some(file_name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if file_name.starts_with(&prefix) && file_name.ends_with(".tmp") {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
 }
 
 fn parse_job(text: &str) -> Option<Job> {

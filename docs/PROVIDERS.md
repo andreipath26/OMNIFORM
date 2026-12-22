@@ -2,7 +2,7 @@
 
 All external providers are invoked as isolated child processes via structured argument arrays (never shell interpolation). Missing providers are reported truthfully by `omniform doctor`.
 
-| Provider | Binary (`PATH`) | Version Probe Flag | Capabilities Declared | License Boundary |
+| Provider | Binary (`PATH`) | Version Probe Flag | Adapter/CLI Operations | License Boundary |
 |---|---|---|---|---|
 | `builtin-data` | Built-in | N/A | JSON, YAML, TOML, XML, CSV, TSV, JSONL, MD, HTML, TXT, `dedupe`, `filter-csv`, SHA-256; bounded streaming is currently implemented only for CSV → TSV and CSV → JSONL (plus SHA-256) | `Apache-2.0` |
 | `builtin-image` | Built-in | N/A | 24-bit `bmp <-> ppm` | `Apache-2.0` |
@@ -14,27 +14,28 @@ All external providers are invoked as isolated child processes via structured ar
 | `libreoffice` | `soffice` | `--version` | Headless document-to-PDF conversion | `MPL-2.0` (external) |
 | `exiftool` | `exiftool` | `-ver` | EXIF/XMP/IPTC JSON inspect & separate-file metadata strip | `Artistic-1.0-Perl` / `GPL-1.0+` (external) |
 | `ocrmypdf` | `ocrmypdf` | `--version` | OCR to searchable PDF/A | MPL-2.0 (external) |
-| `tesseract` | `tesseract` | `--version` | Image-to-PDF OCR fixture path | Apache-2.0 (external) |
+| `tesseract` | `tesseract` | N/A (auxiliary CLI adapter) | Image-to-PDF OCR fixture path | Apache-2.0 (external) |
 | `pdftk` | `pdftk` | `--version` | AcroForm fill and flatten | GPL-2.0+ (external) |
 | `verapdf` | `verapdf` | `--version` | PDF/A validation report | GPL/LGPL (external) |
 | `mutool` | `mutool` | `-v` | Annotation-preserving PDF clean/rewrite | AGPL-3.0 (external) |
-| `7z` | `7z` | `i`/`l` | 7Z creation, listing, and extraction after CLI member-name validation | LGPL-2.1+ (external) |
-| `unrar` | `unrar` | `-?` | RAR listing and extraction after CLI member-name validation; no built-in bomb budget | UnRAR restriction (external) |
+| `7z` | `7z` | N/A (auxiliary CLI adapter) | 7Z creation, listing, and extraction after CLI member-name validation | LGPL-2.1+ (external) |
+| `unrar` | `unrar` | N/A (auxiliary CLI adapter) | RAR listing and extraction after CLI member-name validation; no built-in bomb budget | UnRAR restriction (external) |
 | `fontforge` | `fontforge` | `--version` | Font conversion | GPL-3.0+ (external) |
-| `fonttools` | `python3` + fontTools | N/A | WOFF2 compression and decompression through `ttLib.woff2` | MIT (external) |
+| `fonttools` | `python3` + fontTools | N/A (auxiliary Python adapter) | WOFF2 compression and decompression through `ttLib.woff2` | MIT (external) |
 | `assimp` | `assimp` | `version` | Mesh inspection and conversion | BSD-3-Clause (external) |
 
 ## CLI wiring audit
 
-The provider crate exports a complete, shell-free invocation builder for each
-capability above. The current CLI wiring is intentionally distinguished from
-library availability:
+The provider crate exports shell-free invocation builders for the operations
+above. Some CLI paths invoke those builders directly through a structured
+process command rather than through a `Provider` descriptor; the table below
+distinguishes adapter availability from user-facing CLI wiring:
 
 | Adapter capability | CLI status | Current command |
 |---|---|---|
 | FFmpeg transcode, probe, audio extraction | Wired | `media` / `convert` |
 | FFmpeg concat-manifest, trim, crop, rotate, frame, subtitles, normalize | Wired | `media` / `edit` |
-| FFmpeg multi-input merge, loudness measurement, two-pass normalization, explicit hardware encode | Library-only | Requires a CLI subcommand before it can be advertised as user-facing |
+| FFmpeg multi-input merge, loudness measurement, two-pass normalization, explicit hardware encode | Wired | `media` |
 | QPDF check, merge, split, reorder, rotate, extract, compress, encrypt/decrypt, JSON inspection | Wired | `pdf` |
 | OCRmyPDF, Tesseract OCR, pdftk forms, veraPDF validation | Wired | `pdf` |
 | MuPDF clean and QPDF form/annotation inspection | Wired | `pdf clean` / `pdf inspect-annotations` |
@@ -44,8 +45,9 @@ library availability:
 | 7z/RAR safe extraction and 7z creation | Wired | `archive create|list|extract` |
 | FontForge, FontTools WOFF2, Assimp inspection/conversion | Wired | `font` / `mesh` commands; live delegate evidence remains capability-gated |
 
-The library-only rows are not marked complete. They are kept explicit so a
-provider adapter cannot be mistaken for a finished CLI feature. Their
-invocation contracts are covered by `crates/providers/tests/adapter_contracts.rs`
-and installed-provider execution is covered by `live_p02.rs` where the binary
-is available.
+Provider-level operations, direct conversion-graph edges, and CLI commands are
+separate scopes. The conversion graph intentionally exposes only selected
+edges; the presence of an adapter does not imply arbitrary conversion between
+every format listed in `docs/FORMATS.md`. Invocation contracts are covered by
+`crates/providers/tests/adapter_contracts.rs` and installed-provider execution
+is covered by `live_p02.rs` where the binary is available.

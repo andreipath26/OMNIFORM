@@ -1,5 +1,9 @@
 # Supported Format Matrix
 
+The external-operation cells below describe provider-level operations and CLI
+commands. They are not a claim that every pair is a direct conversion-graph
+edge; `omniform graph <FORMAT>` reports the exact currently registered edges.
+
 Formats are detected by bounded magic-byte inspection (`inspect_file`) with extension fallback. Unsupported conversions fail explicitly rather than faking output.
 
 | Category | Formats Detected | Built-in Pure-Rust Operations | External Provider Operations |

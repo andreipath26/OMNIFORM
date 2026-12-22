@@ -8,9 +8,11 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+static JOB_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetectionSource {
@@ -381,8 +383,9 @@ impl Job {
         output: Option<PathBuf>,
     ) -> Self {
         let now = unix_timestamp();
+        let sequence = JOB_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         Self {
-            id: format!("job-{now}-{}", std::process::id()),
+            id: format!("job-{now}-{}-{sequence}", std::process::id()),
             operation: operation.into(),
             inputs,
             output,
@@ -553,6 +556,33 @@ pub fn atomic_write(path: impl AsRef<Path>, contents: &[u8]) -> Result<(), CoreE
     let mut output = AtomicOutput::create(path)?;
     output.write_all(contents)?;
     output.commit()
+}
+
+/// Publish a completed same-filesystem staging file as the requested output.
+/// The caller invokes this only after the full operation has succeeded.
+pub fn publish_staged(staged: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<(), CoreError> {
+    let staged = staged.as_ref();
+    let output = output.as_ref();
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::rename(staged, output) {
+        Ok(()) => {}
+        Err(error) if output.exists() && cfg!(windows) => {
+            fs::remove_file(output)?;
+            fs::rename(staged, output).map_err(|rename_error| {
+                CoreError::Io(io::Error::new(
+                    rename_error.kind(),
+                    format!("could not publish {}: {rename_error}; original rename: {error}", staged.display()),
+                ))
+            })?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    if let Ok(parent) = File::open(output.parent().unwrap_or_else(|| Path::new("."))) {
+        let _ = parent.sync_all();
+    }
+    Ok(())
 }
 
 #[cfg(test)]

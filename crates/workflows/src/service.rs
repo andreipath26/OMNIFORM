@@ -72,6 +72,9 @@ impl RunStore {
         if id.is_empty() || workflow_id.is_empty() {
             return Err(WorkflowError::EmptyId("workflow run"));
         }
+        if clean(id).trim().is_empty() || clean(workflow_id).trim().is_empty() {
+            return Err(WorkflowError::EmptyId("workflow run"));
+        }
         let mut rows = self.load_all()?;
         rows.retain(|r| r.id != id);
         rows.push(WorkflowRun {

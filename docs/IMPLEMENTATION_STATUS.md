@@ -28,10 +28,11 @@ code, tests, cross-platform verification, and the acceptance evidence in
   - Windows PowerShell-backed native toast notification helper and macOS `osascript` notification helper.
   - macOS per-user Finder Quick Action workflow with Services/Launch Services refresh.
   - Platform-gated Rust tests, Python source contracts, and existing shell/PowerShell integration tests.
-- **P05–P07 Editors, Workflows & Local AI**:
+- **P05–P06 Editors & Workflows**:
   - `omniform-editors`: safe editor planning, permanent redaction confirmation/flattening contracts, and atomic copy (`omniform copy`).
   - `omniform-workflows`: workflow DAG validation, cycle detection, conditional execution, cancellation, JSON round-trip, and permissioned plugin manifests (`omniform workflow`, `omniform plugin validate`).
-  - `omniform-local-ai`: offline-only model manifest validation, resource budget enforcement, traversal-safe artifact paths, and `omniform ai check`.
+- **P07 Local AI (partial)**:
+  - `omniform-local-ai`: offline-only model manifest validation, resource budget enforcement, traversal-safe artifact paths, runtime discovery, and fail-closed ONNX Runtime, whisper.cpp and llama.cpp subprocess adapters. Task-specific model pipelines, fixtures and full desktop integration remain outstanding.
 - **P08–P09 Security, Benchmarks, QA & Packaging**:
   - `omniform-security`: portable path containment, archive symlink/hardlink rejection, command allowlist, resource budgets, private temp dir creation, and secret redaction.
   - Micro-benchmark command (`omniform bench`), Python smoke suite (`scripts/smoke_test.py`), `.deb` packaging (`packaging/scripts/build_deb.sh`), and release manifest validator (`packaging/scripts/validate_release.py`).
@@ -39,7 +40,7 @@ code, tests, cross-platform verification, and the acceptance evidence in
 ## Remaining for v1.0 Production
 
 - Multi-GB memory regression evidence for all advertised P01 built-ins; live runner evidence for the complete P02 matrix, including RAR, PDF OCR/forms/PDF-A, and 3D mesh conversion.
-- Clean Windows/macOS runner execution and native-host evidence for the compiled platform adapters; tray icon, visual workflow DAG editor, and multi-page PDF/video previewer remain separate roadmap work.
+- Clean Windows/macOS runner execution and native-host evidence for the compiled platform adapters; visual workflow DAG editing and video preview remain incomplete, while the contextual radial menu and multi-page document/PDF preview are implemented in code and still need native/real-file evidence.
 - P06 workflow services are implemented: versioned schedule migration/due tracking, persistent recursive watches, loopback worker IPC, plugin lifecycle/permission approvals, and a fail-closed `wasmtime` runtime adapter. `wasmtime` remains an explicit target-host capability rather than a vendored dependency.
 - GUI-capable OS installer builders now include the desktop executable and its
   runtime strategy for DEB/RPM/AppImage/Flatpak/Arch/MSI/EXE/DMG/PKG. The

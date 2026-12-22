@@ -264,6 +264,9 @@ pub fn create_secure_temp_dir(
     if job_id.is_empty() || job_id.chars().any(|c| matches!(c, '/' | '\\' | '\0')) {
         return Err(PolicyError::InvalidArgument);
     }
+    if has_format_control(job_id) {
+        return Err(PolicyError::FormatControl);
+    }
     let parent = parent.as_ref();
     fs::create_dir_all(parent).map_err(|e| PolicyError::Io(e.to_string()))?;
     let path = parent.join(format!("omniform-{job_id}"));

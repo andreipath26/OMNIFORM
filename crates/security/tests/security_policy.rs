@@ -81,6 +81,10 @@ fn temp_directory_is_private_and_job_id_is_not_a_path() {
     let path = create_secure_temp_dir(&base, "job-1").unwrap();
     assert!(path.is_dir());
     assert!(create_secure_temp_dir(&base, "../escape").is_err());
+    assert_eq!(
+        create_secure_temp_dir(&base, "job-\u{202e}1"),
+        Err(PolicyError::FormatControl)
+    );
     let _ = std::fs::remove_dir_all(base);
 }
 

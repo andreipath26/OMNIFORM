@@ -45,6 +45,13 @@ class DesktopUxContract(unittest.TestCase):
         for legacy in ("JobController.cpp", "JobController.h", "Main.qml", "main.cpp"):
             self.assertFalse((SPIKE / legacy).exists(), legacy)
 
+    def test_image_undo_restores_redactions_with_crop_state(self):
+        qml = (APP / "Main.qml").read_text(encoding="utf-8")
+        self.assertIn("function imageState()", qml)
+        self.assertIn("redactionRects: redactionRects", qml)
+        self.assertIn("redactionRects = state.redactionRects || []", qml)
+        self.assertIn("shell.redactionRects = shell.redactionRects.concat([redaction])", qml)
+
 
 if __name__ == "__main__":
     unittest.main()

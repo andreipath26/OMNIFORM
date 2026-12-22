@@ -7,6 +7,7 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub mod catalog;
 pub mod plan;
@@ -18,6 +19,7 @@ pub const API_VERSION: &str = "omniform.local-ai/v1";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Task {
     Transcription,
+    ActionPlanning,
     ImageEnhancement,
     Classification,
 }
@@ -26,6 +28,7 @@ impl Task {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Transcription => "transcription",
+            Self::ActionPlanning => "action-planning",
             Self::ImageEnhancement => "image-enhancement",
             Self::Classification => "classification",
         }
@@ -231,7 +234,7 @@ impl ModelAvailability for LocalArtifactChecker {
             ));
         }
         match fs::metadata(artifact) {
-            Ok(meta) if meta.is_file() => {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => {
                 if let Some(expected) = &manifest.sha256 {
                     let actual = omniform_core::data::sha256_file(artifact)
                         .map_err(|e| LocalAiError::Io(e.to_string()))?;
@@ -253,6 +256,10 @@ impl ModelAvailability for LocalArtifactChecker {
                     },
                 })
             }
+            Ok(meta) if meta.is_file() => Ok(unavailable(
+                manifest,
+                "model artifact is an empty file",
+            )),
             Ok(_) => Ok(unavailable(
                 manifest,
                 "model artifact is not a regular file",
@@ -309,9 +316,38 @@ pub struct Classification {
     pub confidence: f32,
 }
 
+/// A cancellation source supplied by the owning job or workflow.
+pub trait CancellationToken {
+    fn is_cancelled(&self) -> bool;
+}
+
+impl CancellationToken for AtomicBool {
+    fn is_cancelled(&self) -> bool {
+        self.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NeverCancelled;
+
+impl CancellationToken for NeverCancelled {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
 pub trait Transcriber {
     fn manifest(&self) -> &ModelManifest;
     fn transcribe(&self, request: &TranscriptionRequest) -> Result<Transcript, LocalAiError>;
+}
+pub trait ActionPlanner {
+    fn manifest(&self) -> &ModelManifest;
+    fn plan(
+        &self,
+        prompt: &str,
+        resources: ResourceRequest,
+        approved_root: Option<&Path>,
+    ) -> Result<plan::ActionPlan, LocalAiError>;
 }
 pub trait ImageEnhancer {
     fn manifest(&self) -> &ModelManifest;
@@ -320,6 +356,100 @@ pub trait ImageEnhancer {
 pub trait Classifier {
     fn manifest(&self) -> &ModelManifest;
     fn classify(&self, request: &ClassificationRequest) -> Result<Classification, LocalAiError>;
+}
+
+/// A concrete offline transcription pipeline backed by whisper.cpp.
+///
+/// Unlike `UnavailableAdapter`, this implementation performs the complete
+/// model-artifact, resource-budget and runtime execution checks before
+/// returning a transcript. It still fails closed when whisper.cpp or the local
+/// model artifact is unavailable.
+#[derive(Debug, Clone)]
+pub struct WhisperCppTranscriber {
+    manifest: ModelManifest,
+}
+
+impl WhisperCppTranscriber {
+    pub fn new(manifest: ModelManifest) -> Result<Self, LocalAiError> {
+        manifest.validate()?;
+        if !manifest
+            .capabilities
+            .iter()
+            .any(|capability| capability.task == Task::Transcription)
+        {
+            return Err(LocalAiError::UnsupportedCapability {
+                model_id: manifest.id.clone(),
+                task: Task::Transcription,
+            });
+        }
+        Ok(Self { manifest })
+    }
+}
+
+impl Transcriber for WhisperCppTranscriber {
+    fn manifest(&self) -> &ModelManifest {
+        &self.manifest
+    }
+
+    fn transcribe(&self, request: &TranscriptionRequest) -> Result<Transcript, LocalAiError> {
+        LocalAiTaskRunner.transcribe(&self.manifest, request, &NeverCancelled)
+    }
+}
+
+/// A concrete offline action-planning pipeline backed by llama.cpp.
+///
+/// The model can only propose an already-validated `ActionPlan`; execution is
+/// still owned by the deterministic core and never occurs inside this adapter.
+#[derive(Debug, Clone)]
+pub struct LlamaCppPlanner {
+    manifest: ModelManifest,
+}
+
+impl LlamaCppPlanner {
+    pub fn new(manifest: ModelManifest) -> Result<Self, LocalAiError> {
+        manifest.validate()?;
+        if !manifest
+            .capabilities
+            .iter()
+            .any(|capability| capability.task == Task::ActionPlanning)
+        {
+            return Err(LocalAiError::UnsupportedCapability {
+                model_id: manifest.id,
+                task: Task::ActionPlanning,
+            });
+        }
+        Ok(Self { manifest })
+    }
+}
+
+impl ActionPlanner for LlamaCppPlanner {
+    fn manifest(&self) -> &ModelManifest {
+        &self.manifest
+    }
+
+    fn plan(
+        &self,
+        prompt: &str,
+        resources: ResourceRequest,
+        approved_root: Option<&Path>,
+    ) -> Result<plan::ActionPlan, LocalAiError> {
+        ensure_request(&self.manifest, Task::ActionPlanning, resources)?;
+        let availability = LocalArtifactChecker.check(
+            &self.manifest,
+            OfflinePolicy::RequireLocalArtifact,
+        )?;
+        if !availability.available {
+            return Err(LocalAiError::Unavailable {
+                model_id: self.manifest.id.clone(),
+                task: Task::ActionPlanning,
+                reason: availability.detail,
+            });
+        }
+        if prompt.trim().is_empty() {
+            return Err(LocalAiError::Io("action-planning prompt must not be empty".into()));
+        }
+        runtimes::run_llama_cpp_plan(&self.manifest.artifact, prompt, approved_root)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -393,6 +523,7 @@ pub enum LocalAiError {
         actual: String,
     },
     RuntimeUnavailable(String),
+    Cancelled,
     Io(String),
 }
 
@@ -406,8 +537,79 @@ impl fmt::Display for LocalAiError {
             Self::UnsupportedCapability { model_id, task } => write!(f, "model {model_id} does not support {task}"),
             Self::ChecksumMismatch { expected, actual } => write!(f, "local-AI artifact SHA-256 mismatch: expected {expected}, got {actual}"),
             Self::RuntimeUnavailable(detail) => write!(f, "local-AI {detail}"),
+            Self::Cancelled => f.write_str("local-AI task cancelled"),
             Self::Io(message) => write!(f, "local-AI availability check failed: {message}"),
         }
+    }
+}
+
+/// The real task integration currently available without bundling a model or
+/// pretending that an inference result exists. It performs all local checks,
+/// invokes whisper.cpp, and validates the runtime's task-specific output.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LocalAiTaskRunner;
+
+impl LocalAiTaskRunner {
+    pub fn transcribe(
+        &self,
+        manifest: &ModelManifest,
+        request: &TranscriptionRequest,
+        cancellation: &dyn CancellationToken,
+    ) -> Result<Transcript, LocalAiError> {
+        manifest.validate()?;
+        ensure_request(manifest, Task::Transcription, request.resources)?;
+        if cancellation.is_cancelled() {
+            return Err(LocalAiError::Cancelled);
+        }
+
+        let availability = LocalArtifactChecker.check(manifest, OfflinePolicy::RequireLocalArtifact)?;
+        if !availability.available {
+            return Err(LocalAiError::Unavailable {
+                model_id: manifest.id.clone(),
+                task: Task::Transcription,
+                reason: availability.detail,
+            });
+        }
+        let input_size = fs::metadata(&request.input)
+            .map_err(|error| LocalAiError::Io(format!("audio input is not readable: {error}")))?
+            .len();
+        if input_size == 0 {
+            return Err(LocalAiError::Io("audio input must be a non-empty file".into()));
+        }
+        if request.resources.input_bytes > 0 && input_size > request.resources.input_bytes {
+            return Err(LocalAiError::ResourceLimitExceeded {
+                resource: "input_bytes",
+                requested: input_size,
+                limit: request.resources.input_bytes,
+            });
+        }
+
+        let text = runtimes::run_whisper_cpp_cancellable(
+            &manifest.artifact,
+            &request.input,
+            cancellation,
+            std::time::Duration::from_secs(request.resources.duration_seconds.into()),
+        )?;
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            return Err(LocalAiError::Io(
+                "whisper.cpp produced an empty transcription".into(),
+            ));
+        }
+        if request.resources.output_bytes > 0 && text.len() as u64 > request.resources.output_bytes {
+            return Err(LocalAiError::ResourceLimitExceeded {
+                resource: "output_bytes",
+                requested: text.len() as u64,
+                limit: request.resources.output_bytes,
+            });
+        }
+        if cancellation.is_cancelled() {
+            return Err(LocalAiError::Cancelled);
+        }
+        Ok(Transcript {
+            text,
+            language: request.language.clone(),
+        })
     }
 }
 
@@ -527,6 +729,31 @@ mod tests {
                 task: Task::Transcription,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn whisper_transcriber_rejects_non_transcription_models() {
+        let mut value = manifest(PathBuf::from("model.onnx"));
+        value.capabilities[0].task = Task::Classification;
+        assert!(matches!(
+            WhisperCppTranscriber::new(value),
+            Err(LocalAiError::UnsupportedCapability {
+                task: Task::Transcription,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn llama_planner_rejects_non_planning_models() {
+        let value = manifest(PathBuf::from("model.gguf"));
+        assert!(matches!(
+            LlamaCppPlanner::new(value),
+            Err(LocalAiError::UnsupportedCapability {
+                task: Task::ActionPlanning,
+                ..
+            })
         ));
     }
 }

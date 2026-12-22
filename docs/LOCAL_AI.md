@@ -41,6 +41,7 @@ omniform ai runtimes
 omniform ai check /path/to/model.onnx --sha256 <64-hex-chars>
 omniform ai plan validate plan.json
 omniform ai plan explain plan.json
+omniform ai plan run --model /path/to/model.gguf --prompt "convert the input" --root /path/to/workspace
 omniform ai providers
 OMNIFORM_AI_API_KEY=... omniform ai provider add --id my-openai --endpoint https://api.openai.com/v1 --model gpt-4o-mini --api-type openai-compatible --network-permitted
 omniform ai provider status my-openai
@@ -61,7 +62,8 @@ fakes AI inference.
 The optional executable paths may be pinned with `OMNIFORM_ONNXRUNTIME`,
 `OMNIFORM_WHISPER_CPP`, and `OMNIFORM_LLAMA_CPP`. Use the runtime functions from
 the Rust crate for execution: `run_onnxruntime`, `run_whisper_cpp`, and
-`run_llama_cpp_plan`. The llama adapter extracts and validates an `ActionPlan`
+`run_llama_cpp_plan`. The concrete `LlamaCppPlanner` adapter performs offline
+artifact and resource checks, then extracts and validates an `ActionPlan`
 before it can be consumed by the application.
 
 Runtime adapters are capability-gated and shell-free. `BinaryRuntimeAdapter`

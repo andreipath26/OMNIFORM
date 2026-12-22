@@ -25,6 +25,15 @@ fn tool(name: &str) -> Option<String> {
         .filter(|o| o.status.success())
         .map(|_| name.to_owned())
 }
+
+/// Debian/Ubuntu commonly expose ImageMagick 6 as `convert`, while newer
+/// installations expose ImageMagick 7 as `magick`.  The production CLI already
+/// supports both names; the live qualification suite must use the same
+/// capability detection instead of silently skipping the entire image/PDF
+/// matrix on ImageMagick 6 hosts.
+fn image_tool() -> Option<String> {
+    tool("magick").or_else(|| tool("convert"))
+}
 fn temp(name: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("omniform-p02-{}-{}", name, std::process::id()));
     let _ = fs::remove_dir_all(&p);
@@ -99,7 +108,7 @@ fn compressed_tar_codecs_round_trip_through_safe_validator() {
 
 #[test]
 fn image_format_matrix_converts_and_preserves_valid_output() {
-    let Some(magick) = tool("magick") else {
+    let Some(magick) = image_tool() else {
         eprintln!("skip: ImageMagick absent");
         return;
     };
@@ -182,7 +191,7 @@ fn seven_zip_and_pdf_hooks_execute_when_their_dependencies_exist() {
     } else {
         eprintln!("skip: 7z absent");
     }
-    if let (Some(magick), Some(tess)) = (tool("magick"), tool("tesseract")) {
+    if let (Some(magick), Some(tess)) = (image_tool(), tool("tesseract")) {
         let image = dir.join("input.png");
         let made = Command::new(&magick)
             .args(["-size", "320x100", "xc:white", image.to_str().unwrap()])
@@ -224,7 +233,7 @@ fn seven_zip_and_pdf_hooks_execute_when_their_dependencies_exist() {
             }
         }
     } else {
-        eprintln!("skip PDF hooks: magick or tesseract absent");
+        eprintln!("skip PDF hooks: ImageMagick or tesseract absent");
     }
     let _ = fs::remove_dir_all(dir);
 }
@@ -359,7 +368,12 @@ fn office_epub_latex_and_pdf_operations_are_live_when_installed() {
     }
     if let Some(tess) = tool("tesseract") {
         let image = dir.join("ocr.png");
-        let o = Command::new("magick")
+        let Some(magick) = image_tool() else {
+            eprintln!("skip OCR fixture: ImageMagick absent");
+            let _ = fs::remove_dir_all(dir);
+            return;
+        };
+        let o = Command::new(magick)
             .args([
                 "-size",
                 "400x100",
@@ -373,13 +387,15 @@ fn office_epub_latex_and_pdf_operations_are_live_when_installed() {
                 image.to_str().unwrap(),
             ])
             .output();
-        if let Ok(o) = o {
-            if o.status.success() {
-                let stem = dir.join("ocr");
-                invoke(&tess, tesseract_ocr_pdf(&image, &stem).unwrap());
-                assert!(dir.join("ocr.pdf").is_file());
-            }
-        }
+        let o = o.expect("failed to launch ImageMagick for OCR fixture");
+        assert!(
+            o.status.success(),
+            "ImageMagick OCR fixture failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        let stem = dir.join("ocr");
+        invoke(&tess, tesseract_ocr_pdf(&image, &stem).unwrap());
+        assert!(dir.join("ocr.pdf").is_file());
     } else {
         eprintln!("skip: tesseract absent");
     }
@@ -388,7 +404,7 @@ fn office_epub_latex_and_pdf_operations_are_live_when_installed() {
 
 #[test]
 fn tesseract_fixture_produces_a_real_searchable_pdf_when_available() {
-    let (Some(magick), Some(tesseract)) = (tool("magick"), tool("tesseract")) else {
+    let (Some(magick), Some(tesseract)) = (image_tool(), tool("tesseract")) else {
         eprintln!("skip: ImageMagick or Tesseract absent");
         return;
     };
