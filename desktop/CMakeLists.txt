@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 project(OmniformDesktop LANGUAGES CXX)
 
 include(CTest)
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Quick QuickControls2)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Quick QuickControls2)
 
 qt_standard_project_setup()
 

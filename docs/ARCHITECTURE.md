@@ -2,7 +2,9 @@
 
 Status: validated (P00).
 
-Rust shared core, independent of UI and OS. Qt 6/QML (`desktop/spike`) is the desktop shell, communicating with the `omniform` CLI/core via structured `QProcess` argument arrays (no shell interpolation). Native integration adapters for Linux, Windows, and macOS expose capability discovery; unsupported gestures use explicit fallbacks. Wayland global drag/modifier interception is not assumed.
+Rust shared core, independent of UI and OS. Qt 6/QML (`desktop/app`) is the production desktop shell, communicating with the `omniform` CLI/core via structured `QProcess` argument arrays (no shell interpolation). `desktop/spike` is a compatibility-only CMake boundary that compiles the production app sources and contains no alternate UI. Native integration adapters for Linux, Windows, and macOS expose capability discovery; unsupported gestures use explicit fallbacks. Wayland global drag/modifier interception is not assumed.
+
+The desktop shell owns first-run onboarding, local privacy disclosure, optional-provider guidance, persistent settings/history, plugin review, and workflow migration actions. Settings are stored through `QSettings`; workflow documents are written as schema v2 and legacy documents are migrated through the core command.
 
 Layers: platform adapters -> radial UI / dashboard / CLI -> application services -> processing core -> isolated providers -> local storage.
 

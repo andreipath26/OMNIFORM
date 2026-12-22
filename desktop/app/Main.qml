@@ -35,12 +35,23 @@ ApplicationWindow {
  property real mediaDuration: 120
     property int documentPage: 1
  property int documentPages: 4
+    property string previewSource: ""
     property var metadata: ({Title: "Untitled", Author: "", Description: ""})
     property var workflowNodes: ["Input", "Transform", "Output"]
     property var workflowEdges: ["Input → Transform", "Transform → Output"]
     property string inputPath: ""
     property string workflowPath: "omniform-workflow.json"
     property string pluginManifestPath: ""
+    onClosing: function(close) {
+        if (applicationLifecycle.shouldHideOnClose()) {
+            close.accepted = false
+            applicationLifecycle.hideWindow()
+        } else {
+            close.accepted = false
+            applicationLifecycle.requestQuit()
+        }
+    }
+    property string pluginStatus: ""
     function activate(view) { activeView = view }
     function saveImageState() { imageUndo = imageUndo.concat([JSON.stringify(cropRect)])
  imageRedo = [] }
@@ -63,6 +74,49 @@ ApplicationWindow {
         if (!inputPath.trim()) { notice = "Choose an input path before editing"
  return }
         jobController.runOperation(operation, [inputPath])
+    }
+
+    Component.onCompleted: {
+        if (jobController.firstRun)
+            onboarding.open()
+    }
+
+    Dialog {
+        id: onboarding
+        objectName: "firstRunOnboarding"
+        modal: true
+        title: "Welcome to OMNIFORM"
+        width: Math.min(620, shell.width - 80)
+        standardButtons: Dialog.Ok
+        onAccepted: jobController.completeOnboarding()
+        ColumnLayout {
+            width: parent.width
+            spacing: 12
+            Label { text: "Local-first file tools for everyday work"
+                font.pixelSize: 20; font.bold: true }
+            Label { text: "OMNIFORM processes files locally by default. Optional providers are detected on your machine and are never silently installed or used."
+                wrapMode: Text.WordWrap; Layout.fillWidth: true }
+            Label { text: jobController.privacyExplanation()
+                wrapMode: Text.WordWrap; Layout.fillWidth: true; opacity: .8 }
+            Label { text: "Dependency guidance"
+                font.bold: true }
+            Label { text: jobController.onboardingSummary
+                wrapMode: Text.WordWrap; Layout.fillWidth: true; opacity: .75 }
+            Button { text: "Check optional providers"
+                onClicked: shell.notice = jobController.dependencyGuidance() }
+            Label { text: shell.notice
+                wrapMode: Text.WordWrap; Layout.fillWidth: true; opacity: .8 }
+        }
+    }
+    function loadPreview() {
+        if (!inputPath.trim()) {
+            documentPages = 1
+            previewSource = ""
+            return
+        }
+        documentPages = jobController.previewPageCount(inputPath)
+        documentPage = Math.max(1, Math.min(documentPage, documentPages))
+        previewSource = jobController.previewSource(inputPath, documentPage)
     }
 
     header: ToolBar { RowLayout { anchors.fill: parent
@@ -170,7 +224,7 @@ ApplicationWindow {
  Layout.preferredWidth: 310
  placeholderText: "Input file path"
  text: shell.inputPath
- onEditingFinished: { shell.inputPath = text; shell.documentPage = 1; shell.documentPages = jobController.previewPageCount(text) } }
+ onEditingFinished: { shell.inputPath = text; shell.documentPage = 1; shell.loadPreview() } }
  ComboBox { model: ["Image", "Media", "Metadata"]
  currentIndex: ["Image", "Media", "Metadata"].indexOf(editor.editorMode)
  onActivated: editor.editorMode = currentText } }
@@ -350,7 +404,7 @@ ApplicationWindow {
  TextField { Layout.preferredWidth: 310
  text: shell.inputPath
  placeholderText: "PDF or document path"
- onEditingFinished: { shell.inputPath = text; shell.documentPage = 1; shell.documentPages = jobController.previewPageCount(text) } }
+ onEditingFinished: { shell.inputPath = text; shell.documentPage = 1; shell.loadPreview() } }
  Label { text: "Page %1 of %2".arg(shell.documentPage).arg(shell.documentPages)
  opacity: .7 } }
  RowLayout { Layout.fillWidth: true
@@ -363,7 +417,7 @@ ApplicationWindow {
  width: parent.width
  text: "Page %1".arg(modelData)
  highlighted: shell.documentPage === modelData
- onClicked: shell.documentPage = modelData } }
+ onClicked: { shell.documentPage = modelData; shell.previewSource = jobController.previewSource(shell.inputPath, shell.documentPage) } }
  Frame { Layout.fillWidth: true
  Layout.fillHeight: true
  ColumnLayout { anchors.fill: parent
@@ -376,23 +430,37 @@ ApplicationWindow {
  Layout.fillHeight: true
  color: "white"
  border.color: "#9ca3af"
+ Image { anchors.fill: parent
+ anchors.margins: 8
+ source: shell.previewSource
+ fillMode: Image.PreserveAspectFit
+ asynchronous: true
+ smooth: true
+ visible: source.length > 0 }
  Label { anchors.centerIn: parent
- text: "Page %1\nProvider inspection is shown above".arg(shell.documentPage)
+ visible: !shell.previewSource.length
+ text: shell.inputPath.length ? "Preview unavailable\nInstall the required local renderer for this file type." : "Choose an image, PDF, or document"
  color: "#4b5563"
  horizontalAlignment: Text.AlignHCenter } }
  RowLayout { Button { text: "Previous"
  enabled: shell.documentPage > 1
- onClicked: shell.documentPage-- }
+ onClicked: { shell.documentPage--; shell.previewSource = jobController.previewSource(shell.inputPath, shell.documentPage) } }
  Button { text: "Next"
  enabled: shell.documentPage < shell.documentPages
- onClicked: shell.documentPage++ }
+ onClicked: { shell.documentPage++; shell.previewSource = jobController.previewSource(shell.inputPath, shell.documentPage) } }
  Item { Layout.fillWidth: true }
  Button { text: "Redact"
  enabled: shell.inputPath.length > 0
  onClicked: shell.runEditorOperation("Redact") }
+ Button { text: "OCR"
+ enabled: shell.inputPath.toLowerCase().endsWith(".pdf")
+ onClicked: shell.notice = jobController.runPdfCommand(["ocr", shell.inputPath, shell.inputPath + ".ocr"]) }
+ Button { text: "Validate PDF/A"
+ enabled: shell.inputPath.toLowerCase().endsWith(".pdf")
+ onClicked: shell.notice = jobController.runPdfCommand(["validate-pdfa", shell.inputPath]) }
  Button { text: "Inspect"
  enabled: shell.inputPath.length > 0
- onClicked: shell.notice = jobController.previewFile(shell.inputPath) } } } } } } }
+ onClicked: { shell.notice = jobController.previewFile(shell.inputPath); shell.loadPreview() } } } } } } }
             Page { objectName: "workflowPage"
  padding: 22
  ColumnLayout { anchors.fill: parent
@@ -405,7 +473,7 @@ ApplicationWindow {
  text: shell.workflowPath
  placeholderText: "Workflow JSON path"
  onEditingFinished: shell.workflowPath = text }
- Label { text: "Schema v1"
+ Label { text: "Schema v2"
  color: "#20B981" } }
  RowLayout { Layout.fillWidth: true
  Layout.fillHeight: true
@@ -441,7 +509,12 @@ ApplicationWindow {
  Button { text: "Validate DAG"
  onClicked: shell.notice = jobController.validateWorkflow(shell.workflowNodes) }
  Button { text: "Save version"
- onClicked: shell.notice = jobController.saveWorkflow(shell.workflowPath, shell.workflowNodes) }
+ onClicked: shell.notice = jobController.saveWorkflowGraph(shell.workflowPath, shell.workflowNodes, shell.workflowEdges) }
+ Button { text: "Add branch"
+ enabled: shell.workflowNodes.length > 2
+ onClicked: { var edge = shell.workflowNodes[0] + " → " + shell.workflowNodes[shell.workflowNodes.length - 1]; if (shell.workflowEdges.indexOf(edge) < 0) shell.workflowEdges = shell.workflowEdges.concat([edge]) } }
+ Button { text: "Migrate existing workflow"
+ onClicked: shell.notice = jobController.migrateWorkflow(shell.workflowPath) }
  Item { Layout.fillHeight: true }
  Label { text: shell.notice
  wrapMode: Text.WordWrap
@@ -462,7 +535,13 @@ ApplicationWindow {
  onEditingFinished: shell.pluginManifestPath = text }
  Button { text: "Install with approval"
  enabled: shell.pluginManifestPath.length > 0
- onClicked: shell.notice = jobController.installPlugin(shell.pluginManifestPath) }
+ onClicked: { shell.pluginStatus = jobController.pluginCompatibility(shell.pluginManifestPath) + "\n" + jobController.pluginPermissions(shell.pluginManifestPath)
+ shell.notice = shell.pluginStatus + "\n" + jobController.installPlugin(shell.pluginManifestPath) } }
+ Button { text: "Install / upgrade"
+ enabled: shell.pluginManifestPath.length > 0
+ onClicked: shell.notice = jobController.upgradePlugin(shell.pluginManifestPath) }
+ Button { text: "Discover"
+ onClicked: shell.notice = jobController.discoverPlugins() }
  Button { text: "Refresh"
  onClicked: shell.notice = jobController.pluginsSummary() } }
  RowLayout { Layout.fillWidth: true
@@ -513,6 +592,8 @@ ApplicationWindow {
  CheckBox { objectName: "privacyMode"; text: "Privacy mode (block unapproved network access)"
  checked: jobController.privacyMode
  onToggled: jobController.privacyMode = checked }
+ Button { text: "Explain privacy policy"
+ onClicked: shell.notice = jobController.privacyExplanation() }
  CheckBox { objectName: "trayEnabled"; text: "Show system tray icon"
  checked: jobController.trayEnabled
  onToggled: jobController.trayEnabled = checked }
@@ -531,6 +612,14 @@ ApplicationWindow {
  Label { text: "Detected device pixel ratio: %1".arg(shell.dpiScale) }
  Label { text: "Qt window scaling handles monitor changes."
  opacity: .7 }
+ Label { text: jobController.settingsMigrationStatus()
+ wrapMode: Text.WordWrap
+ Layout.fillWidth: true
+ opacity: .7 }
+ Label { text: shell.notice
+ wrapMode: Text.WordWrap
+ Layout.fillWidth: true
+ opacity: .85 }
  Item { Layout.fillHeight: true }
  Button { text: "Run local capability check"
  onClicked: jobController.refreshProviders() } } } } }

@@ -17,13 +17,14 @@ dependency is absent; it does not mean the capability has been live-verified.
 | P02 | Fonts and 3D/scientific formats | FontForge/fontTools/Assimp adapters | Conversion or inspection matrix | Partial; live matrix pending |
 | P03 | Production desktop structure | `desktop/app` and CMake target | Native Qt build on 3 OSes | Implemented; native-runner evidence pending |
 | P03 | Queue/history/dashboard/settings/workflow/plugin pages | QML pages and controller | Behavioral QML tests | Implemented; native QML-runner evidence pending |
+| P03 | First-run onboarding, privacy/dependency guidance, tray lifecycle | `desktop/app` | QML/controller contracts and native Qt smoke | Implemented; native runner evidence pending |
 | P03 | Real previews, tray, themes, DPI, multi-monitor | Desktop shell | Native UI/CTest evidence | Implemented in code; host/golden evidence pending |
 | P04 | Linux native integrations | `platform/src/linux.rs` | Clean Linux install/uninstall | Implemented; clean-VM evidence pending |
 | P04 | Windows native integrations | `platform/src/windows.rs` | Clean Windows install/uninstall | Implemented; runner evidence pending |
 | P04 | macOS native integrations | `platform/src/macos.rs` | Clean macOS install/uninstall | Implemented; runner evidence pending |
 | P05 | Interactive image/media/PDF editors | `crates/editors`, desktop QML | Real-file editor tests | Implemented; native/real-file evidence pending |
 | P05 | Color management, metadata, redaction, archive editing | providers/editor APIs | Round-trip fixtures | Implemented; provider-dependent round-trip evidence pending |
-| P06 | Visual workflow DAG and schema migration | workflows + desktop | Migration and end-to-end execution tests | Implemented; end-to-end runner evidence pending |
+| P06 | Visual workflow DAG and schema migration | workflows + desktop | Migration and end-to-end execution tests | Implemented; desktop writes v2 and exposes legacy migration; end-to-end runner evidence pending |
 | P06 | Watches, schedules, desktop-worker IPC | workflow service modules | Restart and end-to-end tests | Implemented; target evidence pending |
 | P06 | Plugin lifecycle and sandboxed WASM | plugin store + wasmtime adapter | Real WASM fixture and permission tests | Implemented; `wasmtime` host evidence pending |
 | P07 | Catalog, validator, keyring, consent, artifact verification | `crates/local-ai` | Contract tests | Implemented |
@@ -37,7 +38,7 @@ dependency is absent; it does not mean the capability has been live-verified.
 
 1. Close P01 memory guarantees and recovery evidence.
 2. Close P02 provider wiring and live format matrix.
-3. Move desktop dependencies out of `desktop/spike` and wire real controls.
+3. Keep `desktop/spike` as a compatibility-only target that reuses `desktop/app`; all production controls live in one implementation.
 4. Close P05 editor behavior and round-trip tests.
 5. Close P06 end-to-end workflows/plugins.
 6. Close P07 real-runtime execution tests.

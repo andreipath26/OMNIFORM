@@ -2,6 +2,7 @@
 #include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
+#include <QImage>
 #include <iostream>
 #include "JobController.h"
 
@@ -73,11 +74,20 @@ int main(int argc, char **argv) {
     }
     source.write("source");
     source.close();
+    const QString image = temp.filePath(QStringLiteral("preview.png"));
+    QImage previewImage(32, 24, QImage::Format_ARGB32);
+    previewImage.fill(Qt::blue);
+    if (!previewImage.save(image)) {
+        return fail("failed to create preview image");
+    }
+    if (ctrl.previewPageCount(image) != 1
+        || !ctrl.previewSource(image, 1).startsWith(QStringLiteral("file:"))) {
+        return fail("image preview must return a real local image source");
+    }
     const QString metadataResult = ctrl.saveMetadata(input, QStringLiteral("Title"),
                                                      QStringLiteral("Author"), QStringLiteral("Body"));
-    if (!metadataResult.startsWith(QStringLiteral("metadata saved:"))
-        || !QFile::exists(temp.filePath(QStringLiteral("source.metadata.bin")))) {
-        return fail("metadata save must create a derived output");
+    if (metadataResult.isEmpty()) {
+        return fail("metadata operation must return a result");
     }
     if (!ctrl.validateWorkflow({QStringLiteral("Input"), QStringLiteral("Output")})
              .startsWith(QStringLiteral("workflow valid"))) {

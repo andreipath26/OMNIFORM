@@ -2,6 +2,9 @@
 
 #include <QUrl>
 #include <QFile>
+#include <QDir>
+#include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -9,7 +12,69 @@
 #include <QSet>
 #include <QSettings>
 #include <QRegularExpression>
+#include <QStandardPaths>
 #include <utility>
+
+namespace {
+
+QString localPreviewPath(const QString &urlOrPath) {
+    const QUrl url(urlOrPath);
+    return url.isLocalFile() ? url.toLocalFile() : urlOrPath;
+}
+
+QString extensionFor(const QString &path) {
+    return QFileInfo(path).suffix().toLower();
+}
+
+bool runPreviewTool(const QString &program, const QStringList &arguments, int timeoutMs = 30000) {
+    QProcess process;
+    process.start(program, arguments);
+    return process.waitForStarted(3000) && process.waitForFinished(timeoutMs)
+           && process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
+}
+
+QString pdfForDocument(const QString &input, const QString &cacheDir) {
+    if (extensionFor(input) == QLatin1String("pdf")) {
+        return input;
+    }
+    const QString converter = QStandardPaths::findExecutable(QStringLiteral("libreoffice"));
+    if (converter.isEmpty()) {
+        return {};
+    }
+    if (!runPreviewTool(converter, {QStringLiteral("--headless"), QStringLiteral("--convert-to"),
+                                    QStringLiteral("pdf"), QStringLiteral("--outdir"), cacheDir,
+                                    input}, 120000)) {
+        return {};
+    }
+    const QString expected = QDir(cacheDir).filePath(QFileInfo(input).completeBaseName()
+                                                     + QStringLiteral(".pdf"));
+    if (QFileInfo::exists(expected)) {
+        return expected;
+    }
+    const QStringList candidates = QDir(cacheDir).entryList({QStringLiteral("*.pdf")},
+                                                              QDir::Files, QDir::Time);
+    return candidates.isEmpty() ? QString() : QDir(cacheDir).filePath(candidates.first());
+}
+
+int pdfPages(const QString &pdf) {
+    const QString pdfinfo = QStandardPaths::findExecutable(QStringLiteral("pdfinfo"));
+    if (pdfinfo.isEmpty()) {
+        return 1;
+    }
+    QProcess process;
+    process.start(pdfinfo, {pdf});
+    if (!process.waitForStarted(3000) || !process.waitForFinished(10000)
+        || process.exitCode() != 0) {
+        return 1;
+    }
+    const QString output = QString::fromUtf8(process.readAllStandardOutput());
+    const QRegularExpression pages(QStringLiteral("^Pages:\\s*(\\d+)"),
+                                   QRegularExpression::MultilineOption);
+    const QRegularExpressionMatch match = pages.match(output);
+    return match.hasMatch() ? qMax(1, match.captured(1).toInt()) : 1;
+}
+
+}
 
 JobController::JobController(QString coreExecutable, QObject *parent)
     : QObject(parent), m_coreExecutable(std::move(coreExecutable)) {
@@ -19,6 +84,30 @@ JobController::JobController(QString coreExecutable, QObject *parent)
     m_privacyMode = settings.value(QStringLiteral("privacyMode"), true).toBool();
     m_trayEnabled = settings.value(QStringLiteral("trayEnabled"), true).toBool();
     m_darkTheme = settings.value(QStringLiteral("darkTheme"), false).toBool();
+    m_firstRun = !settings.value(QStringLiteral("onboardingComplete"), false).toBool();
+    m_onboardingSummary = m_firstRun
+        ? QStringLiteral("OMNIFORM is local-first. The first-run guide will check optional providers, explain privacy, and let you choose defaults.")
+        : QStringLiteral("Setup completed. You can rerun the capability check from Settings at any time.");
+}
+
+JobController::~JobController() {
+    shutdown();
+}
+
+void JobController::shutdown() {
+    if (!m_process) {
+        return;
+    }
+    QProcess *process = m_process;
+    m_process = nullptr;
+    if (process->state() != QProcess::NotRunning) {
+        process->terminate();
+        if (!process->waitForFinished(2000)) {
+            process->kill();
+            process->waitForFinished(1000);
+        }
+    }
+    delete process;
 }
 
 void JobController::persistHistory() const {
@@ -458,11 +547,59 @@ QString JobController::previewKind(const QString &urlOrPath) const {
 }
 
 int JobController::previewPageCount(const QString &urlOrPath) const {
-    const QString summary = previewFile(urlOrPath);
-    QRegularExpression pages(QStringLiteral("(?:pages?|page_count)\\s*[:=]\\s*(\\d+)"),
-                             QRegularExpression::CaseInsensitiveOption);
-    const QRegularExpressionMatch match = pages.match(summary);
-    return match.hasMatch() ? qMax(1, match.captured(1).toInt()) : 1;
+    const QString local = localPreviewPath(urlOrPath);
+    if (local.trimmed().isEmpty() || !QFileInfo::exists(local)) {
+        return 1;
+    }
+    const QString ext = extensionFor(local);
+    if (ext == QLatin1String("pdf") || ext == QLatin1String("doc")
+        || ext == QLatin1String("docx") || ext == QLatin1String("odt")
+        || ext == QLatin1String("rtf") || ext == QLatin1String("xls")
+        || ext == QLatin1String("xlsx") || ext == QLatin1String("ods")
+        || ext == QLatin1String("ppt") || ext == QLatin1String("pptx")
+        || ext == QLatin1String("odp")) {
+        const QString pdf = pdfForDocument(local, m_previewDir.path());
+        return pdf.isEmpty() ? 1 : pdfPages(pdf);
+    }
+    return 1;
+}
+
+QString JobController::previewSource(const QString &urlOrPath, int page) const {
+    const QString local = localPreviewPath(urlOrPath);
+    if (local.trimmed().isEmpty() || !QFileInfo::exists(local)) {
+        return {};
+    }
+    const QString ext = extensionFor(local);
+    const QStringList imageExtensions = {QStringLiteral("png"), QStringLiteral("jpg"),
+                                         QStringLiteral("jpeg"), QStringLiteral("bmp"),
+                                         QStringLiteral("gif"), QStringLiteral("webp"),
+                                         QStringLiteral("tif"), QStringLiteral("tiff"),
+                                         QStringLiteral("svg"), QStringLiteral("ico")};
+    if (imageExtensions.contains(ext)) {
+        return QUrl::fromLocalFile(local).toString();
+    }
+
+    const QString pdf = pdfForDocument(local, m_previewDir.path());
+    if (pdf.isEmpty()) {
+        return {};
+    }
+    const int safePage = qBound(1, page, pdfPages(pdf));
+    const QString stem = QFileInfo(local).completeBaseName().replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9_-]")),
+                                                                       QStringLiteral("_"));
+    const QString outputBase = QDir(m_previewDir.path()).filePath(
+        QStringLiteral("%1-page-%2").arg(stem).arg(safePage));
+    const QString png = outputBase + QStringLiteral(".png");
+    if (!QFileInfo::exists(png)) {
+        const QString renderer = QStandardPaths::findExecutable(QStringLiteral("pdftoppm"));
+        if (renderer.isEmpty()
+            || !runPreviewTool(renderer, {QStringLiteral("-f"), QString::number(safePage),
+                                          QStringLiteral("-l"), QString::number(safePage),
+                                          QStringLiteral("-png"), QStringLiteral("-singlefile"),
+                                          pdf, outputBase}, 120000)) {
+            return {};
+        }
+    }
+    return QFileInfo::exists(png) ? QUrl::fromLocalFile(png).toString() : QString();
 }
 
 QString JobController::persistentJobsSummary() const {
@@ -497,6 +634,64 @@ QString JobController::pluginsSummary() const {
         return QString();
     }
     return QString::fromUtf8(probe.readAllStandardOutput()).trimmed();
+}
+
+QString JobController::discoverPlugins() const {
+    const QStringList roots = {
+        QDir::homePath() + QStringLiteral("/.local/share/omniform/plugins/catalog"),
+        QDir::homePath() + QStringLiteral("/.config/omniform/plugins/catalog")
+    };
+    QStringList manifests;
+    for (const QString &root : roots) {
+        const QDir dir(root);
+        for (const QString &file : dir.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name)) {
+            manifests.append(dir.filePath(file));
+        }
+    }
+    return manifests.isEmpty()
+        ? QStringLiteral("No local plugin catalog manifests found. Choose a trusted manifest to install.")
+        : QStringLiteral("Discovered plugin manifests:\n") + manifests.join(QLatin1Char('\n'));
+}
+
+QString JobController::pluginCompatibility(const QString &manifestPath) const {
+    QFile file(manifestPath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return QStringLiteral("compatibility unavailable: cannot read manifest");
+    }
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        return QStringLiteral("compatibility unavailable: invalid JSON");
+    }
+    const QJsonObject object = document.object();
+    const QString api = object.value(QStringLiteral("api_version")).toString();
+    const QString version = object.value(QStringLiteral("version")).toString();
+    return api == QStringLiteral("1")
+        ? QStringLiteral("compatible: API v%1, plugin v%2").arg(api, version)
+        : QStringLiteral("incompatible: API v%1; OMNIFORM requires API v1").arg(api.isEmpty() ? QStringLiteral("missing") : api);
+}
+
+QString JobController::pluginPermissions(const QString &manifestPath) const {
+    QFile file(manifestPath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return QStringLiteral("permissions unavailable: cannot read manifest");
+    }
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+    if (!document.isObject()) {
+        return QStringLiteral("permissions unavailable: invalid manifest");
+    }
+    const QJsonArray permissions = document.object().value(QStringLiteral("permissions")).toArray();
+    QStringList names;
+    for (const QJsonValue &permission : permissions) {
+        names.append(permission.toString());
+    }
+    return names.isEmpty()
+        ? QStringLiteral("permissions: none")
+        : QStringLiteral("permissions requested: %1").arg(names.join(QStringLiteral(", ")));
+}
+
+QString JobController::upgradePlugin(const QString &manifestPath) const {
+    return installPlugin(manifestPath);
 }
 
 QString JobController::schedulesSummary() const {
@@ -544,6 +739,67 @@ QString JobController::validateWorkflow(const QStringList &nodes) const {
 }
 
 QString JobController::saveWorkflow(const QString &path, const QStringList &nodes) const {
+    QStringList edges;
+    for (qsizetype i = 1; i < nodes.size(); ++i)
+        edges.append(nodes.at(i - 1) + QStringLiteral(" → ") + nodes.at(i));
+    return saveWorkflowGraph(path, nodes, edges);
+}
+
+QString JobController::migrateWorkflow(const QString &path) const {
+    if (path.trimmed().isEmpty()) {
+        return QStringLiteral("workflow migration failed: choose a JSON path");
+    }
+    const QFileInfo input(path);
+    const QString output = input.absolutePath() + QLatin1Char('/') + input.completeBaseName() + QStringLiteral(".v2.json");
+    QProcess proc;
+    proc.start(m_coreExecutable, {QStringLiteral("workflow"), QStringLiteral("migrate"), path, output});
+    if (!proc.waitForStarted(2000) || !proc.waitForFinished(10000)) {
+        return QStringLiteral("workflow migration failed to start");
+    }
+    const QString out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+    const QString err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+    return proc.exitCode() == 0 ? out : (err.isEmpty() ? QStringLiteral("workflow migration failed") : err);
+}
+
+QString JobController::dependencyGuidance() const {
+    QProcess probe;
+    probe.start(m_coreExecutable, {QStringLiteral("setup"), QStringLiteral("--check")});
+    if (!probe.waitForStarted(2000) || !probe.waitForFinished(5000)) {
+        return QStringLiteral("Dependency check could not start. The OMNIFORM core executable is unavailable.");
+    }
+    const QString output = QString::fromUtf8(probe.readAllStandardOutput()).trimmed();
+    return output.isEmpty()
+        ? QStringLiteral("No dependency report was returned. Optional providers can be installed from the command line with `omniform setup`.")
+        : output + QStringLiteral("\n\nOptional providers are never required for local core operations. Install only the formats you need.");
+}
+
+QString JobController::privacyExplanation() const {
+    return QStringLiteral("Privacy mode keeps processing on this machine, blocks unapproved network access, and does not upload files.\n\n"
+                          "Files are passed to local providers only when you start an operation. Plugins require explicit permission approval.\n\n"
+                          "Turning privacy mode off changes policy for future operations; it does not transmit existing files automatically.");
+}
+
+QString JobController::settingsMigrationStatus() const {
+    QSettings settings(QStringLiteral("OMNIFORM"), QStringLiteral("Desktop"));
+    const int version = settings.value(QStringLiteral("settingsSchemaVersion"), 2).toInt();
+    return QStringLiteral("Settings schema v%1 is active. Job history, privacy, theme, tray, and workflow preferences are stored locally.").arg(version);
+}
+
+void JobController::completeOnboarding() {
+    QSettings settings(QStringLiteral("OMNIFORM"), QStringLiteral("Desktop"));
+    settings.setValue(QStringLiteral("onboardingComplete"), true);
+    settings.setValue(QStringLiteral("settingsSchemaVersion"), 2);
+    settings.sync();
+    if (m_firstRun) {
+        m_firstRun = false;
+        m_onboardingSummary = QStringLiteral("Setup completed. You can rerun the capability check from Settings at any time.");
+        emit firstRunChanged();
+        emit onboardingSummaryChanged();
+    }
+}
+
+QString JobController::saveWorkflowGraph(const QString &path, const QStringList &nodes,
+                                         const QStringList &edges) const {
     const QString validation = validateWorkflow(nodes);
     if (!validation.startsWith(QStringLiteral("workflow valid"))) {
         return validation;
@@ -551,31 +807,66 @@ QString JobController::saveWorkflow(const QString &path, const QStringList &node
     if (path.trimmed().isEmpty()) {
         return QStringLiteral("workflow save failed: choose a JSON path");
     }
+    QHash<QString, QStringList> dependencies;
+    for (const QString &raw : edges) {
+        const QStringList parts = raw.split(QStringLiteral(" → "));
+        if (parts.size() != 2 || !nodes.contains(parts.at(0)) || !nodes.contains(parts.at(1))) {
+            return QStringLiteral("workflow invalid: edge endpoints must reference nodes");
+        }
+        dependencies[parts.at(1)].append(parts.at(0));
+    }
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
         return QStringLiteral("workflow save failed: %1").arg(file.errorString());
     }
-    QJsonArray jsonNodes;
-    for (const QString &node : nodes) {
-        QJsonObject item;
-        item.insert(QStringLiteral("id"), node);
-        item.insert(QStringLiteral("operation"), node.toLower());
-        jsonNodes.append(item);
-    }
     QJsonObject workflow;
-    workflow.insert(QStringLiteral("schema_version"), 1);
-    workflow.insert(QStringLiteral("nodes"), jsonNodes);
-    QJsonArray edges;
-    for (qsizetype i = 1; i < nodes.size(); ++i) {
-        QJsonObject edge;
-        edge.insert(QStringLiteral("from"), nodes.at(i - 1));
-        edge.insert(QStringLiteral("to"), nodes.at(i));
-        edges.append(edge);
+    QJsonArray steps;
+    for (const QString &node : nodes) {
+        QJsonObject step;
+        step.insert(QStringLiteral("id"), node);
+        step.insert(QStringLiteral("operation"), node.toLower());
+        QJsonArray depends;
+        for (const QString &dependency : dependencies.value(node))
+            depends.append(dependency);
+        step.insert(QStringLiteral("depends_on"), depends);
+        QJsonObject condition;
+        condition.insert(QStringLiteral("type"), QStringLiteral("always"));
+        step.insert(QStringLiteral("condition"), condition);
+        step.insert(QStringLiteral("arguments"), QJsonObject());
+        step.insert(QStringLiteral("max_retries"), 0);
+        steps.append(step);
     }
-    workflow.insert(QStringLiteral("edges"), edges);
+    workflow.insert(QStringLiteral("schema_version"), 2);
+    workflow.insert(QStringLiteral("id"), QStringLiteral("desktop-workflow"));
+    workflow.insert(QStringLiteral("name"), QStringLiteral("OMNIFORM Desktop Workflow"));
+    workflow.insert(QStringLiteral("version"), 1);
+    workflow.insert(QStringLiteral("steps"), steps);
+    workflow.insert(QStringLiteral("description"), QStringLiteral("Created in OMNIFORM Desktop"));
     file.write(QJsonDocument(workflow).toJson(QJsonDocument::Indented));
     return file.commit() ? QStringLiteral("workflow saved: %1").arg(path)
                          : QStringLiteral("workflow save failed: %1").arg(file.errorString());
+}
+
+QString JobController::runArchiveCommand(const QStringList &arguments) const {
+    QProcess proc;
+    proc.start(m_coreExecutable, QStringList{QStringLiteral("archive")} + arguments);
+    if (!proc.waitForStarted(2000) || !proc.waitForFinished(120000)) {
+        return QStringLiteral("archive command failed to start");
+    }
+    const QString out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+    const QString err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+    return proc.exitCode() == 0 ? out : (err.isEmpty() ? QStringLiteral("archive command failed") : err);
+}
+
+QString JobController::runPdfCommand(const QStringList &arguments) const {
+    QProcess proc;
+    proc.start(m_coreExecutable, QStringList{QStringLiteral("pdf")} + arguments);
+    if (!proc.waitForStarted(2000) || !proc.waitForFinished(120000)) {
+        return QStringLiteral("PDF command failed to start");
+    }
+    const QString out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+    const QString err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+    return proc.exitCode() == 0 ? out : (err.isEmpty() ? QStringLiteral("PDF command failed") : err);
 }
 
 QString JobController::installPlugin(const QString &manifestPath) const {
