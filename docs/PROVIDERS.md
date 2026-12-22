@@ -59,11 +59,14 @@ The executable dependency set and live-runner groups are machine-readable in
 sets `OMNIFORM_P02_STRICT=1`; missing declared dependencies therefore fail the
 qualification job instead of being silently skipped. The live suite exercises
 the installed archive, image, media, PDF OCR/cleaning, office/ebook/LaTeX,
-font, and mesh paths.
+font, and mesh paths. The matrix jobs also execute the live suite after each
+dependency group is installed.
 
 RAR creation is intentionally not claimed: the supported Ubuntu runner has no
 redistributable RAR creator. The `unrar` adapter remains available for a user
 installation and validates member names before extraction. `veraPDF` remains a
 host-installed PDF/A validator because it is not an Ubuntu archive package.
-Likewise, CI proves explicit FFmpeg encoder selection and successful encoding;
+AcroForm filling has an adapter contract and dependency probe but still needs a
+redistributable form fixture for live fill evidence. Likewise, CI proves
+explicit FFmpeg encoder selection and successful encoding;
 it does not claim hardware acceleration from a software-only runner.

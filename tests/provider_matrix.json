@@ -2,7 +2,7 @@
   "schema_version": 1,
   "qualification": {
     "required_tools": [
-      "ffmpeg", "qpdf", "convert", "rsvg-convert", "pandoc", "soffice",
+      "tar", "ffmpeg", "qpdf", "convert", "rsvg-convert", "pandoc", "soffice",
       "exiftool", "ocrmypdf", "tesseract", "pdftk", "mutool", "7z",
       "gzip", "bzip2", "xz", "zstd", "fontforge", "python3", "assimp"
     ],
@@ -26,6 +26,7 @@
   },
   "explicitly_unqualified": {
     "rar": "No redistributable RAR creation tool is available on the supported Ubuntu runner; the unrar adapter remains available for user-installed RAR inputs.",
+    "pdf-forms": "The pdftk adapter and invocation contract are implemented, but the strict portable runner does not yet ship a redistributable AcroForm PDF fixture; live form fill remains host-fixture evidence.",
     "pdfa-validation": "veraPDF is not available in the Ubuntu package repositories used by CI; the adapter is exposed but validation must be run on a host that installs veraPDF.",
     "hardware-encoding": "CI proves explicit encoder selection and successful encoding; hardware acceleration requires a host-specific runner and is never inferred from software encoding."
   }

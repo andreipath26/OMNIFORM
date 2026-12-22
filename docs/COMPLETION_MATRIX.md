@@ -11,7 +11,7 @@ dependency is absent; it does not mean the capability has been live-verified.
 | P01 | Interrupted subprocess recovery | `JobStore`, cancellable runner | CI integration test | Implemented; CI evidence pending |
 | P02 | Live image matrix | provider adapters and `tests/live_p02.rs` | Strict runner with ImageMagick and librsvg | Implemented; strict CI qualification wired |
 | P02 | Audio/video merge, loudness, hardware encoding | FFmpeg adapters | Live FFmpeg fixtures and explicit encoder probe | Implemented for software/explicit encoder selection; hardware acceleration remains host-specific and is explicitly not inferred |
-| P02 | PDF OCR, annotations, forms, PDF/A | OCRmyPDF, qpdf, pdftk, veraPDF adapters/CLI | Strict PDF runner; veraPDF host capability | Implemented for installed CI providers; veraPDF is explicitly host-gated because no supported Ubuntu package exists |
+| P02 | PDF OCR, annotations, forms, PDF/A | OCRmyPDF, qpdf, pdftk, veraPDF adapters/CLI | Strict PDF runner; live AcroForm fixture and veraPDF host capability | OCR/cleaning is strict-CI qualified; forms need a redistributable AcroForm fixture and veraPDF is explicitly host-gated |
 | P02 | Office, EPUB, LaTeX | LibreOffice/pandoc adapters | Live conversion fixtures on the supported runner | Implemented; strict CI qualification wired |
 | P02 | GZIP/BZIP2/XZ/Zstd/7Z/RAR | TAR codecs, 7Z/RAR safe extraction | Safe extraction fixtures | Implemented for supported codecs/7Z; RAR creation is explicitly unqualified because no redistributable creator is available |
 | P02 | Fonts and 3D/scientific formats | FontForge/fontTools/Assimp adapters | Conversion or inspection matrix | Implemented; strict CI qualification wired |

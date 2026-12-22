@@ -26,6 +26,7 @@ class ProviderMatrixTests(unittest.TestCase):
             "rsvg-convert": "librsvg2-bin",
             "exiftool": "libimage-exiftool-perl",
             "pdftk": "pdftk-java",
+            "tar": "tar",
         }
         for tool in required:
             self.assertIn(ci_markers.get(tool, tool), ci, f"{tool} is absent from the CI dependency set")
@@ -36,5 +37,5 @@ class ProviderMatrixTests(unittest.TestCase):
     def test_unqualified_capabilities_are_explicitly_recorded(self):
         data = json.loads(MATRIX.read_text())
         notes = data["explicitly_unqualified"]
-        for key in ("rar", "pdfa-validation", "hardware-encoding"):
+        for key in ("rar", "pdfa-validation", "pdf-forms", "hardware-encoding"):
             self.assertTrue(notes[key].strip())
