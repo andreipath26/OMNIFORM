@@ -52,7 +52,7 @@ fn compressed_tar_codecs_round_trip_through_safe_validator() {
     let src = dir.join("payload.txt");
     fs::write(&src, b"safe provider archive").unwrap();
     let raw = dir.join("payload.tar");
-    create_tar(&raw, &[src.clone()]).unwrap();
+    create_tar(&raw, std::slice::from_ref(&src)).unwrap();
     for (codec, ext, args) in [
         ("gzip", "gz", vec!["-c"]),
         ("bzip2", "bz2", vec!["-c"]),
