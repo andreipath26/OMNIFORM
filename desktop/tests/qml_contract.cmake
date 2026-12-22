@@ -23,6 +23,8 @@ foreach(contract IN ITEMS
     "saveMetadata"
     "previewPageCount"
     "previewKind"
+    "previewSource"
+    "loadPreview"
     "playbackTimer"
     "validateWorkflow"
     "saveWorkflow"
@@ -30,6 +32,10 @@ foreach(contract IN ITEMS
     "removePlugin"
     "pluginIdField"
     "rebuildWorkflowEdges"
+    "applicationLifecycle"
+    "shouldHideOnClose"
+    "hideWindow"
+    "requestQuit"
 )
     string(FIND "${qml}" "${contract}" found)
     if(found EQUAL -1)

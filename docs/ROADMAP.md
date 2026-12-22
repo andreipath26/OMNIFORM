@@ -34,3 +34,11 @@ v0.1 engine; v0.2 converter; v0.3 desktop; v0.4 cross-platform; v0.5 editors; v0
 Idle CPU <1%, background RAM <100 MB excluding providers, warm radial menu <100 ms, cold startup <2 s on defined reference hardware. Bounded memory for large files where supported.
 
 All gates initially OPEN. No mockups, dead controls, fabricated verification or unsupported capability claims.
+## Desktop UX closure
+
+The production desktop shell now owns first-run onboarding, privacy disclosure,
+optional dependency guidance, plugin discovery/install/upgrade/removal with API
+and permission review, settings/history persistence, workflow schema migration,
+and the system-tray lifecycle. `desktop/spike` is retained only as a compatibility
+target and reuses `desktop/app` sources, so desktop behavior has one production
+implementation.
