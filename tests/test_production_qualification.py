@@ -10,6 +10,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ProductionQualificationTests(unittest.TestCase):
+    def test_p01_runner_is_explicitly_qualified_in_ci(self):
+        workflow = (ROOT / ".github" / "workflows" / "qualification.yml").read_text(encoding="utf-8")
+        self.assertIn("p01-qualification:", workflow)
+        self.assertIn("p01_job_lifecycle", workflow)
+        self.assertIn("streaming_memory.py", workflow)
+        self.assertIn("workflow_dispatch:", workflow)
+
     def test_non_strict_report_is_machine_readable(self):
         with tempfile.TemporaryDirectory() as temp:
             report = Path(temp) / "qualification.json"
