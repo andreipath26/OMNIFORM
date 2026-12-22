@@ -1,8 +1,27 @@
 name: Foundation qualification
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  p01-qualification:
+    name: P01 core lifecycle and memory qualification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run dedicated job lifecycle and recovery tests
+        run: cargo test --locked -p omniform-core --test p01_job_lifecycle
+      - name: Build release CLI for bounded-memory qualification
+        run: cargo build --locked --release -p omniform
+      - name: Run 1 GiB CSV to TSV RSS regression
+        run: python3 benchmarks/streaming_memory.py --binary target/release/omniform --size-mib 1024 --max-rss-kib 131072
+
   production-qualification:
     name: End-to-end production qualification
     runs-on: ubuntu-latest
