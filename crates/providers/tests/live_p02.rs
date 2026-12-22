@@ -314,6 +314,7 @@ fn video_merge_adapter_executes_against_two_real_media_fixtures() {
     let mut inputs = Vec::new();
     for (index, frequency) in [(1, 440), (2, 660)] {
         let output = dir.join(format!("clip-{index}.mp4"));
+        let audio_filter = format!("sine=frequency={frequency}:duration=0.2");
         let result = Command::new(&ffmpeg)
             .args([
                 "-nostdin",
@@ -325,7 +326,7 @@ fn video_merge_adapter_executes_against_two_real_media_fixtures() {
                 "-f",
                 "lavfi",
                 "-i",
-                &format!("sine=frequency={frequency}:duration=0.2"),
+                audio_filter.as_str(),
                 "-t",
                 "0.2",
                 "-shortest",
