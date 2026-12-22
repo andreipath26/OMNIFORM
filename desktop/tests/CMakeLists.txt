@@ -44,6 +44,20 @@ set_tests_properties(omniform-desktop-lifecycle-contract PROPERTIES
     TIMEOUT 20 LABELS "desktop;lifecycle;tray;contract"
 )
 
+add_executable(omniform-desktop-process-safety-test
+    process_safety_test.cpp
+    ../app/JobController.cpp
+    ../app/JobController.h
+)
+target_link_libraries(omniform-desktop-process-safety-test PRIVATE Qt6::Core Qt6::Gui)
+target_include_directories(omniform-desktop-process-safety-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../app)
+add_test(NAME omniform-desktop-process-safety
+    COMMAND $<TARGET_FILE:omniform-desktop-process-safety-test>
+)
+set_tests_properties(omniform-desktop-process-safety PROPERTIES
+    TIMEOUT 10 LABELS "desktop;controller;process-safety"
+)
+
 add_test(NAME omniform-desktop-qml-contract
     COMMAND ${CMAKE_COMMAND} -DMAIN_QML=${CMAKE_CURRENT_SOURCE_DIR}/../app/Main.qml
         -P ${CMAKE_CURRENT_SOURCE_DIR}/qml_contract.cmake

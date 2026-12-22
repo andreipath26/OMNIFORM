@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
+import QtQuick.Accessibility
 
 ApplicationWindow {
     id: shell
@@ -42,6 +43,7 @@ ApplicationWindow {
     property string inputPath: ""
     property string workflowPath: "omniform-workflow.json"
     property string pluginManifestPath: ""
+    property bool radialMenuOpen: false
     onClosing: function(close) {
         if (applicationLifecycle.shouldHideOnClose()) {
             close.accepted = false
@@ -52,14 +54,46 @@ ApplicationWindow {
         }
     }
     property string pluginStatus: ""
+
+    // Files can be dropped anywhere on the shell.  Keep the path in the same
+    // state used by the editor and preview pages so drag-and-drop does not
+    // create a separate, untracked input path.
+    DropArea {
+        objectName: "fileDropArea"
+        anchors.fill: parent
+        z: 1000
+        onEntered: function(drag) {
+            if (drag.hasUrls)
+                drag.accepted = true
+        }
+        onDropped: function(drop) {
+            if (!drop.hasUrls || drop.urls.length === 0)
+                return
+            var dropped = drop.urls[0].toLocalFile()
+            if (!dropped.length)
+                return
+            shell.inputPath = dropped
+            shell.documentPage = 1
+            shell.loadPreview()
+            shell.activate("Editor")
+            drop.acceptProposedAction()
+        }
+    }
+
     function activate(view) { activeView = view }
-    function saveImageState() { imageUndo = imageUndo.concat([JSON.stringify(cropRect)])
+    function imageState() { return {cropRect: cropRect, redactionRects: redactionRects} }
+    function restoreImageState(serialized) {
+        var state = JSON.parse(serialized)
+        cropRect = state.cropRect
+        redactionRects = state.redactionRects || []
+    }
+    function saveImageState() { imageUndo = imageUndo.concat([JSON.stringify(imageState())])
  imageRedo = [] }
-    function undoImage() { if (imageUndo.length) { imageRedo = imageRedo.concat([JSON.stringify(cropRect)])
- cropRect = JSON.parse(imageUndo[imageUndo.length - 1])
+    function undoImage() { if (imageUndo.length) { imageRedo = imageRedo.concat([JSON.stringify(imageState())])
+ restoreImageState(imageUndo[imageUndo.length - 1])
  imageUndo = imageUndo.slice(0, -1) } }
-    function redoImage() { if (imageRedo.length) { imageUndo = imageUndo.concat([JSON.stringify(cropRect)])
- cropRect = JSON.parse(imageRedo[imageRedo.length - 1])
+    function redoImage() { if (imageRedo.length) { imageUndo = imageUndo.concat([JSON.stringify(imageState())])
+ restoreImageState(imageRedo[imageRedo.length - 1])
  imageRedo = imageRedo.slice(0, -1) } }
     function setMetadata(key, value) { var next = Object.assign({}, metadata)
  next[key] = value
@@ -108,6 +142,97 @@ ApplicationWindow {
                 wrapMode: Text.WordWrap; Layout.fillWidth: true; opacity: .8 }
         }
     }
+
+    Shortcut {
+        sequence: "Ctrl+Space"
+        onActivated: {
+            radialMenu.open()
+            radialMenu.forceActiveFocus()
+        }
+    }
+
+    Popup {
+        id: radialMenu
+        objectName: "contextualRadialMenu"
+        x: (shell.width - width) / 2
+        y: (shell.height - height) / 2
+        width: 430
+        height: 430
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        onOpened: shell.radialMenuOpen = true
+        onClosed: shell.radialMenuOpen = false
+        background: Rectangle {
+            radius: width / 2
+            color: shell.darkTheme ? "#172033" : "#ffffff"
+            border.color: shell.darkTheme ? "#55d6be" : "#2563eb"
+            border.width: 2
+            opacity: 0.98
+        }
+        contentItem: Item {
+            id: radialContent
+            focus: true
+            Keys.onPressed: function(event) {
+                if (event.key === Qt.Key_Escape) {
+                    radialMenu.close()
+                    event.accepted = true
+                }
+            }
+            Rectangle {
+                anchors.centerIn: parent
+                width: 116
+                height: 116
+                radius: 58
+                color: shell.darkTheme ? "#243447" : "#e5e7eb"
+                border.color: shell.darkTheme ? "#55d6be" : "#2563eb"
+                Text {
+                    anchors.centerIn: parent
+                    text: "OMNI"
+                    font.bold: true
+                    color: shell.darkTheme ? "#f8fafc" : "#111827"
+                }
+            }
+            Repeater {
+                model: [
+                    {label: "Editor", view: "Editor"},
+                    {label: "Preview", view: "Preview"},
+                    {label: "Workflows", view: "Workflows"},
+                    {label: "Plugins", view: "Plugins"},
+                    {label: "History", view: "History"},
+                    {label: "Settings", view: "Settings"}
+                ]
+                delegate: Button {
+                    required property var modelData
+                    objectName: "radialAction" + modelData.view
+                    Accessible.name: modelData.label + " view"
+                    text: modelData.label
+                    width: 112
+                    height: 42
+                    x: radialContent.width / 2 - width / 2 + Math.cos((index - 1) * Math.PI / 3) * 145
+                    y: radialContent.height / 2 - height / 2 + Math.sin((index - 1) * Math.PI / 3) * 145
+                    onClicked: {
+                        shell.activate(modelData.view)
+                        radialMenu.close()
+                    }
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: pluginApprovalDialog
+        objectName: "pluginApprovalDialog"
+        modal: true
+        title: "Approve plugin permissions"
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onAccepted: shell.notice = jobController.installPlugin(shell.pluginManifestPath)
+        ColumnLayout {
+            width: parent.width
+            Label { text: shell.pluginStatus; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+            Label { text: "Installation will use only the permissions shown above."; wrapMode: Text.WordWrap; Layout.fillWidth: true; opacity: .8 }
+        }
+    }
     function loadPreview() {
         if (!inputPath.trim()) {
             documentPages = 1
@@ -132,6 +257,8 @@ ApplicationWindow {
  opacity: .6 }
  Button { text: shell.darkTheme ? "Light" : "Dark"
  onClicked: jobController.darkTheme = !jobController.darkTheme }
+ Button { objectName: "radialMenuButton"; text: "Radial menu"
+ onClicked: { radialMenu.open(); radialMenu.forceActiveFocus() } }
  Button { text: "Refresh"
  onClicked: jobController.refreshProviders() }
     } }
@@ -203,7 +330,7 @@ ApplicationWindow {
  RowLayout { Button { text: "Image editor"
  onClicked: shell.activate("Editor") }
  Button { text: "Media timeline"
- onClicked: shell.activate("Editor") }
+ onClicked: { shell.activate("Editor"); editor.editorMode = "Media" } }
  Button { text: "Document preview"
  onClicked: shell.activate("Preview") } }
  Item { Layout.fillHeight: true }
@@ -282,7 +409,9 @@ ApplicationWindow {
  Button { text: "Add redaction"
  enabled: shell.inputPath.length > 0
  onClicked: { shell.saveImageState()
- shell.cropRect = ({x: 20, y: 20, width: 25, height: 18})
+ var redaction = ({x: 20, y: 20, width: 25, height: 18})
+ shell.redactionRects = shell.redactionRects.concat([redaction])
+ shell.cropRect = redaction
  shell.runEditorOperation("ImageRedact") } }
  Button { text: "Apply crop"
  enabled: shell.inputPath.length > 0
@@ -346,11 +475,15 @@ ApplicationWindow {
   shell.mediaPosition = Math.min(shell.mediaDuration, shell.mediaPosition + 0.1)
   if (shell.mediaPosition >= shell.mediaDuration) stop()
  } }
- Slider { objectName: "timelineScrubber"
+ Slider { id: timelineScrubber
+ objectName: "timelineScrubber"
  Layout.fillWidth: true
  from: 0
  to: shell.mediaDuration
+ Binding { target: timelineScrubber
+ property: "value"
  value: shell.mediaPosition
+ when: !timelineScrubber.pressed }
  onMoved: shell.mediaPosition = value }
  RowLayout { Label { text: "%1 / %2 seconds".arg(shell.mediaPosition.toFixed(1)).arg(shell.mediaDuration) }
  Item { Layout.fillWidth: true }
@@ -534,10 +667,10 @@ ApplicationWindow {
  text: shell.pluginManifestPath
  placeholderText: "Plugin manifest JSON path"
  onEditingFinished: shell.pluginManifestPath = text }
- Button { text: "Install with approval"
+ Button { text: "Review and approve"
  enabled: shell.pluginManifestPath.length > 0
  onClicked: { shell.pluginStatus = jobController.pluginCompatibility(shell.pluginManifestPath) + "\n" + jobController.pluginPermissions(shell.pluginManifestPath)
- shell.notice = shell.pluginStatus + "\n" + jobController.installPlugin(shell.pluginManifestPath) } }
+ pluginApprovalDialog.open() } }
  Button { text: "Install / upgrade"
  enabled: shell.pluginManifestPath.length > 0
  onClicked: shell.notice = jobController.upgradePlugin(shell.pluginManifestPath) }

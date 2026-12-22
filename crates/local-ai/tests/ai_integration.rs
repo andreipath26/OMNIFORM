@@ -242,6 +242,7 @@ fn remote_provider_store_never_persists_secrets_and_enforces_consent() {
 fn runtime_probes_report_honest_availability_without_mock_inference() {
     let all = probe_all_runtimes();
     assert_eq!(all.len(), 3);
+    assert!(all.iter().any(|status| status.runtime_id == "whisper.cpp"));
     // If onnxruntime is not installed in the test environment, ensure_runtime_available
     // returns RuntimeUnavailable rather than faking success.
     if !all[0].available {

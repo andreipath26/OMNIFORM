@@ -142,6 +142,11 @@ impl PluginManifest {
                 "id contains unsupported characters".into(),
             ));
         }
+        if matches!(self.id.as_str(), "." | "..") {
+            return Err(WorkflowError::InvalidManifest(
+                "id must not be a path navigation component".into(),
+            ));
+        }
         Ok(())
     }
     pub fn requires(&self, permission: &Permission) -> bool {

@@ -3,6 +3,26 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  production-qualification:
+    name: End-to-end production qualification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Qt qualification dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake qt6-base-dev qt6-declarative-dev
+      - name: Run strict end-to-end qualification
+        run: python scripts/production_qualification.py --strict --report qualification-report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: production-qualification-report
+          path: qualification-report.json
+          if-no-files-found: error
+
   audit:
     runs-on: ubuntu-latest
     steps:
@@ -34,10 +54,12 @@ jobs:
         shell: powershell
         run: choco install wixtoolset nsis -y --no-progress
       - run: cargo build --locked -p omniform
+      - name: Run Rust editor, provider and core qualification tests
+        run: cargo test --locked --workspace --all-targets
       - run: cmake -S desktop -B build
       - run: cmake --build build --config Release
-      - name: Run desktop contract tests
-        run: ctest --test-dir build -C Release --output-on-failure -R "omniform-desktop-(controller-contract|qml-contract)"
+      - name: Run desktop behavioral, lifecycle and QML tests
+        run: ctest --test-dir build -C Release --output-on-failure -R "omniform-desktop-(production-qml-smoke|controller-contract|lifecycle-contract|process-safety|qml-contract)"
       - name: Build Windows GUI installers
         if: runner.os == 'Windows'
         shell: powershell

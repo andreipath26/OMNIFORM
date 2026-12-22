@@ -106,11 +106,7 @@ impl PluginStore {
         Ok(out)
     }
     pub fn remove(&self, id: &str) -> Result<bool, WorkflowError> {
-        if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') {
-            return Err(WorkflowError::InvalidManifest(
-                "plugin id must be a single safe path component".into(),
-            ));
-        }
+        validate_plugin_id(id)?;
         let p = self.root.join(id);
         if !p.exists() {
             return Ok(false);
@@ -120,6 +116,7 @@ impl PluginStore {
     }
 
     pub fn installed(&self, id: &str) -> Result<Option<PluginManifest>, WorkflowError> {
+        validate_plugin_id(id)?;
         let path = self.root.join(id).join("manifest.json");
         if !path.is_file() {
             return Ok(None);
@@ -128,6 +125,15 @@ impl PluginStore {
             &fs::read_to_string(path).map_err(|e| WorkflowError::InvalidManifest(e.to_string()))?,
         )?))
     }
+}
+
+fn validate_plugin_id(id: &str) -> Result<(), WorkflowError> {
+    if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') {
+        return Err(WorkflowError::InvalidManifest(
+            "plugin id must be a single safe path component".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -266,7 +272,17 @@ impl WasmRuntime {
     ) -> Result<String, WorkflowError> {
         manifest.validate()?;
         manifest.authorize(Permission::ExecuteProcesses, "WASM plugin execution")?;
-        let module = store.root.join(&manifest.id).join(&manifest.entrypoint);
+        let relative = Path::new(&manifest.entrypoint);
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(WorkflowError::InvalidManifest(
+                "entrypoint must stay inside the plugin package".into(),
+            ));
+        }
+        let module = store.root.join(&manifest.id).join(relative);
         self.execute(&module, args, timeout)
     }
 }

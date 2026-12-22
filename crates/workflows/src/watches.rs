@@ -141,6 +141,19 @@ impl WatchStore {
     }
     /// Returns newly changed regular files and records their size/mtime fingerprint.
     pub fn poll(&self, entry: &WatchEntry) -> Result<Vec<PathBuf>, WorkflowError> {
+        // A caller can hold an entry loaded before a daemon restart or before
+        // another client disabled the watch. Consult persisted state so that a
+        // stale enabled clone cannot continue submitting files.
+        let Some(stored) = self
+            .load_all()?
+            .into_iter()
+            .find(|stored| stored.id == entry.id)
+        else {
+            return Ok(Vec::new());
+        };
+        if !stored.enabled {
+            return Ok(Vec::new());
+        }
         entry.validate()?;
         let mut old = read_snapshot(&self.snapshot(&entry.id))?;
         let mut current = BTreeMap::new();

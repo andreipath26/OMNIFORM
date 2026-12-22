@@ -33,7 +33,10 @@ v0.1 engine; v0.2 converter; v0.3 desktop; v0.4 cross-platform; v0.5 editors; v0
 ## Targets (not measured)
 Idle CPU <1%, background RAM <100 MB excluding providers, warm radial menu <100 ms, cold startup <2 s on defined reference hardware. Bounded memory for large files where supported.
 
-All gates initially OPEN. No mockups, dead controls, fabricated verification or unsupported capability claims.
+Gate state is maintained in `docs/GATES.md`; G00 is currently closed
+pre-production and the remaining gates are open or evidence-pending. No
+mockups, dead controls, fabricated verification or unsupported capability
+claims are acceptable.
 ## Desktop UX closure
 
 The production desktop shell now owns first-run onboarding, privacy disclosure,

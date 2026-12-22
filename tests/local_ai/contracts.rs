@@ -1,5 +1,6 @@
 use omniform_local_ai::*;
 use std::fs;
+use std::sync::atomic::AtomicBool;
 
 fn manifest(path: std::path::PathBuf) -> ModelManifest {
     ModelManifest {
@@ -43,6 +44,22 @@ fn local_artifact_checker_reports_present_and_missing_without_downloads() {
         .unwrap();
     assert!(!missing.available);
     assert!(missing.detail.contains("downloads are disabled"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn local_artifact_checker_does_not_advertise_empty_models_as_available() {
+    let root = std::env::temp_dir().join(format!("omniform-local-ai-empty-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let empty = root.join("empty.onnx");
+    fs::write(&empty, []).unwrap();
+
+    let availability = LocalArtifactChecker
+        .check(&manifest(empty), OfflinePolicy::RequireLocalArtifact)
+        .unwrap();
+
+    assert!(!availability.available);
+    assert!(availability.detail.contains("empty file"));
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -104,6 +121,127 @@ fn adapters_fail_gracefully_and_do_not_fake_results() {
         result,
         Err(LocalAiError::Unavailable {
             task: Task::Transcription,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn task_runner_stays_offline_and_reports_missing_artifacts() {
+    let runner = LocalAiTaskRunner;
+    let request = TranscriptionRequest {
+        input: "audio.wav".into(),
+        language: None,
+        resources: ResourceRequest {
+            memory_bytes: 1,
+            cpu_threads: 1,
+            input_bytes: 1,
+            output_bytes: 1,
+            duration_seconds: 1,
+        },
+    };
+    let error = runner
+        .transcribe(&manifest("missing-model.onnx".into()), &request, &NeverCancelled)
+        .unwrap_err();
+    assert!(matches!(error, LocalAiError::Unavailable { task: Task::Transcription, .. }));
+}
+
+#[test]
+fn task_runner_rejects_resource_overcommit_before_runtime_start() {
+    let runner = LocalAiTaskRunner;
+    let mut model = manifest("model.onnx".into());
+    model.resources = ResourceLimits {
+        max_memory_bytes: 4,
+        ..ResourceLimits::conservative()
+    };
+    let request = TranscriptionRequest {
+        input: "audio.wav".into(),
+        language: None,
+        resources: ResourceRequest {
+            memory_bytes: 5,
+            cpu_threads: 1,
+            input_bytes: 1,
+            output_bytes: 1,
+            duration_seconds: 1,
+        },
+    };
+    assert!(matches!(
+        runner.transcribe(&model, &request, &NeverCancelled),
+        Err(LocalAiError::ResourceLimitExceeded { resource: "memory_bytes", .. })
+    ));
+}
+
+#[test]
+fn task_runner_observes_cancellation_before_model_or_runtime_access() {
+    let cancelled = AtomicBool::new(true);
+    let request = TranscriptionRequest {
+        input: "missing-audio.wav".into(),
+        language: None,
+        resources: ResourceRequest {
+            memory_bytes: 1,
+            cpu_threads: 1,
+            input_bytes: 1,
+            output_bytes: 1,
+            duration_seconds: 1,
+        },
+    };
+    assert_eq!(
+        LocalAiTaskRunner.transcribe(
+            &manifest("missing-model.onnx".into()),
+            &request,
+            &cancelled,
+        ),
+        Err(LocalAiError::Cancelled)
+    );
+}
+
+#[test]
+fn public_whisper_adapter_reuses_fail_closed_task_contract() {
+    let adapter = WhisperCppTranscriber::new(manifest("missing-whisper-model.bin".into()))
+        .expect("transcription-capable manifest should construct");
+    let request = TranscriptionRequest {
+        input: "missing-audio.wav".into(),
+        language: Some("en".into()),
+        resources: ResourceRequest {
+            memory_bytes: 1,
+            cpu_threads: 1,
+            input_bytes: 1,
+            output_bytes: 1,
+            duration_seconds: 1,
+        },
+    };
+    assert!(matches!(
+        adapter.transcribe(&request),
+        Err(LocalAiError::Unavailable {
+            task: Task::Transcription,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn llama_planner_fails_closed_before_runtime_access() {
+    let mut model = manifest("missing-planner-model.gguf".into());
+    model.capabilities[0] = ModelCapability {
+        task: Task::ActionPlanning,
+        input_mime: "text/plain",
+        output_kind: "application/json",
+    };
+    let planner = LlamaCppPlanner::new(model).expect("planning-capable manifest should construct");
+    assert!(matches!(
+        planner.plan(
+            "convert this file",
+            ResourceRequest {
+                memory_bytes: 1,
+                cpu_threads: 1,
+                input_bytes: 1,
+                output_bytes: 1,
+                duration_seconds: 1,
+            },
+            None,
+        ),
+        Err(LocalAiError::Unavailable {
+            task: Task::ActionPlanning,
             ..
         })
     ));

@@ -7,6 +7,7 @@
 
 use omniform_providers::*;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 fn args(invocation: Invocation) -> Vec<String> {
     invocation.args
@@ -256,4 +257,121 @@ fn all_adapters_reject_nul_and_same_input_output_paths() {
     assert!(ffmpeg_probe(Path::new("bad\0path")).is_err());
     assert!(seven_zip_extract("archive.7z", "").is_err());
     assert!(compressed_tar_codec("rar", "archive.rar", false).is_err());
+}
+
+#[test]
+fn provider_descriptors_have_complete_matrix_metadata() {
+    // A provider is not matrix-complete if it can execute commands but reports
+    // no stable identity or capability metadata to discovery/doctor callers.
+    let providers = [
+        (
+            ffmpeg("ffmpeg", ()),
+            "ffmpeg",
+            "ffmpeg",
+            &["transcode", "probe", "extract-audio"] as &[&str],
+        ),
+        (
+            libreoffice("soffice", ()),
+            "libreoffice",
+            "soffice",
+            &["document-convert", "document-export-pdf"],
+        ),
+        (
+            qpdf("qpdf", ()),
+            "qpdf",
+            "qpdf",
+            &["pdf-linearize", "pdf-merge", "pdf-inspect"],
+        ),
+        (
+            imagemagick("magick", ()),
+            "imagemagick",
+            "magick",
+            &["image-convert", "image-compress", "image-color-profile"],
+        ),
+        (pandoc("pandoc", ()), "pandoc", "pandoc", &["markup-convert"]),
+        (
+            exiftool("exiftool", ()),
+            "exiftool",
+            "exiftool",
+            &["metadata-inspect", "metadata-strip", "metadata-write"],
+        ),
+        (
+            ocrmypdf_provider("ocrmypdf", ()),
+            "ocrmypdf",
+            "ocrmypdf",
+            &["pdf-ocr"],
+        ),
+        (pdftk_provider("pdftk", ()), "pdftk", "pdftk", &["pdf-forms"]),
+        (
+            verapdf_provider("verapdf", ()),
+            "verapdf",
+            "verapdf",
+            &["pdfa-validate"],
+        ),
+        (mutool_provider("mutool", ()), "mutool", "mutool", &["pdf-clean"]),
+        (
+            fontforge_provider("fontforge", ()),
+            "fontforge",
+            "fontforge",
+            &["font-convert"],
+        ),
+        (
+            assimp_provider("assimp", ()),
+            "assimp",
+            "assimp",
+            &["mesh-inspect", "mesh-convert"],
+        ),
+    ];
+
+    for (provider, id, executable, capability_ids) in providers {
+        let descriptor = provider.descriptor();
+        assert_eq!(descriptor.id, id);
+        assert_eq!(descriptor.executable, executable);
+        assert!(!descriptor.display_name.trim().is_empty());
+        assert_eq!(
+            descriptor
+                .capabilities
+                .iter()
+                .map(|capability| capability.id)
+                .collect::<Vec<_>>(),
+            capability_ids,
+            "{id} capability metadata drifted"
+        );
+        assert!(descriptor
+            .capabilities
+            .iter()
+            .all(|capability| !capability.description.trim().is_empty()));
+    }
+}
+
+#[derive(Clone)]
+struct ImageMagickProbeRunner {
+    statuses: Arc<Mutex<Vec<i32>>>,
+}
+
+impl CommandRunner for ImageMagickProbeRunner {
+    fn run(&self, spec: &CommandSpec) -> Result<ProcessOutput, ProviderError> {
+        assert_eq!(spec.args, vec![std::ffi::OsString::from("--version")]);
+        let status = self.statuses.lock().unwrap().remove(0);
+        Ok(ProcessOutput {
+            status: Some(status),
+            stdout: if status == 0 {
+                "ImageMagick 6.9\n".into()
+            } else {
+                String::new()
+            },
+            stderr: String::new(),
+        })
+    }
+}
+
+#[test]
+fn imagemagick_resolver_falls_back_to_convert_for_image_magick6() {
+    let runner = ImageMagickProbeRunner {
+        statuses: Arc::new(Mutex::new(vec![127, 0])),
+    };
+    let provider = imagemagick_with_fallback(runner);
+
+    assert_eq!(provider.executable(), Path::new("convert"));
+    assert!(provider.discover().available);
 }

@@ -4,7 +4,7 @@
 //! runtime is available only after an executable responds to a capability
 //! probe; missing or unusable capabilities fail closed.
 
-use crate::{LocalAiError, ModelFormat};
+use crate::{CancellationToken, LocalAiError, ModelFormat, NeverCancelled};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -103,8 +103,12 @@ pub fn probe_runtime(format: ModelFormat) -> RuntimeStatus {
 pub fn probe_all_runtimes() -> Vec<RuntimeStatus> {
     vec![
         probe_runtime(ModelFormat::Onnx),
-        probe_runtime(ModelFormat::Other),
         probe_runtime(ModelFormat::Gguf),
+        // SafeTensors is the catalog format used for the bundled whisper.cpp
+        // model descriptors. Keep the aggregate probe aligned with the actual
+        // runtime adapters instead of returning an always-unavailable
+        // "unsupported" placeholder.
+        probe_runtime(ModelFormat::SafeTensors),
     ]
 }
 
@@ -239,6 +243,15 @@ fn execute(
     args: &[String],
     timeout: Duration,
 ) -> Result<Output, LocalAiError> {
+    execute_cancellable(binary, args, timeout, &NeverCancelled)
+}
+
+fn execute_cancellable(
+    binary: &RuntimeBinary,
+    args: &[String],
+    timeout: Duration,
+    cancellation: &dyn CancellationToken,
+) -> Result<Output, LocalAiError> {
     let mut child = Command::new(&binary.path)
         .args(args)
         .stdin(Stdio::null())
@@ -258,11 +271,17 @@ fn execute(
     let stderr_thread = std::thread::spawn(|| read_limited(stderr));
     let started = Instant::now();
     let mut timed_out = false;
+    let mut cancelled = false;
     while child
         .try_wait()
         .map_err(|error| LocalAiError::Io(error.to_string()))?
         .is_none()
     {
+        if cancellation.is_cancelled() {
+            let _ = child.kill();
+            cancelled = true;
+            break;
+        }
         if started.elapsed() >= timeout {
             let _ = child.kill();
             timed_out = true;
@@ -281,6 +300,9 @@ fn execute(
         .join()
         .map_err(|_| LocalAiError::Io("stderr reader panicked".into()))?
         .map_err(|error| LocalAiError::Io(error.to_string()))?;
+    if cancelled {
+        return Err(LocalAiError::Cancelled);
+    }
     if timed_out {
         return Err(LocalAiError::Io("local inference timed out".into()));
     }
@@ -338,8 +360,27 @@ pub fn run_onnxruntime(model_path: &Path) -> Result<String, LocalAiError> {
 
 /// Executes whisper.cpp transcription and returns its stdout transcript.
 pub fn run_whisper_cpp(model_path: &Path, audio_input: &Path) -> Result<String, LocalAiError> {
+    run_whisper_cpp_cancellable(
+        model_path,
+        audio_input,
+        &NeverCancelled,
+        DEFAULT_TIMEOUT,
+    )
+}
+
+/// Executes whisper.cpp while observing the owning task's cancellation token.
+/// The child is killed and reaped before returning `Cancelled`.
+pub fn run_whisper_cpp_cancellable(
+    model_path: &Path,
+    audio_input: &Path,
+    cancellation: &dyn CancellationToken,
+    timeout: Duration,
+) -> Result<String, LocalAiError> {
     require_file(model_path, "whisper model")?;
     require_file(audio_input, "audio input")?;
+    if cancellation.is_cancelled() {
+        return Err(LocalAiError::Cancelled);
+    }
     let binary = locate_runtime(&whisper_candidates())
         .map_err(|detail| LocalAiError::RuntimeUnavailable(format!("whisper.cpp: {detail}")))?;
     let args = vec![
@@ -349,7 +390,7 @@ pub fn run_whisper_cpp(model_path: &Path, audio_input: &Path) -> Result<String, 
         audio_input.to_string_lossy().into_owned(),
         "--no-prints".into(),
     ];
-    let output = execute(&binary, &args, DEFAULT_TIMEOUT)?;
+    let output = execute_cancellable(&binary, &args, timeout, cancellation)?;
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
@@ -481,6 +522,46 @@ mod tests {
         assert!(
             matches!(result, Err(LocalAiError::Io(message)) if message.contains("output exceeded"))
         );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellable_subprocess_is_killed_and_reaped() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let path = std::env::temp_dir().join(format!(
+            "omniform-runtime-cancel-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::write(&path, "#!/bin/sh\nexec sleep 5\n").unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let binary = RuntimeBinary {
+            name: "test-runtime".into(),
+            path: path.clone(),
+            detail: "test".into(),
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker = std::thread::spawn(move || {
+            execute_cancellable(
+                &binary,
+                &[],
+                Duration::from_secs(10),
+                &worker_cancelled,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        cancelled.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            worker.join().unwrap(),
+            Err(LocalAiError::Cancelled)
+        ));
         let _ = std::fs::remove_file(path);
     }
 }

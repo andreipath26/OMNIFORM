@@ -18,6 +18,7 @@ pub use adapters::{
     ffmpeg_transcode, ffmpeg_trim, fontforge_convert, fontforge_provider, fonttools_woff2_compress,
     fonttools_woff2_decompress, imagemagick, imagemagick_apply_profile, imagemagick_compress,
     imagemagick_convert, imagemagick_convert_colorspace, imagemagick_crop, imagemagick_flip,
+    imagemagick_with_fallback,
     imagemagick_redact_flattened, imagemagick_resize, imagemagick_rotate,
     imagemagick_strip_profile, imagemagick_watermark, libreoffice, libreoffice_convert,
     libreoffice_document_to_pdf, mutool_clean_pdf, mutool_provider, ocrmypdf, ocrmypdf_provider,

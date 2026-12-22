@@ -1324,6 +1324,18 @@ pub fn imagemagick<R>(executable: impl Into<PathBuf>, runner: R) -> ImageMagickP
     )
 }
 
+/// Resolve ImageMagick across the two supported command-line layouts.
+/// ImageMagick 7 normally installs `magick`, while many ImageMagick 6
+/// installations expose the same operations as the standalone `convert`.
+pub fn imagemagick_with_fallback<R: CommandRunner + Clone>(runner: R) -> ImageMagickProvider<R> {
+    let primary = imagemagick("magick", runner.clone());
+    if primary.discover().available {
+        primary
+    } else {
+        imagemagick("convert", runner)
+    }
+}
+
 pub fn pandoc<R>(executable: impl Into<PathBuf>, runner: R) -> PandocProvider<R> {
     ExternalProvider::new(
         ProviderDescriptor {

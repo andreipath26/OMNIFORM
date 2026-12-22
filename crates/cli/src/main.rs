@@ -16,8 +16,8 @@ use omniform_editors::{
     PermanentRedactionRequest, RedactionRect, RedactionTarget,
 };
 use omniform_local_ai::{
-    LocalArtifactChecker, ModelAvailability, ModelCapability, ModelFormat, ModelManifest,
-    OfflinePolicy, ResourceLimits, Task,
+    ActionPlanner, LlamaCppPlanner, LocalArtifactChecker, ModelAvailability, ModelCapability,
+    ModelFormat, ModelManifest, OfflinePolicy, ResourceLimits, ResourceRequest, Task,
 };
 use omniform_providers::{
     assimp_convert, assimp_inspect, exiftool, exiftool_inspect, exiftool_set_metadata,
@@ -25,8 +25,9 @@ use omniform_providers::{
     ffmpeg_hardware_encode, ffmpeg_loudness_measure, ffmpeg_merge, ffmpeg_normalize,
     ffmpeg_normalize_with_measurement, ffmpeg_probe, ffmpeg_rotate, ffmpeg_subtitles,
     ffmpeg_transcode, ffmpeg_trim, fontforge_convert, fonttools_woff2_compress,
-    fonttools_woff2_decompress, imagemagick, imagemagick_apply_profile, imagemagick_compress,
+    fonttools_woff2_decompress, imagemagick_apply_profile, imagemagick_compress,
     imagemagick_convert, imagemagick_convert_colorspace, imagemagick_crop, imagemagick_flip,
+    imagemagick_with_fallback,
     imagemagick_redact_flattened, imagemagick_resize, imagemagick_rotate,
     imagemagick_strip_profile, imagemagick_watermark, libreoffice, libreoffice_document_to_pdf,
     mutool_clean_pdf, mutool_provider, ocrmypdf, pandoc, pandoc_convert, pdftk_fill_form, qpdf,
@@ -525,14 +526,11 @@ fn execute_convert(
     if input == output {
         return Err("output path must differ from input path".into());
     }
-    if output.exists() {
-        if !force {
-            return Err(format!(
-                "output already exists (pass --force to overwrite): {}",
-                output.display()
-            ));
-        }
-        fs::remove_file(output).map_err(|e| e.to_string())?;
+    if output.exists() && !force {
+        return Err(format!(
+            "output already exists (pass --force to overwrite): {}",
+            output.display()
+        ));
     }
 
     let info = inspect_file(input).map_err(|e| e.to_string())?;
@@ -562,6 +560,8 @@ fn execute_convert(
     let mut current_input = input.to_path_buf();
     let mut hop_providers = Vec::with_capacity(path.len());
     let mut worst_loss = path[0].loss;
+    let staged_output = staged_output_path(output)?;
+    temps.push(staged_output.clone());
 
     let mut exec_result: Result<(), String> = Ok(());
     for (idx, edge) in path.iter().enumerate() {
@@ -571,7 +571,7 @@ fn execute_convert(
         hop_providers.push(edge.provider);
         let is_last = idx + 1 == path.len();
         let step_output = if is_last {
-            output.to_path_buf()
+            staged_output.clone()
         } else {
             let tmp = env::temp_dir().join(format!(
                 "omniform-hop-{}-{idx}.{}",
@@ -589,13 +589,30 @@ fn execute_convert(
         current_input = step_output;
     }
 
-    for tmp in temps {
-        let _ = fs::remove_file(tmp);
-    }
-
     if let Err(err) = exec_result {
+        for tmp in &temps {
+            let _ = fs::remove_file(tmp);
+        }
         job.fail(&err);
         return Err(err);
+    }
+    if !staged_output.is_file() {
+        let err = format!("conversion completed without producing {}", staged_output.display());
+        for tmp in &temps {
+            let _ = fs::remove_file(tmp);
+        }
+        job.fail(&err);
+        return Err(err);
+    }
+    if let Err(err) = omniform_core::publish_staged(&staged_output, output).map_err(|e| e.to_string()) {
+        for tmp in &temps {
+            let _ = fs::remove_file(tmp);
+        }
+        job.fail(&err);
+        return Err(err);
+    }
+    for tmp in &temps {
+        let _ = fs::remove_file(tmp);
     }
     job.succeed();
     Ok(format!(
@@ -605,6 +622,28 @@ fn execute_convert(
         hop_providers.join(" -> "),
         worst_loss
     ))
+}
+
+fn staged_output_path(output: &Path) -> Result<PathBuf, String> {
+    let parent = output.parent().unwrap_or_else(|| Path::new("."));
+    let name = output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "output path has no file name".to_owned())?;
+    let extension = output
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .ok_or_else(|| "output path must have an extension".to_owned())?;
+    for attempt in 0..100 {
+        let candidate = parent.join(format!(
+            ".{name}.omniform-stage-{}-{attempt}.{extension}",
+            std::process::id()
+        ));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!("could not reserve a staging path beside {}", output.display()))
 }
 
 fn execute_single_hop(
@@ -672,19 +711,14 @@ fn execute_single_hop(
         }
         _ if edge.provider == "qpdf" => {
             let provider = qpdf("qpdf", SystemCommandRunner);
-            let inv = qpdf_check(input).map_err(|e| e.to_string())?;
+            let inv = qpdf_compress(input, output).map_err(|e| e.to_string())?;
             provider
                 .execute(&inv)
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         }
         _ if edge.provider == "imagemagick" => {
-            let primary = imagemagick("magick", SystemCommandRunner);
-            let provider = if primary.discover().available {
-                primary
-            } else {
-                imagemagick("convert", SystemCommandRunner)
-            };
+            let provider = imagemagick_with_fallback(SystemCommandRunner);
             let inv = imagemagick_convert(input, output).map_err(|e| e.to_string())?;
             provider
                 .execute(&inv)
@@ -1143,12 +1177,7 @@ fn copy_cmd(args: Vec<String>) -> ExitCode {
 }
 
 fn resolve_imagemagick() -> omniform_providers::ImageMagickProvider<SystemCommandRunner> {
-    let primary = imagemagick("magick", SystemCommandRunner);
-    if primary.discover().available {
-        primary
-    } else {
-        imagemagick("convert", SystemCommandRunner)
-    }
+    imagemagick_with_fallback(SystemCommandRunner)
 }
 
 fn edit_cmd(args: Vec<String>) -> ExitCode {
@@ -2721,6 +2750,78 @@ fn ai_cmd(args: Vec<String>) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        ["plan", "run", rest @ ..] => {
+            let mut model = None;
+            let mut prompt = None;
+            let mut approved_root = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i] {
+                    "--model" if i + 1 < rest.len() => {
+                        model = Some(PathBuf::from(rest[i + 1]));
+                        i += 2;
+                    }
+                    "--prompt" if i + 1 < rest.len() => {
+                        prompt = Some(rest[i + 1].to_string());
+                        i += 2;
+                    }
+                    "--root" if i + 1 < rest.len() => {
+                        approved_root = Some(PathBuf::from(rest[i + 1]));
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("unknown option: {other}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let (Some(model), Some(prompt)) = (model, prompt) else {
+                eprintln!("usage: omniform ai plan run --model <GGUF> --prompt <TEXT> [--root <DIR>]");
+                return ExitCode::from(2);
+            };
+            let manifest = ModelManifest {
+                id: "cli-llama-planner".into(),
+                display_name: "CLI llama.cpp planner".into(),
+                version: "1".into(),
+                format: ModelFormat::Gguf,
+                artifact: model,
+                sha256: None,
+                capabilities: vec![ModelCapability {
+                    task: Task::ActionPlanning,
+                    input_mime: "text/plain",
+                    output_kind: "application/json",
+                }],
+                resources: ResourceLimits::conservative(),
+                offline_only: true,
+            };
+            let planner = match LlamaCppPlanner::new(manifest) {
+                Ok(planner) => planner,
+                Err(error) => {
+                    eprintln!("local planner rejected: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+            match planner.plan(
+                &prompt,
+                ResourceRequest {
+                    memory_bytes: 256 * 1024 * 1024,
+                    cpu_threads: 2,
+                    input_bytes: 1,
+                    output_bytes: 64 * 1024,
+                    duration_seconds: 300,
+                },
+                approved_root.as_deref(),
+            ) {
+                Ok(plan) => {
+                    println!("{}", plan.explain());
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("local planner failed: {error}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         ["providers"] => {
             let store = match ProviderStore::new(ai_config_dir()) {
                 Ok(s) => s,
@@ -3657,6 +3758,30 @@ mod tests {
     }
 
     #[test]
+    fn cli_convert_force_preserves_existing_output_when_conversion_fails() {
+        let dir = env::temp_dir().join(format!("omniform-cli-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("broken.json");
+        let output = dir.join("result.json");
+        fs::write(&input, "not valid JSON").unwrap();
+        fs::write(&output, b"keep this result").unwrap();
+
+        let error = execute_convert(&input, &output, true, false).unwrap_err();
+
+        assert!(!error.is_empty());
+        assert_eq!(fs::read(&output).unwrap(), b"keep this result");
+        assert!(fs::read_dir(&dir).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("omniform-stage")
+        }));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn cli_workflow_executes_inspect_and_convert_dag() {
         let dir = env::temp_dir().join(format!("omniform-cli-wf-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -3881,6 +4006,10 @@ mod tests {
                 .as_bytes(),
             );
             fs::write(&pdf1, &pdf_bytes).unwrap();
+
+            let converted = dir.join("converted.pdf");
+            execute_convert(&pdf1, &converted, false, false).unwrap();
+            assert_eq!(inspect_file(&converted).unwrap().mime, "application/pdf");
 
             let qp = qpdf("qpdf", runner);
             qp.execute(&qpdf_check(&pdf1).unwrap()).unwrap();

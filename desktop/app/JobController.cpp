@@ -26,6 +26,11 @@ QString extensionFor(const QString &path) {
     return QFileInfo(path).suffix().toLower();
 }
 
+QString imageMagickExecutable() {
+    const QString magick = QStandardPaths::findExecutable(QStringLiteral("magick"));
+    return magick.isEmpty() ? QStandardPaths::findExecutable(QStringLiteral("convert")) : magick;
+}
+
 bool runPreviewTool(const QString &program, const QStringList &arguments, int timeoutMs = 30000) {
     QProcess process;
     process.start(program, arguments);
@@ -232,11 +237,16 @@ void JobController::runConvert(const QString &url, const QString &targetExt) {
         args << QStringLiteral("--auto-rename");
     }
 
-    m_process = new QProcess(this);
-    connect(m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
-            this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
-                const QString stdoutText = QString::fromUtf8(m_process->readAllStandardOutput()).trimmed();
-                const QString stderrText = QString::fromUtf8(m_process->readAllStandardError()).trimmed();
+    QProcess *process = new QProcess(this);
+    m_process = process;
+    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this, process](int exitCode, QProcess::ExitStatus exitStatus) {
+                if (m_process != process) {
+                    process->deleteLater();
+                    return;
+                }
+                const QString stdoutText = QString::fromUtf8(process->readAllStandardOutput()).trimmed();
+                const QString stderrText = QString::fromUtf8(process->readAllStandardError()).trimmed();
                 if (exitStatus == QProcess::NormalExit && exitCode == 0) {
                     setProgress(100);
                     setState(QStringLiteral("succeeded"));
@@ -250,22 +260,23 @@ void JobController::runConvert(const QString &url, const QString &targetExt) {
                                  ? QStringLiteral("Core process exited with code %1").arg(exitCode)
                                  : stderrText);
                 }
-                m_process->deleteLater();
                 m_process = nullptr;
+                process->deleteLater();
             });
 
-    connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
-        if (!m_process) {
+    connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError) {
+        if (m_process != process) {
+            process->deleteLater();
             return;
         }
         setProgress(0);
         setState(QStringLiteral("failed"));
-        setError(m_process->errorString());
-        m_process->deleteLater();
+        setError(process->errorString());
         m_process = nullptr;
+        process->deleteLater();
     });
 
-    m_process->start(m_coreExecutable, args);
+    process->start(m_coreExecutable, args);
 }
 
 void JobController::runOperation(const QString &operation, const QStringList &urls) {
@@ -380,11 +391,16 @@ void JobController::runOperation(const QString &operation, const QStringList &ur
     setError(QString());
     setProviderStatus(operationProvider(operation));
 
-    m_process = new QProcess(this);
-    connect(m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
-            this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
-                const QString stdoutText = QString::fromUtf8(m_process->readAllStandardOutput()).trimmed();
-                const QString stderrText = QString::fromUtf8(m_process->readAllStandardError()).trimmed();
+    QProcess *process = new QProcess(this);
+    m_process = process;
+    connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+            this, [this, process](int exitCode, QProcess::ExitStatus exitStatus) {
+                if (m_process != process) {
+                    process->deleteLater();
+                    return;
+                }
+                const QString stdoutText = QString::fromUtf8(process->readAllStandardOutput()).trimmed();
+                const QString stderrText = QString::fromUtf8(process->readAllStandardError()).trimmed();
                 if (exitStatus == QProcess::NormalExit && exitCode == 0) {
                     setProgress(100);
                     setState(QStringLiteral("succeeded"));
@@ -398,25 +414,34 @@ void JobController::runOperation(const QString &operation, const QStringList &ur
                                  ? QStringLiteral("Core process exited with code %1").arg(exitCode)
                                  : stderrText);
                 }
-                m_process->deleteLater();
                 m_process = nullptr;
+                process->deleteLater();
             });
 
-    connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
-        if (!m_process) {
+    connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError) {
+        if (m_process != process) {
+            process->deleteLater();
             return;
         }
         setProgress(0);
         setState(QStringLiteral("failed"));
-        setError(m_process->errorString());
-        m_process->deleteLater();
+        setError(process->errorString());
         m_process = nullptr;
+        process->deleteLater();
     });
 
     const QString executable = operation == QLatin1String("ImageRedact")
-                                   ? QStringLiteral("magick")
+                                   ? imageMagickExecutable()
                                    : m_coreExecutable;
-    m_process->start(executable, args);
+    if (executable.isEmpty()) {
+        setState(QStringLiteral("unavailable"));
+        setProgress(0);
+        setError(QStringLiteral("ImageMagick is unavailable; install magick or convert."));
+        process->deleteLater();
+        m_process = nullptr;
+        return;
+    }
+    process->start(executable, args);
 }
 
 void JobController::setState(const QString &state) {
