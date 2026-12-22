@@ -20,6 +20,7 @@ class ReleaseQualificationTests(unittest.TestCase):
         for suffix in ("*.deb", "*.rpm", "*.AppImage", "*.flatpak", "*.pkg.tar.*", "*.msi", "*.dmg", "*.pkg"):
             self.assertIn(suffix, workflow)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "checksum shell contract requires GNU Bash on Linux")
     def test_manifest_and_checksum_contract(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)

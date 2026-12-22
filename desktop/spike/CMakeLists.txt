@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 project(OmniformDesktop LANGUAGES CXX)
 include(CTest)
-find_package(Qt6 REQUIRED COMPONENTS Quick QuickControls2)
+find_package(Qt6 REQUIRED COMPONENTS Quick QuickControls2 Widgets)
 if(APPLE)
     foreach(_tgt WrapOpenGL::WrapOpenGL Qt6::Gui Qt6::Quick Qt6::OpenGL)
         if(TARGET ${_tgt})
@@ -19,9 +19,13 @@ if(APPLE)
     endforeach()
 endif()
 qt_standard_project_setup()
-qt_add_executable(omniform-spike main.cpp JobController.cpp JobController.h)
-qt_add_resources(omniform-spike "qml" PREFIX "/" FILES Main.qml)
-target_link_libraries(omniform-spike PRIVATE Qt6::Quick Qt6::QuickControls2)
+# Compatibility target only. Production sources and QML live in desktop/app;
+# this target exists solely for older automation that still invokes the spike.
+qt_add_executable(omniform-spike ../app/main.cpp ../app/JobController.cpp ../app/JobController.h
+    ../app/DesktopLifecycle.cpp ../app/DesktopLifecycle.h)
+qt_add_resources(omniform-spike "qml" PREFIX "/omniform" FILES ../app/Main.qml)
+target_include_directories(omniform-spike PRIVATE ../app)
+target_link_libraries(omniform-spike PRIVATE Qt6::Quick Qt6::QuickControls2 Qt6::Widgets)
 
 add_executable(omniform-desktop-smoke-core smoke_core.cpp)
 
@@ -48,8 +52,9 @@ if(BUILD_TESTING)
     set_tests_properties(omniform-desktop-qprocess-arguments-smoke PROPERTIES
         LABELS "desktop;qprocess;smoke"
     )
-    add_executable(omniform-desktop-controller-test controller_test.cpp JobController.cpp JobController.h)
-    target_link_libraries(omniform-desktop-controller-test PRIVATE Qt6::Core)
+    add_executable(omniform-desktop-controller-test controller_test.cpp ../app/JobController.cpp ../app/JobController.h)
+    target_include_directories(omniform-desktop-controller-test PRIVATE ../app)
+    target_link_libraries(omniform-desktop-controller-test PRIVATE Qt6::Core Qt6::Gui)
     add_test(
         NAME omniform-desktop-controller-test
         COMMAND $<TARGET_FILE:omniform-desktop-controller-test>
