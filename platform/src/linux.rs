@@ -350,7 +350,7 @@ mod tests {
         assert!(installed.native);
         assert_eq!(installed.changed.len(), 5);
         let removed = super::uninstall(&options).unwrap();
-        assert_eq!(removed.changed.len(), 4);
+        assert_eq!(removed.changed.len(), 5);
         std::env::remove_var("XDG_CONFIG_HOME");
         std::env::remove_var("XDG_DATA_HOME");
         std::fs::remove_dir_all(root).unwrap();

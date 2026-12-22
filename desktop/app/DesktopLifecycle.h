@@ -1,10 +1,10 @@
 #pragma once
 
 #include <QObject>
+#include <QWindow>
 
 class JobController;
 class QSystemTrayIcon;
-class QWindow;
 
 class DesktopLifecycle final : public QObject {
     Q_OBJECT

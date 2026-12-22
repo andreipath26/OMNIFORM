@@ -418,6 +418,7 @@ ApplicationWindow {
  text: "Page %1".arg(modelData)
  highlighted: shell.documentPage === modelData
  onClicked: { shell.documentPage = modelData; shell.previewSource = jobController.previewSource(shell.inputPath, shell.documentPage) } }
+ }
  Frame { Layout.fillWidth: true
  Layout.fillHeight: true
  ColumnLayout { anchors.fill: parent
