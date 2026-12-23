@@ -375,3 +375,4 @@ fn imagemagick_resolver_falls_back_to_convert_for_image_magick6() {
     assert_eq!(provider.executable(), Path::new("convert"));
     assert!(provider.discover().available);
 }
+

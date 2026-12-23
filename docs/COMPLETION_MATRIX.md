@@ -1,13 +1,13 @@
-# P01âP09 completion matrix
+# P01–P09 completion matrix
 
 This matrix is the authoritative work queue. A row is complete only when its
 implementation, automated test, target-host evidence, and documentation are
-all present. âCapability-gatedâ means the product fails closed when a
+all present. “Capability-gated” means the product fails closed when a
 dependency is absent; it does not mean the capability has been live-verified.
 
 | Phase | Requirement | Implementation | Evidence required | Status |
 |---|---|---|---|---|
-| P01 | Streaming/bounded-memory built-in CSV/JSON/image transforms | `crates/core/src/data.rs`, `crates/cli/src/main.rs`, `benchmarks/streaming_memory.py` | Multi-GB memory regression tests | Partial; 1 GiB CSVâTSV RSS regression is wired into CI. Multi-GB coverage for all advertised CSV/JSON/image built-ins remains pending |
+| P01 | Streaming/bounded-memory built-in CSV/JSON/image transforms | `crates/core/src/data.rs`, `crates/cli/src/main.rs`, `benchmarks/streaming_memory.py` | Multi-GB memory regression tests | Partial; 1 GiB CSV→TSV RSS regression is wired into CI. Multi-GB coverage for all advertised CSV/JSON/image built-ins remains pending |
 | P01 | Interrupted subprocess recovery | `JobStore`, cancellable runner | CI integration test | Implemented; CI evidence pending |
 | P02 | Live image matrix | provider adapters and `tests/live_p02.rs` | Strict runner with ImageMagick and librsvg | Implemented; strict CI qualification wired |
 | P02 | Audio/video merge, loudness, hardware encoding | FFmpeg adapters | Live FFmpeg fixtures and explicit encoder probe | Implemented for software/explicit encoder selection; hardware acceleration remains host-specific and is explicitly not inferred |
@@ -46,3 +46,4 @@ dependency is absent; it does not mean the capability has been live-verified.
 8. Close P08 fuzz/benchmark thresholds.
 9. Close P09 signed package/release evidence.
 10. Re-run every gate and update this matrix only from generated evidence.
+

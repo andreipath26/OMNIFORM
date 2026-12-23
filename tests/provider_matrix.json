@@ -31,3 +31,4 @@
     "hardware-encoding": "CI proves explicit encoder selection and successful encoding; hardware acceleration requires a host-specific runner and is never inferred from software encoding."
   }
 }
+

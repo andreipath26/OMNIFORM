@@ -529,3 +529,4 @@ fn strict_runner_has_every_declared_provider_dependency() {
         assert!(fonttools.status.success(), "FontTools WOFF2 module is unavailable: {}", String::from_utf8_lossy(&fonttools.stderr));
     }
 }
+

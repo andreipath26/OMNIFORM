@@ -107,3 +107,4 @@ jobs:
         env:
           OMNIFORM_NATIVE_INTEGRATION_TESTS: "1"
         run: cargo test --locked -p omniform-platform native_host_install_round_trip -- --ignored --nocapture
+

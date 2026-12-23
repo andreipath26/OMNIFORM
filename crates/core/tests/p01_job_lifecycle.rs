@@ -122,3 +122,4 @@ fn atomic_output_publishes_only_on_commit_and_preserves_existing_output_on_failu
 
     remove_test_dir(&dir);
 }
+

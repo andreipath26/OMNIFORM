@@ -39,3 +39,4 @@ class ProviderMatrixTests(unittest.TestCase):
         notes = data["explicitly_unqualified"]
         for key in ("rar", "pdfa-validation", "pdf-forms", "hardware-encoding"):
             self.assertTrue(notes[key].strip())
+

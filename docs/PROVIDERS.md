@@ -4,7 +4,7 @@ All external providers are invoked as isolated child processes via structured ar
 
 | Provider | Binary (`PATH`) | Version Probe Flag | Adapter/CLI Operations | License Boundary |
 |---|---|---|---|---|
-| `builtin-data` | Built-in | N/A | JSON, YAML, TOML, XML, CSV, TSV, JSONL, MD, HTML, TXT, `dedupe`, `filter-csv`, SHA-256; bounded streaming is currently implemented only for CSV â TSV and CSV â JSONL (plus SHA-256) | `Apache-2.0` |
+| `builtin-data` | Built-in | N/A | JSON, YAML, TOML, XML, CSV, TSV, JSONL, MD, HTML, TXT, `dedupe`, `filter-csv`, SHA-256; bounded streaming is currently implemented only for CSV → TSV and CSV → JSONL (plus SHA-256) | `Apache-2.0` |
 | `builtin-image` | Built-in | N/A | 24-bit `bmp <-> ppm` | `Apache-2.0` |
 | `builtin-archive` | Built-in | N/A | POSIX ustar `.tar` (`create`, `list`, `extract`, `add`, `remove`) & stored `.zip` (`create`, `list`, `extract`) plus safe-validator handoff for gzip/bzip2/xz/zstd streams | `Apache-2.0` |
 | `ffmpeg` | `ffmpeg` / `ffprobe` | `-version` | Transcode, concat merge, audio extraction, frame extraction, probe, trim, crop, rotate, subtitles, measured loudness normalization, explicit hardware encoder selection | `LGPL-2.1+` / `GPL-2.0+` (external) |
@@ -70,3 +70,4 @@ AcroForm filling has an adapter contract and dependency probe but still needs a
 redistributable form fixture for live fill evidence. Likewise, CI proves
 explicit FFmpeg encoder selection and successful encoding;
 it does not claim hardware acceleration from a software-only runner.
+

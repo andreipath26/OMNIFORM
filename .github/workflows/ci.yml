@@ -132,3 +132,4 @@ jobs:
           name: reference-telemetry
           path: benchmarks/latest.json
           if-no-files-found: error
+
