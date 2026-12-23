@@ -27,13 +27,12 @@ use omniform_providers::{
     ffmpeg_transcode, ffmpeg_trim, fontforge_convert, fonttools_woff2_compress,
     fonttools_woff2_decompress, imagemagick_apply_profile, imagemagick_compress,
     imagemagick_convert, imagemagick_convert_colorspace, imagemagick_crop, imagemagick_flip,
-    imagemagick_with_fallback,
     imagemagick_redact_flattened, imagemagick_resize, imagemagick_rotate,
-    imagemagick_strip_profile, imagemagick_watermark, libreoffice, libreoffice_document_to_pdf,
-    mutool_clean_pdf, mutool_provider, ocrmypdf, pandoc, pandoc_convert, pdftk_fill_form, qpdf,
-    qpdf_check, qpdf_compress, qpdf_decrypt, qpdf_encrypt, qpdf_extract_pages,
-    qpdf_form_annotation_inspect, qpdf_json_inspect, qpdf_merge, qpdf_reorder, qpdf_rotate,
-    qpdf_split, seven_zip_create, seven_zip_extract, tesseract_ocr_pdf, unrar_extract,
+    imagemagick_strip_profile, imagemagick_watermark, imagemagick_with_fallback, libreoffice,
+    libreoffice_document_to_pdf, mutool_clean_pdf, mutool_provider, ocrmypdf, pandoc,
+    pandoc_convert, pdftk_fill_form, qpdf, qpdf_check, qpdf_compress, qpdf_decrypt, qpdf_encrypt,
+    qpdf_extract_pages, qpdf_form_annotation_inspect, qpdf_json_inspect, qpdf_merge, qpdf_reorder,
+    qpdf_rotate, qpdf_split, seven_zip_create, seven_zip_extract, tesseract_ocr_pdf, unrar_extract,
     verapdf_validate, CommandRunner, CommandSpec, Provider, SystemCommandRunner,
 };
 use omniform_workflows::plugins::{PluginStore, WasmRuntime};
@@ -597,14 +596,19 @@ fn execute_convert(
         return Err(err);
     }
     if !staged_output.is_file() {
-        let err = format!("conversion completed without producing {}", staged_output.display());
+        let err = format!(
+            "conversion completed without producing {}",
+            staged_output.display()
+        );
         for tmp in &temps {
             let _ = fs::remove_file(tmp);
         }
         job.fail(&err);
         return Err(err);
     }
-    if let Err(err) = omniform_core::publish_staged(&staged_output, output).map_err(|e| e.to_string()) {
+    if let Err(err) =
+        omniform_core::publish_staged(&staged_output, output).map_err(|e| e.to_string())
+    {
         for tmp in &temps {
             let _ = fs::remove_file(tmp);
         }
@@ -643,7 +647,10 @@ fn staged_output_path(output: &Path) -> Result<PathBuf, String> {
             return Ok(candidate);
         }
     }
-    Err(format!("could not reserve a staging path beside {}", output.display()))
+    Err(format!(
+        "could not reserve a staging path beside {}",
+        output.display()
+    ))
 }
 
 fn execute_single_hop(
@@ -2776,7 +2783,9 @@ fn ai_cmd(args: Vec<String>) -> ExitCode {
                 }
             }
             let (Some(model), Some(prompt)) = (model, prompt) else {
-                eprintln!("usage: omniform ai plan run --model <GGUF> --prompt <TEXT> [--root <DIR>]");
+                eprintln!(
+                    "usage: omniform ai plan run --model <GGUF> --prompt <TEXT> [--root <DIR>]"
+                );
                 return ExitCode::from(2);
             };
             let manifest = ModelManifest {
@@ -3763,7 +3772,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let input = dir.join("broken.json");
-        let output = dir.join("result.json");
+        let output = dir.join("result.unsupported");
         fs::write(&input, "not valid JSON").unwrap();
         fs::write(&output, b"keep this result").unwrap();
 

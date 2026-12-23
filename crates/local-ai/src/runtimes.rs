@@ -360,12 +360,7 @@ pub fn run_onnxruntime(model_path: &Path) -> Result<String, LocalAiError> {
 
 /// Executes whisper.cpp transcription and returns its stdout transcript.
 pub fn run_whisper_cpp(model_path: &Path, audio_input: &Path) -> Result<String, LocalAiError> {
-    run_whisper_cpp_cancellable(
-        model_path,
-        audio_input,
-        &NeverCancelled,
-        DEFAULT_TIMEOUT,
-    )
+    run_whisper_cpp_cancellable(model_path, audio_input, &NeverCancelled, DEFAULT_TIMEOUT)
 }
 
 /// Executes whisper.cpp while observing the owning task's cancellation token.
@@ -549,12 +544,7 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
         let worker = std::thread::spawn(move || {
-            execute_cancellable(
-                &binary,
-                &[],
-                Duration::from_secs(10),
-                &worker_cancelled,
-            )
+            execute_cancellable(&binary, &[], Duration::from_secs(10), &worker_cancelled)
         });
         std::thread::sleep(Duration::from_millis(50));
         cancelled.store(true, Ordering::Relaxed);

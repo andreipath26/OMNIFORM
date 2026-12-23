@@ -51,3 +51,23 @@ edges; the presence of an adapter does not imply arbitrary conversion between
 every format listed in `docs/FORMATS.md`. Invocation contracts are covered by
 `crates/providers/tests/adapter_contracts.rs` and installed-provider execution
 is covered by `live_p02.rs` where the binary is available.
+
+## P02 qualification boundary
+
+The executable dependency set and live-runner groups are machine-readable in
+`tests/provider_matrix.json`. The `live-providers` CI job installs that set and
+sets `OMNIFORM_P02_STRICT=1`; missing declared dependencies therefore fail the
+qualification job instead of being silently skipped. The live suite exercises
+the installed archive, image, media, PDF OCR/cleaning, office/ebook/LaTeX,
+font, and mesh paths. The matrix jobs also execute the live suite after each
+dependency group is installed.
+
+RAR creation is intentionally not claimed: the supported Ubuntu runner has no
+redistributable RAR creator. The `unrar` adapter remains available for a user
+installation and validates member names before extraction. `veraPDF` remains a
+host-installed PDF/A validator because it is not an Ubuntu archive package.
+AcroForm filling has an adapter contract and dependency probe but still needs a
+redistributable form fixture for live fill evidence. Likewise, CI proves
+explicit FFmpeg encoder selection and successful encoding;
+it does not claim hardware acceleration from a software-only runner.
+

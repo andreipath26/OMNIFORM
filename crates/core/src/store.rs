@@ -92,7 +92,11 @@ fn atomic_replace(path: PathBuf, data: &[u8]) -> Result<(), CoreError> {
         .ok_or_else(|| CoreError::InvalidInput("job path has no file name".into()))?;
     let mut temporary = None;
     for attempt in 0..100 {
-        let candidate = parent.join(format!(".{file_name}.omniform-{}.{}.tmp", std::process::id(), attempt));
+        let candidate = parent.join(format!(
+            ".{file_name}.omniform-{}.{}.tmp",
+            std::process::id(),
+            attempt
+        ));
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)

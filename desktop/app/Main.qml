@@ -771,3 +771,5 @@ ApplicationWindow {
  opacity: .65
  font.pixelSize: 11 } } }
 }
+}
+

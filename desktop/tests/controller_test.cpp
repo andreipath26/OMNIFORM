@@ -3,6 +3,7 @@
 #include <QFile>
 #include <QTemporaryDir>
 #include <QImage>
+#include <QSettings>
 #include <iostream>
 #include "JobController.h"
 
@@ -17,6 +18,9 @@ int main(int argc, char **argv) {
         return fail("expected core executable path");
     }
 
+    QSettings settings(QStringLiteral("OMNIFORM"), QStringLiteral("Desktop"));
+    settings.clear();
+    settings.sync();
     JobController ctrl(QString::fromLocal8Bit(argv[1]));
     if (!ctrl.operationSupported(QStringLiteral("Convert"))) {
         return fail("Convert must be supported");
@@ -107,3 +111,4 @@ int main(int argc, char **argv) {
     ctrl.cancelJob();
     return 0;
 }
+

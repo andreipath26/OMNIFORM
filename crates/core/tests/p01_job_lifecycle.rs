@@ -79,7 +79,10 @@ fn persisted_running_job_recovers_to_failed_and_is_retryable() {
         .error
         .as_deref()
         .is_some_and(|error| error.contains("interrupted")));
-    assert!(!stale.exists(), "recovery must remove stale temporary output");
+    assert!(
+        !stale.exists(),
+        "recovery must remove stale temporary output"
+    );
 
     let mut retry = recovered[0].clone();
     assert!(retry.retry());
@@ -87,7 +90,10 @@ fn persisted_running_job_recovers_to_failed_and_is_retryable() {
     assert_eq!(retry.progress_percent, 0);
     assert!(retry.error.is_none());
     store.save(&retry).expect("persist retryable job");
-    assert_eq!(store.load_all().expect("reload retry")[0].state, JobState::Queued);
+    assert_eq!(
+        store.load_all().expect("reload retry")[0].state,
+        JobState::Queued
+    );
 
     remove_test_dir(&dir);
 }
@@ -99,26 +105,48 @@ fn atomic_output_publishes_only_on_commit_and_preserves_existing_output_on_failu
 
     {
         let mut staged = AtomicOutput::create(&output).expect("create staged output");
-        staged.write_all(b"complete result").expect("write staged output");
+        staged
+            .write_all(b"complete result")
+            .expect("write staged output");
         assert!(!output.exists(), "uncommitted data must not be visible");
     }
-    assert!(!output.exists(), "dropping an uncommitted output rolls it back");
-    assert_eq!(fs::read_dir(&dir).expect("read output directory").count(), 0);
+    assert!(
+        !output.exists(),
+        "dropping an uncommitted output rolls it back"
+    );
+    assert_eq!(
+        fs::read_dir(&dir).expect("read output directory").count(),
+        0
+    );
 
     {
         let mut staged = AtomicOutput::create(&output).expect("create committed output");
-        staged.write_all(b"complete result").expect("write committed output");
+        staged
+            .write_all(b"complete result")
+            .expect("write committed output");
         staged.commit().expect("publish output");
     }
-    assert_eq!(fs::read(&output).expect("read committed output"), b"complete result");
+    assert_eq!(
+        fs::read(&output).expect("read committed output"),
+        b"complete result"
+    );
 
     let mut replacement = AtomicOutput::create(&output).expect("stage replacement output");
     replacement
         .write_all(b"partial replacement")
         .expect("write replacement output");
-    assert!(replacement.commit().is_err(), "existing output must not be replaced");
-    assert_eq!(fs::read(&output).expect("read preserved output"), b"complete result");
-    assert_eq!(fs::read_dir(&dir).expect("read output directory").count(), 1);
+    assert!(
+        replacement.commit().is_err(),
+        "existing output must not be replaced"
+    );
+    assert_eq!(
+        fs::read(&output).expect("read preserved output"),
+        b"complete result"
+    );
+    assert_eq!(
+        fs::read_dir(&dir).expect("read output directory").count(),
+        1
+    );
 
     remove_test_dir(&dir);
 }
