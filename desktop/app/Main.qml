@@ -39,7 +39,7 @@ ApplicationWindow {
     property string previewSource: ""
     property var metadata: ({Title: "Untitled", Author: "", Description: ""})
     property var workflowNodes: ["Input", "Transform", "Output"]
-    property var workflowEdges: ["Input → Transform", "Transform → Output"]
+    property var workflowEdges: ["Input â Transform", "Transform â Output"]
     property string inputPath: ""
     property string workflowPath: "omniform-workflow.json"
     property string pluginManifestPath: ""
@@ -101,7 +101,7 @@ ApplicationWindow {
     function rebuildWorkflowEdges() {
         var next = []
         for (var i = 1; i < workflowNodes.length; ++i)
-            next.push(workflowNodes[i - 1] + " → " + workflowNodes[i])
+            next.push(workflowNodes[i - 1] + " â " + workflowNodes[i])
         workflowEdges = next
     }
     function runEditorOperation(operation) {
@@ -253,7 +253,7 @@ ApplicationWindow {
  Label { text: "Desktop editor"
  opacity: .6 }
  Item { Layout.fillWidth: true }
-        Label { text: "DPI %1×".arg(shell.dpiScale.toFixed(2))
+        Label { text: "DPI %1Ã".arg(shell.dpiScale.toFixed(2))
  opacity: .6 }
  Button { text: shell.darkTheme ? "Light" : "Dark"
  onClicked: jobController.darkTheme = !jobController.darkTheme }
@@ -283,7 +283,7 @@ ApplicationWindow {
  CheckBox { text: "System tray"
  checked: shell.trayEnabled
  onToggled: jobController.trayEnabled = checked }
-            Label { text: shell.privacyMode ? "● PRIVATE / LOCAL" : "○ privacy mode off"
+            Label { text: shell.privacyMode ? "â PRIVATE / LOCAL" : "â privacy mode off"
  color: shell.privacyMode ? "#20B981" : "#d97706"
  font.bold: true
  font.pixelSize: 10 }
@@ -364,7 +364,7 @@ ApplicationWindow {
  Layout.fillHeight: true
  ColumnLayout { anchors.fill: parent
  anchors.margins: 14
- Label { text: "Image canvas · crop and redact"
+ Label { text: "Image canvas Â· crop and redact"
  font.bold: true
  font.pixelSize: 17 }
  Rectangle { Layout.fillWidth: true
@@ -646,7 +646,7 @@ ApplicationWindow {
  onClicked: shell.notice = jobController.saveWorkflowGraph(shell.workflowPath, shell.workflowNodes, shell.workflowEdges) }
  Button { text: "Add branch"
  enabled: shell.workflowNodes.length > 2
- onClicked: { var edge = shell.workflowNodes[0] + " → " + shell.workflowNodes[shell.workflowNodes.length - 1]; if (shell.workflowEdges.indexOf(edge) < 0) shell.workflowEdges = shell.workflowEdges.concat([edge]) } }
+ onClicked: { var edge = shell.workflowNodes[0] + " â " + shell.workflowNodes[shell.workflowNodes.length - 1]; if (shell.workflowEdges.indexOf(edge) < 0) shell.workflowEdges = shell.workflowEdges.concat([edge]) } }
  Button { text: "Migrate existing workflow"
  onClicked: shell.notice = jobController.migrateWorkflow(shell.workflowPath) }
  Item { Layout.fillHeight: true }
@@ -770,4 +770,5 @@ ApplicationWindow {
  Label { text: parent.parent.label
  opacity: .65
  font.pixelSize: 11 } } }
+}
 }
