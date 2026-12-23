@@ -1,0 +1,22 @@
+name: Temporary Rust format export
+on:
+  workflow_dispatch:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Format and export normalized sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all
+          while IFS= read -r file; do
+            echo "FORMAT_FILE:${file}"
+            base64 -w0 "${file}"
+            echo
+          done < <(git diff --name-only)

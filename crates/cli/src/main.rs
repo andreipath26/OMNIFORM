@@ -1,4448 +1,1 @@
-use omniform_core::archive::{
-    create_tar, create_zip, extract_tar, extract_zip, list_tar, list_zip, DEFAULT_MAX_EXTRACT_BYTES,
-};
-use omniform_core::data::{
-    csv_to_tsv, dedupe_lines, filter_csv_rows, find_duplicates, format_json, format_xml,
-    html_to_text, inspect_font_header, markdown_to_html, sha256_hex, stream_bmp_to_ppm,
-    stream_json_transform, stream_ppm_to_bmp, toml_to_json, yaml_to_json,
-};
-use omniform_core::graph::{ConversionEdge, ConversionGraph};
-use omniform_core::store::JobStore;
-use omniform_core::{
-    atomic_write, collision_safe_output, inspect_file, AtomicOutput, Job, VERSION,
-};
-use omniform_editors::{
-    validate_permanent_redaction, EditorOperation, JobPlan, OverwritePolicy, PageBounds,
-    PermanentRedactionRequest, RedactionRect, RedactionTarget,
-};
-use omniform_local_ai::{
-    ActionPlanner, LlamaCppPlanner, LocalArtifactChecker, ModelAvailability, ModelCapability,
-    ModelFormat, ModelManifest, OfflinePolicy, ResourceLimits, ResourceRequest, Task,
-};
-use omniform_providers::{
-    assimp_convert, assimp_inspect, exiftool, exiftool_inspect, exiftool_set_metadata,
-    exiftool_strip_metadata, ffmpeg, ffmpeg_crop, ffmpeg_extract_audio, ffmpeg_extract_frame,
-    ffmpeg_hardware_encode, ffmpeg_loudness_measure, ffmpeg_merge, ffmpeg_normalize,
-    ffmpeg_normalize_with_measurement, ffmpeg_probe, ffmpeg_rotate, ffmpeg_subtitles,
-    ffmpeg_transcode, ffmpeg_trim, fontforge_convert, fonttools_woff2_compress,
-    fonttools_woff2_decompress, imagemagick_apply_profile, imagemagick_compress,
-    imagemagick_convert, imagemagick_convert_colorspace, imagemagick_crop, imagemagick_flip,
-    imagemagick_with_fallback,
-    imagemagick_redact_flattened, imagemagick_resize, imagemagick_rotate,
-    imagemagick_strip_profile, imagemagick_watermark, libreoffice, libreoffice_document_to_pdf,
-    mutool_clean_pdf, mutool_provider, ocrmypdf, pandoc, pandoc_convert, pdftk_fill_form, qpdf,
-    qpdf_check, qpdf_compress, qpdf_decrypt, qpdf_encrypt, qpdf_extract_pages,
-    qpdf_form_annotation_inspect, qpdf_json_inspect, qpdf_merge, qpdf_reorder, qpdf_rotate,
-    qpdf_split, seven_zip_create, seven_zip_extract, tesseract_ocr_pdf, unrar_extract,
-    verapdf_validate, CommandRunner, CommandSpec, Provider, SystemCommandRunner,
-};
-use omniform_workflows::plugins::{PluginStore, WasmRuntime};
-use omniform_workflows::service::{RunStore, WorkerServer};
-use omniform_workflows::watches::{WatchEntry, WatchStore};
-use omniform_workflows::Permission;
-use omniform_workflows::{
-    execute as execute_workflow, CancellationToken, PluginManifest, Step, StepExecutor,
-    WorkflowDocument,
-};
-use std::collections::BTreeMap;
-use std::env;
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-use std::time::Instant;
-
-fn main() -> ExitCode {
-    let mut args = env::args().skip(1);
-    match args.next().as_deref() {
-        Some("inspect") => inspect(args.collect()),
-        Some("doctor") => doctor_cmd(args.collect()),
-        Some("setup") => setup_cmd(args.collect()),
-        Some("convert") => convert(args.collect()),
-        Some("batch") => batch_convert(args.collect()),
-        Some("dedupe") => dedupe_cmd(args.collect()),
-        Some("copy") => copy_cmd(args.collect()),
-        Some("edit") => edit_cmd(args.collect()),
-        Some("archive") => archive_cmd(args.collect()),
-        Some("duplicates") => duplicates_cmd(args.collect()),
-        Some("pdf") => pdf_cmd(args.collect()),
-        Some("media") => media_cmd(args.collect()),
-        Some("metadata") => metadata_cmd(args.collect()),
-        Some("plugin") => plugin_cmd(args.collect()),
-        Some("ai") => ai_cmd(args.collect()),
-        Some("bench") => bench_cmd(),
-        Some("hash") => hash_files(args.collect()),
-        Some("graph") => query_graph(args.collect()),
-        Some("workflow") => run_workflow_cmd(args.collect()),
-        Some("schedule") => schedule_cmd(args.collect()),
-        Some("watch") => watch_cmd(args.collect()),
-        Some("daemon") => daemon_cmd(args.collect()),
-        Some("presets") => presets_cmd(),
-        Some("font") => font_cmd(args.collect()),
-        Some("mesh") => mesh_cmd(args.collect()),
-        Some("filter-csv") => filter_csv_cmd(args.collect()),
-        Some("jobs") => list_jobs(args.collect()),
-        Some("--version") | Some("-V") => {
-            println!("OMNIFORM {VERSION}");
-            ExitCode::SUCCESS
-        }
-        None | Some("--help") | Some("-h") => {
-            print_help();
-            ExitCode::SUCCESS
-        }
-        Some(command) => {
-            eprintln!("unknown command: {command}\n");
-            print_help();
-            ExitCode::from(2)
-        }
-    }
-}
-
-fn inspect(paths: Vec<String>) -> ExitCode {
-    if paths.is_empty() {
-        eprintln!("inspect requires at least one path");
-        return ExitCode::from(2);
-    }
-    let mut failed = false;
-    for path in paths {
-        match inspect_file(&path) {
-            Ok(info) => {
-                println!(
-                    "path: {}\nname: {}\nsize: {} bytes\nkind: {}\nmime: {}\nextension: {}\ndetected_by: {}\nreadable: {}\n",
-                    info.path.display(),
-                    info.file_name,
-                    info.size,
-                    info.kind,
-                    info.mime,
-                    info.extension.as_deref().unwrap_or("(none)"),
-                    info.source,
-                    info.readable
-                );
-            }
-            Err(error) => {
-                eprintln!("{}: {error}", path);
-                failed = true;
-            }
-        }
-    }
-    if failed {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
-    }
-}
-
-fn doctor() -> ExitCode {
-    println!("OMNIFORM doctor");
-    println!("version: {VERSION}");
-    println!("platform: {}", env::consts::OS);
-    println!("architecture: {}", env::consts::ARCH);
-    println!(
-        "cpu_threads: {}",
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-    );
-    println!(
-        "current_directory: {}",
-        env::current_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "unavailable".into())
-    );
-    let temp = env::temp_dir();
-    let temp_ok = temp.is_dir() && fs::metadata(&temp).is_ok();
-    println!(
-        "temp_directory: {}\ntemp_directory_writable: {}\ncore_status: ready",
-        temp.display(),
-        temp_ok
-    );
-    println!("provider.builtin-data: available (json, csv, tsv, jsonl, md, html, txt)");
-    println!("provider.builtin-image: available (bmp, ppm)");
-
-    let runner = SystemCommandRunner;
-    if let Ok(hw) = runner.run(
-        &CommandSpec::new("ffmpeg")
-            .arg("-hide_banner")
-            .arg("-hwaccels"),
-    ) {
-        if hw.status == Some(0) {
-            let accels: Vec<&str> = hw
-                .stdout
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with("Hardware acceleration"))
-                .collect();
-            println!(
-                "ffmpeg_hwaccels: {}",
-                if accels.is_empty() {
-                    "none".to_string()
-                } else {
-                    accels.join(", ")
-                }
-            );
-        }
-    }
-    for status in [
-        ffmpeg("ffmpeg", runner).discover(),
-        libreoffice("soffice", runner).discover(),
-        qpdf("qpdf", runner).discover(),
-        resolve_imagemagick().discover(),
-        pandoc("pandoc", runner).discover(),
-        exiftool("exiftool", runner).discover(),
-    ] {
-        let detail = status.version.as_deref().unwrap_or(status.detail.as_str());
-        println!(
-            "provider.{}: {} ({detail})",
-            status.descriptor.id,
-            if status.available {
-                "available"
-            } else {
-                "unavailable"
-            }
-        );
-    }
-
-    let caps = omniform_platform::current_capabilities();
-    println!(
-        "platform.integration: {} ({})",
-        caps.platform, caps.native_adapter
-    );
-    for entry in caps.capabilities {
-        println!("platform.{}: {:?}", entry.capability.name(), entry.status);
-    }
-
-    if temp_ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    }
-}
-
-fn doctor_cmd(args: Vec<String>) -> ExitCode {
-    if args.iter().any(|a| a == "--fix" || a == "--install") {
-        let forwarded: Vec<String> = args
-            .into_iter()
-            .filter(|a| a != "--fix" && a != "--install")
-            .collect();
-        return setup_cmd(forwarded);
-    }
-    doctor()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PackageManager {
-    AptGet,
-    Dnf,
-    Pacman,
-    Brew,
-    Winget,
-    Choco,
-}
-
-impl PackageManager {
-    fn detect(runner: impl CommandRunner) -> Option<Self> {
-        let candidates: &[(&str, Self)] = &[
-            ("apt-get", Self::AptGet),
-            ("dnf", Self::Dnf),
-            ("pacman", Self::Pacman),
-            ("brew", Self::Brew),
-            ("winget", Self::Winget),
-            ("choco", Self::Choco),
-        ];
-        for (bin, pm) in candidates {
-            if let Ok(out) = runner.run(&CommandSpec::new(bin).arg("--version")) {
-                if out.status == Some(0) {
-                    return Some(*pm);
-                }
-            }
-        }
-        None
-    }
-
-    fn package_for(self, provider_id: &str) -> Option<&'static str> {
-        match (self, provider_id) {
-            (Self::AptGet, "ffmpeg") => Some("ffmpeg"),
-            (Self::AptGet, "libreoffice") => Some("libreoffice"),
-            (Self::AptGet, "qpdf") => Some("qpdf"),
-            (Self::AptGet, "imagemagick") => Some("imagemagick"),
-            (Self::AptGet, "pandoc") => Some("pandoc"),
-            (Self::AptGet, "exiftool") => Some("libimage-exiftool-perl"),
-
-            (Self::Dnf, "ffmpeg") => Some("ffmpeg"),
-            (Self::Dnf, "libreoffice") => Some("libreoffice"),
-            (Self::Dnf, "qpdf") => Some("qpdf"),
-            (Self::Dnf, "imagemagick") => Some("ImageMagick"),
-            (Self::Dnf, "pandoc") => Some("pandoc"),
-            (Self::Dnf, "exiftool") => Some("perl-Image-ExifTool"),
-
-            (Self::Pacman, "ffmpeg") => Some("ffmpeg"),
-            (Self::Pacman, "libreoffice") => Some("libreoffice-fresh"),
-            (Self::Pacman, "qpdf") => Some("qpdf"),
-            (Self::Pacman, "imagemagick") => Some("imagemagick"),
-            (Self::Pacman, "pandoc") => Some("pandoc"),
-            (Self::Pacman, "exiftool") => Some("perl-image-exiftool"),
-
-            (Self::Brew, "ffmpeg") => Some("ffmpeg"),
-            (Self::Brew, "libreoffice") => Some("libreoffice"),
-            (Self::Brew, "qpdf") => Some("qpdf"),
-            (Self::Brew, "imagemagick") => Some("imagemagick"),
-            (Self::Brew, "pandoc") => Some("pandoc"),
-            (Self::Brew, "exiftool") => Some("exiftool"),
-
-            (Self::Winget, "ffmpeg") => Some("Gyan.FFmpeg"),
-            (Self::Winget, "libreoffice") => Some("TheDocumentFoundation.LibreOffice"),
-            (Self::Winget, "qpdf") => Some("QPDF.QPDF"),
-            (Self::Winget, "imagemagick") => Some("ImageMagick.ImageMagick"),
-            (Self::Winget, "pandoc") => Some("JohnMacFarlane.Pandoc"),
-            (Self::Winget, "exiftool") => Some("OliverBetz.ExifTool"),
-
-            (Self::Choco, "ffmpeg") => Some("ffmpeg"),
-            (Self::Choco, "libreoffice") => Some("libreoffice-fresh"),
-            (Self::Choco, "qpdf") => Some("qpdf"),
-            (Self::Choco, "imagemagick") => Some("imagemagick"),
-            (Self::Choco, "pandoc") => Some("pandoc"),
-            (Self::Choco, "exiftool") => Some("exiftool"),
-
-            _ => None,
-        }
-    }
-
-    fn build_install_commands(self, packages: &[&str]) -> Vec<Vec<String>> {
-        if packages.is_empty() {
-            return Vec::new();
-        }
-        match self {
-            Self::AptGet => {
-                let mut cmd = vec![
-                    "sudo".into(),
-                    "apt-get".into(),
-                    "install".into(),
-                    "-y".into(),
-                ];
-                cmd.extend(packages.iter().map(|p| (*p).to_string()));
-                vec![cmd]
-            }
-            Self::Dnf => {
-                let mut cmd = vec!["sudo".into(), "dnf".into(), "install".into(), "-y".into()];
-                cmd.extend(packages.iter().map(|p| (*p).to_string()));
-                vec![cmd]
-            }
-            Self::Pacman => {
-                let mut cmd = vec![
-                    "sudo".into(),
-                    "pacman".into(),
-                    "-S".into(),
-                    "--noconfirm".into(),
-                ];
-                cmd.extend(packages.iter().map(|p| (*p).to_string()));
-                vec![cmd]
-            }
-            Self::Brew => {
-                let mut cmd = vec!["brew".into(), "install".into()];
-                cmd.extend(packages.iter().map(|p| (*p).to_string()));
-                vec![cmd]
-            }
-            Self::Winget => packages
-                .iter()
-                .map(|p| {
-                    vec![
-                        "winget".into(),
-                        "install".into(),
-                        "--id".into(),
-                        (*p).to_string(),
-                        "-e".into(),
-                    ]
-                })
-                .collect(),
-            Self::Choco => {
-                let mut cmd = vec!["choco".into(), "install".into(), "-y".into()];
-                cmd.extend(packages.iter().map(|p| (*p).to_string()));
-                vec![cmd]
-            }
-        }
-    }
-}
-
-fn discover_missing_providers(runner: SystemCommandRunner) -> Vec<&'static str> {
-    [
-        ffmpeg("ffmpeg", runner).discover(),
-        libreoffice("soffice", runner).discover(),
-        qpdf("qpdf", runner).discover(),
-        resolve_imagemagick().discover(),
-        pandoc("pandoc", runner).discover(),
-        exiftool("exiftool", runner).discover(),
-    ]
-    .into_iter()
-    .filter(|s| !s.available)
-    .map(|s| s.descriptor.id)
-    .collect()
-}
-
-fn setup_cmd(args: Vec<String>) -> ExitCode {
-    use std::io::{IsTerminal, Write};
-
-    let mut check_only = false;
-    let mut dry_run = false;
-    let mut auto_yes = false;
-    for arg in &args {
-        match arg.as_str() {
-            "--check" => check_only = true,
-            "--dry-run" => dry_run = true,
-            "--yes" | "-y" => auto_yes = true,
-            other => {
-                eprintln!("unknown setup option: {other}");
-                eprintln!("usage: omniform setup [--check] [--dry-run] [--yes]");
-                return ExitCode::from(2);
-            }
-        }
-    }
-
-    let _ = doctor();
-    let runner = SystemCommandRunner;
-    let missing = discover_missing_providers(runner);
-    if missing.is_empty() {
-        println!("\nsetup: all external providers are already installed.");
-        return ExitCode::SUCCESS;
-    }
-
-    println!(
-        "\nsetup: missing external provider(s): {}",
-        missing.join(", ")
-    );
-    let Some(pm) = PackageManager::detect(runner) else {
-        println!(
-            "setup: no supported package manager detected; install {} manually and re-run `omniform doctor`.",
-            missing.join(", ")
-        );
-        return ExitCode::SUCCESS;
-    };
-
-    let packages: Vec<&str> = missing.iter().filter_map(|id| pm.package_for(id)).collect();
-    let commands = pm.build_install_commands(&packages);
-    for cmd in &commands {
-        println!("setup: install command: {}", cmd.join(" "));
-    }
-
-    if check_only || dry_run {
-        println!("setup: run `omniform setup` (or `omniform setup --yes`) to install missing dependencies.");
-        return ExitCode::SUCCESS;
-    }
-
-    let approved = if auto_yes {
-        true
-    } else if std::io::stdin().is_terminal() {
-        print!("Install missing dependencies now? [y/N]: ");
-        let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        if std::io::stdin().read_line(&mut line).is_ok() {
-            matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-        } else {
-            false
-        }
-    } else {
-        println!("setup: non-interactive stdin; pass `--yes` to install automatically.");
-        false
-    };
-
-    if !approved {
-        println!("setup: skipped installation; existing system left unchanged.");
-        return ExitCode::SUCCESS;
-    }
-
-    for cmd in &commands {
-        let mut proc = std::process::Command::new(&cmd[0]);
-        proc.args(&cmd[1..]);
-        match proc.status() {
-            Ok(status) if status.success() => {}
-            Ok(status) => {
-                eprintln!(
-                    "setup: command exited with status {status}: {}",
-                    cmd.join(" ")
-                );
-                return ExitCode::from(1);
-            }
-            Err(err) => {
-                eprintln!("setup: failed to run {}: {err}", cmd[0]);
-                return ExitCode::from(1);
-            }
-        }
-    }
-
-    let remaining = discover_missing_providers(runner);
-    if remaining.is_empty() {
-        println!("setup: all missing dependencies installed and verified.");
-        ExitCode::SUCCESS
-    } else {
-        eprintln!(
-            "setup: still missing after install: {}",
-            remaining.join(", ")
-        );
-        ExitCode::from(1)
-    }
-}
-
-fn convert(args: Vec<String>) -> ExitCode {
-    let mut force = false;
-    let mut compact = false;
-    let mut auto_rename = false;
-    let mut positional = Vec::new();
-    for arg in args {
-        match arg.as_str() {
-            "--force" | "-f" => force = true,
-            "--compact" => compact = true,
-            "--auto-rename" => auto_rename = true,
-            _ => positional.push(arg),
-        }
-    }
-    if positional.len() != 2 {
-        eprintln!("usage: omniform convert <INPUT> <OUTPUT> [--force] [--compact] [--auto-rename]");
-        return ExitCode::from(2);
-    }
-    let input = PathBuf::from(&positional[0]);
-    let raw_output = PathBuf::from(&positional[1]);
-    let output = if auto_rename && !force {
-        collision_safe_output(&raw_output)
-    } else {
-        raw_output
-    };
-    match execute_convert(&input, &output, force, compact) {
-        Ok(summary) => {
-            println!("{summary}");
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("convert failed: {err}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn execute_convert(
-    input: &Path,
-    output: &Path,
-    force: bool,
-    compact: bool,
-) -> Result<String, String> {
-    if input == output {
-        return Err("output path must differ from input path".into());
-    }
-    if output.exists() && !force {
-        return Err(format!(
-            "output already exists (pass --force to overwrite): {}",
-            output.display()
-        ));
-    }
-
-    let info = inspect_file(input).map_err(|e| e.to_string())?;
-    let from_ext = info
-        .extension
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .ok_or_else(|| "could not determine input extension".to_owned())?;
-    let to_ext = output
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .ok_or_else(|| "output path must have an extension".to_owned())?;
-
-    let graph = ConversionGraph::default_graph();
-    let path = graph
-        .find_path(&from_ext, &to_ext)
-        .ok_or_else(|| format!("no conversion path from '{from_ext}' to '{to_ext}'"))?;
-    let mut job = Job::new(
-        format!("convert:{from_ext}->{to_ext}"),
-        vec![input.to_path_buf()],
-        Some(output.to_path_buf()),
-    );
-    job.start();
-
-    let mut temps: Vec<PathBuf> = Vec::new();
-    let mut current_input = input.to_path_buf();
-    let mut hop_providers = Vec::with_capacity(path.len());
-    let mut worst_loss = path[0].loss;
-    let staged_output = staged_output_path(output)?;
-    temps.push(staged_output.clone());
-
-    let mut exec_result: Result<(), String> = Ok(());
-    for (idx, edge) in path.iter().enumerate() {
-        if edge.loss > worst_loss {
-            worst_loss = edge.loss;
-        }
-        hop_providers.push(edge.provider);
-        let is_last = idx + 1 == path.len();
-        let step_output = if is_last {
-            staged_output.clone()
-        } else {
-            let tmp = env::temp_dir().join(format!(
-                "omniform-hop-{}-{idx}.{}",
-                std::process::id(),
-                edge.to
-            ));
-            let _ = fs::remove_file(&tmp);
-            temps.push(tmp.clone());
-            tmp
-        };
-        if let Err(err) = execute_single_hop(&current_input, &step_output, edge, compact) {
-            exec_result = Err(err);
-            break;
-        }
-        current_input = step_output;
-    }
-
-    if let Err(err) = exec_result {
-        for tmp in &temps {
-            let _ = fs::remove_file(tmp);
-        }
-        job.fail(&err);
-        return Err(err);
-    }
-    if !staged_output.is_file() {
-        let err = format!("conversion completed without producing {}", staged_output.display());
-        for tmp in &temps {
-            let _ = fs::remove_file(tmp);
-        }
-        job.fail(&err);
-        return Err(err);
-    }
-    if let Err(err) = omniform_core::publish_staged(&staged_output, output).map_err(|e| e.to_string()) {
-        for tmp in &temps {
-            let _ = fs::remove_file(tmp);
-        }
-        job.fail(&err);
-        return Err(err);
-    }
-    for tmp in &temps {
-        let _ = fs::remove_file(tmp);
-    }
-    job.succeed();
-    Ok(format!(
-        "converted {} -> {} via {} ({})",
-        input.display(),
-        output.display(),
-        hop_providers.join(" -> "),
-        worst_loss
-    ))
-}
-
-fn staged_output_path(output: &Path) -> Result<PathBuf, String> {
-    let parent = output.parent().unwrap_or_else(|| Path::new("."));
-    let name = output
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| "output path has no file name".to_owned())?;
-    let extension = output
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .ok_or_else(|| "output path must have an extension".to_owned())?;
-    for attempt in 0..100 {
-        let candidate = parent.join(format!(
-            ".{name}.omniform-stage-{}-{attempt}.{extension}",
-            std::process::id()
-        ));
-        if !candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    Err(format!("could not reserve a staging path beside {}", output.display()))
-}
-
-fn execute_single_hop(
-    input: &Path,
-    output: &Path,
-    edge: &ConversionEdge,
-    compact: bool,
-) -> Result<(), String> {
-    match (edge.from, edge.to) {
-        ("json", "json") => stream_json_transform(input, output, !compact)
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
-        ("yaml", "json") | ("yml", "json") => {
-            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
-            let json = yaml_to_json(&text).map_err(|e| e.to_string())?;
-            atomic_write(output, json.as_bytes()).map_err(|e| e.to_string())
-        }
-        ("toml", "json") => {
-            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
-            let json = toml_to_json(&text).map_err(|e| e.to_string())?;
-            atomic_write(output, json.as_bytes()).map_err(|e| e.to_string())
-        }
-        ("xml", "xml") => {
-            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
-            let xml = format_xml(&text).map_err(|e| e.to_string())?;
-            atomic_write(output, xml.as_bytes()).map_err(|e| e.to_string())
-        }
-        ("csv", "tsv") => omniform_core::data::stream_csv_to_tsv(input, output)
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
-        ("tsv", "csv") => omniform_core::data::stream_tsv_to_csv(input, output)
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
-        ("csv", "jsonl") => omniform_core::data::stream_csv_to_jsonl(input, output)
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
-        ("jsonl", "jsonl") => omniform_core::data::stream_jsonl_format(input, output, !compact)
-            .map(|_| ())
-            .map_err(|e| e.to_string()),
-        ("md", "html") => {
-            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
-            atomic_write(output, markdown_to_html(&text).as_bytes()).map_err(|e| e.to_string())
-        }
-        ("html", "txt") => {
-            let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
-            atomic_write(output, html_to_text(&text).as_bytes()).map_err(|e| e.to_string())
-        }
-        ("bmp", "ppm") => stream_bmp_to_ppm(input, output).map_err(|e| e.to_string()),
-        ("ppm", "bmp") => stream_ppm_to_bmp(input, output).map_err(|e| e.to_string()),
-        _ if edge.provider == "ffmpeg" => {
-            let provider = ffmpeg("ffmpeg", SystemCommandRunner);
-            let inv = ffmpeg_transcode(input, output).map_err(|e| e.to_string())?;
-            provider
-                .execute(&inv)
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        }
-        _ if edge.provider == "libreoffice" => {
-            let provider = libreoffice("soffice", SystemCommandRunner);
-            let inv = libreoffice_document_to_pdf(input, output).map_err(|e| e.to_string())?;
-            provider
-                .execute(&inv)
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        }
-        _ if edge.provider == "qpdf" => {
-            let provider = qpdf("qpdf", SystemCommandRunner);
-            let inv = qpdf_compress(input, output).map_err(|e| e.to_string())?;
-            provider
-                .execute(&inv)
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        }
-        _ if edge.provider == "imagemagick" => {
-            let provider = imagemagick_with_fallback(SystemCommandRunner);
-            let inv = imagemagick_convert(input, output).map_err(|e| e.to_string())?;
-            provider
-                .execute(&inv)
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        }
-        _ if edge.provider == "pandoc" => {
-            let provider = pandoc("pandoc", SystemCommandRunner);
-            let inv = pandoc_convert(input, output).map_err(|e| e.to_string())?;
-            provider
-                .execute(&inv)
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        }
-        _ => Err(format!(
-            "provider '{}' is not wired for '{}' -> '{}'",
-            edge.provider, edge.from, edge.to
-        )),
-    }
-}
-
-fn hash_files(paths: Vec<String>) -> ExitCode {
-    if paths.is_empty() {
-        eprintln!("hash requires at least one path");
-        return ExitCode::from(2);
-    }
-    let mut failed = false;
-    for path in paths {
-        match omniform_core::data::sha256_file(&path) {
-            Ok(digest) => println!("{digest}  {path}"),
-            Err(err) => {
-                eprintln!("{path}: {err}");
-                failed = true;
-            }
-        }
-    }
-    if failed {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
-    }
-}
-
-fn query_graph(args: Vec<String>) -> ExitCode {
-    let graph = ConversionGraph::default_graph();
-    match args.as_slice() {
-        [from] => {
-            let targets = graph.targets_for(from);
-            if targets.is_empty() {
-                println!("no direct conversions from '{from}'");
-            } else {
-                for edge in targets {
-                    println!(
-                        "{} -> {}  [provider: {}, loss: {}]  {}",
-                        edge.from, edge.to, edge.provider, edge.loss, edge.notes
-                    );
-                }
-            }
-            ExitCode::SUCCESS
-        }
-        [from, to] => match graph.find_path(from, to) {
-            Some(path) => {
-                for (i, edge) in path.iter().enumerate() {
-                    println!(
-                        "step {}: {} -> {} [provider: {}, loss: {}] {}",
-                        i + 1,
-                        edge.from,
-                        edge.to,
-                        edge.provider,
-                        edge.loss,
-                        edge.notes
-                    );
-                }
-                ExitCode::SUCCESS
-            }
-            None => {
-                eprintln!("no conversion path from '{from}' to '{to}'");
-                ExitCode::from(1)
-            }
-        },
-        _ => {
-            eprintln!("usage: omniform graph <FROM> [<TO>]");
-            ExitCode::from(2)
-        }
-    }
-}
-
-struct NoCancel;
-impl CancellationToken for NoCancel {
-    fn is_cancelled(&self) -> bool {
-        false
-    }
-}
-
-struct CliStepExecutor;
-impl StepExecutor for CliStepExecutor {
-    type Error = String;
-    fn execute(
-        &mut self,
-        step: &Step,
-        _cancellation: &dyn CancellationToken,
-    ) -> Result<(), Self::Error> {
-        match step.operation.as_str() {
-            "inspect" => {
-                let input = step
-                    .arguments
-                    .get("input")
-                    .ok_or("inspect step missing 'input'")?;
-                let info = inspect_file(input).map_err(|e| e.to_string())?;
-                println!(
-                    "step {}: inspected {} ({})",
-                    step.id, info.file_name, info.mime
-                );
-                Ok(())
-            }
-            "convert" => {
-                let input = step
-                    .arguments
-                    .get("input")
-                    .ok_or("convert step missing 'input'")?;
-                let output = step
-                    .arguments
-                    .get("output")
-                    .ok_or("convert step missing 'output'")?;
-                let summary = execute_convert(Path::new(input), Path::new(output), false, false)?;
-                println!("step {}: {summary}", step.id);
-                Ok(())
-            }
-            other => Err(format!("unsupported workflow operation: {other}")),
-        }
-    }
-}
-
-fn run_workflow_cmd(args: Vec<String>) -> ExitCode {
-    if args.len() == 3 && args[0] == "migrate" {
-        let raw = match fs::read_to_string(&args[1]) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("failed to read workflow: {e}");
-                return ExitCode::from(1);
-            }
-        };
-        return match WorkflowDocument::migrate_json(&raw).and_then(|v| {
-            fs::write(&args[2], v)
-                .map_err(|e| omniform_workflows::WorkflowError::InvalidJson(e.to_string()))
-        }) {
-            Ok(()) => {
-                println!("migrated workflow {} -> {}", args[1], args[2]);
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("workflow migration failed: {e}");
-                ExitCode::from(1)
-            }
-        };
-    }
-    if args.len() != 1 {
-        eprintln!("usage: omniform workflow <WORKFLOW_JSON> | workflow migrate <IN> <OUT>");
-        return ExitCode::from(2);
-    }
-    let raw = match fs::read_to_string(&args[0]) {
-        Ok(content) => content,
-        Err(err) => {
-            eprintln!("failed to read workflow: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    let workflow = match WorkflowDocument::from_json(&raw) {
-        Ok(document) => document.workflow,
-        Err(err) => {
-            eprintln!("invalid workflow: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    let vars = BTreeMap::new();
-    let mut exec = CliStepExecutor;
-    let state = env::var_os("OMNIFORM_WORKFLOW_STATE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| env::temp_dir().join("omniform-workflows"));
-    let run_id = format!("{}-{}", workflow.id, std::process::id());
-    let runs = match RunStore::new(&state) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("workflow run store failed: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    let now = || {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
-    };
-    let _ = runs.begin(&run_id, &workflow.id, now());
-    match execute_workflow(&workflow, &vars, &NoCancel, &mut exec) {
-        Ok(report) => {
-            println!(
-                "workflow '{}' completed ({} steps)",
-                workflow.name,
-                report.statuses.len()
-            );
-            let _ = runs.finish(
-                &run_id,
-                now(),
-                "succeeded",
-                &format!("{} steps", report.statuses.len()),
-            );
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("workflow failed: {err}");
-            let _ = runs.finish(&run_id, now(), "failed", &err.to_string());
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn list_jobs(args: Vec<String>) -> ExitCode {
-    let mut dir = env::temp_dir().join("omniform-jobs");
-    let mut positional: Vec<String> = Vec::new();
-    let mut iter = args.into_iter();
-    while let Some(arg) = iter.next() {
-        if arg == "--dir" {
-            if let Some(d) = iter.next() {
-                dir = PathBuf::from(d);
-            }
-        } else {
-            positional.push(arg);
-        }
-    }
-    let store = match JobStore::new(&dir) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("failed to open job store: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    let recovered = store.recover_interrupted().unwrap_or(0);
-    if recovered > 0 {
-        println!("recovered {recovered} interrupted job(s)");
-    }
-    let refs: Vec<&str> = positional.iter().map(String::as_str).collect();
-    match refs.as_slice() {
-        ["retry", id] => match store.load_all() {
-            Ok(jobs) => {
-                if let Some(mut job) = jobs.into_iter().find(|j| j.id == *id) {
-                    if !job.retry() {
-                        eprintln!("job {id} is in state {} and cannot be retried", job.state);
-                        return ExitCode::from(1);
-                    }
-                    if let Err(err) = store.save(&job) {
-                        eprintln!("failed to persist retried job: {err}");
-                        return ExitCode::from(1);
-                    }
-                    println!("re-queued job {} ({})", job.id, job.operation);
-                    ExitCode::SUCCESS
-                } else {
-                    eprintln!("job not found: {id}");
-                    ExitCode::from(1)
-                }
-            }
-            Err(err) => {
-                eprintln!("failed to load jobs: {err}");
-                ExitCode::from(1)
-            }
-        },
-        ["clear"] => match store.load_all() {
-            Ok(jobs) => {
-                let mut removed = 0usize;
-                for job in jobs {
-                    let path = dir.join(format!("{}.json", job.id));
-                    if fs::remove_file(&path).is_ok() {
-                        removed += 1;
-                    }
-                }
-                println!("cleared {removed} job(s) from {}", dir.display());
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("failed to load jobs: {err}");
-                ExitCode::from(1)
-            }
-        },
-        _ => match store.load_all() {
-            Ok(jobs) if jobs.is_empty() => {
-                println!("no jobs in {}", dir.display());
-                ExitCode::SUCCESS
-            }
-            Ok(jobs) => {
-                for job in jobs {
-                    println!(
-                        "{}  {}  {}  {}%",
-                        job.id, job.operation, job.state, job.progress_percent
-                    );
-                }
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("failed to load jobs: {err}");
-                ExitCode::from(1)
-            }
-        },
-    }
-}
-
-fn batch_convert(args: Vec<String>) -> ExitCode {
-    let mut to_ext: Option<String> = None;
-    let mut outdir: Option<PathBuf> = None;
-    let mut force = false;
-    let mut inputs = Vec::new();
-    let mut iter = args.into_iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--to" => to_ext = iter.next(),
-            "--outdir" => outdir = iter.next().map(PathBuf::from),
-            "--force" | "-f" => force = true,
-            _ => inputs.push(PathBuf::from(arg)),
-        }
-    }
-    let Some(ext) = to_ext else {
-        eprintln!("usage: omniform batch <FILE>... --to <EXT> [--outdir <DIR>] [--force]");
-        return ExitCode::from(2);
-    };
-    if inputs.is_empty() {
-        eprintln!("batch requires at least one input file");
-        return ExitCode::from(2);
-    }
-    match execute_batch(&inputs, &ext, outdir.as_deref(), force) {
-        Ok(lines) => {
-            for line in lines {
-                println!("{line}");
-            }
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("batch failed: {err}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn execute_batch(
-    inputs: &[PathBuf],
-    to_ext: &str,
-    outdir: Option<&Path>,
-    force: bool,
-) -> Result<Vec<String>, String> {
-    let ext = to_ext.trim_start_matches('.').to_ascii_lowercase();
-    if ext.is_empty() {
-        return Err("target extension must not be empty".into());
-    }
-    if let Some(dir) = outdir {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let mut summaries = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        let stem = input
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| format!("invalid input filename: {}", input.display()))?;
-        let target_dir = outdir.unwrap_or_else(|| input.parent().unwrap_or_else(|| Path::new(".")));
-        let output = target_dir.join(format!("{stem}.{ext}"));
-        summaries.push(execute_convert(input, &output, force, false)?);
-    }
-    Ok(summaries)
-}
-
-fn dedupe_cmd(args: Vec<String>) -> ExitCode {
-    let mut force = false;
-    let mut positional = Vec::new();
-    for arg in args {
-        if arg == "--force" || arg == "-f" {
-            force = true;
-        } else {
-            positional.push(arg);
-        }
-    }
-    if positional.len() != 2 {
-        eprintln!("usage: omniform dedupe <INPUT> <OUTPUT> [--force]");
-        return ExitCode::from(2);
-    }
-    let input = Path::new(&positional[0]);
-    let output = Path::new(&positional[1]);
-    if input == output {
-        eprintln!("dedupe failed: output path must differ from input path");
-        return ExitCode::from(1);
-    }
-    if output.exists() {
-        if !force {
-            eprintln!("dedupe failed: output already exists: {}", output.display());
-            return ExitCode::from(1);
-        }
-        if let Err(err) = fs::remove_file(output) {
-            eprintln!("dedupe failed: {err}");
-            return ExitCode::from(1);
-        }
-    }
-    match fs::read_to_string(input) {
-        Ok(content) => {
-            let deduped = dedupe_lines(&content);
-            if let Err(err) = atomic_write(output, deduped.as_bytes()) {
-                eprintln!("dedupe failed: {err}");
-                return ExitCode::from(1);
-            }
-            println!("deduplicated {} -> {}", input.display(), output.display());
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("dedupe failed: {err}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn copy_cmd(args: Vec<String>) -> ExitCode {
-    let mut backup = false;
-    let mut positional = Vec::new();
-    for arg in args {
-        if arg == "--backup" {
-            backup = true;
-        } else {
-            positional.push(arg);
-        }
-    }
-    if positional.len() != 2 {
-        eprintln!("usage: omniform copy <INPUT> <OUTPUT> [--backup]");
-        return ExitCode::from(2);
-    }
-    let policy = if backup {
-        OverwritePolicy::BackupThenReplace
-    } else {
-        OverwritePolicy::Never
-    };
-    let plan = match JobPlan::build(
-        Path::new(&positional[0]),
-        Path::new(&positional[1]),
-        EditorOperation::Copy,
-        policy,
-    ) {
-        Ok(plan) => plan,
-        Err(err) => {
-            eprintln!("copy failed: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    match plan.execute_copy() {
-        Ok(()) => {
-            println!("copied {} -> {}", positional[0], positional[1]);
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("copy failed: {err}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn resolve_imagemagick() -> omniform_providers::ImageMagickProvider<SystemCommandRunner> {
-    imagemagick_with_fallback(SystemCommandRunner)
-}
-
-fn edit_cmd(args: Vec<String>) -> ExitCode {
-    let runner = SystemCommandRunner;
-    match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["image", "resize", input, output, geom] => {
-            let p = resolve_imagemagick();
-            match imagemagick_resize(input, output, geom)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("resized {input} -> {output} ({geom})");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("edit image resize failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["image", "crop", input, output, geom] => {
-            let p = resolve_imagemagick();
-            match imagemagick_crop(input, output, geom)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("cropped {input} -> {output} ({geom})");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("edit image crop failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["image", "rotate", input, output, deg] => {
-            let Ok(degrees) = deg.parse::<i32>() else {
-                eprintln!("invalid rotation degrees: {deg}");
-                return ExitCode::from(2);
-            };
-            let p = resolve_imagemagick();
-            match imagemagick_rotate(input, output, degrees)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("rotated {input} -> {output} ({degrees}deg)");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("edit image rotate failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["image", "compress", input, output, qual] => {
-            let Ok(quality) = qual.parse::<u8>() else {
-                eprintln!("invalid quality (1-100): {qual}");
-                return ExitCode::from(2);
-            };
-            let p = resolve_imagemagick();
-            match imagemagick_compress(input, output, quality)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("compressed {input} -> {output} (q={quality})");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("edit image compress failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["image", "flip", input, output, dir] => {
-            let vertical = match *dir {
-                "v" | "vertical" => true,
-                "h" | "horizontal" => false,
-                _ => {
-                    eprintln!("invalid flip direction (expected h|v): {dir}");
-                    return ExitCode::from(2);
-                }
-            };
-            let p = resolve_imagemagick();
-            match imagemagick_flip(input, output, vertical)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("flipped {input} -> {output} ({dir})");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("edit image flip failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["image", "watermark", input, output, label] => {
-            let p = resolve_imagemagick();
-            match imagemagick_watermark(input, output, label)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("watermarked {input} -> {output}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("edit image watermark failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["image", "strip-profile", input, output] => {
-            let p = resolve_imagemagick();
-            match imagemagick_strip_profile(input, output)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("stripped profile {input} -> {output}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("edit image strip-profile failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["image", "apply-profile", input, profile, output] => {
-            let p = resolve_imagemagick();
-            match imagemagick_apply_profile(input, profile, output)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("applied ICC profile {profile}: {input} -> {output}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("edit image apply-profile failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["image", "colorspace", input, output, colorspace] => {
-            let p = resolve_imagemagick();
-            match imagemagick_convert_colorspace(input, output, colorspace)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("converted colorspace {input} -> {output} ({colorspace})");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("edit image colorspace failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["media", "trim", input, output, start, dur] => {
-            let p = ffmpeg("ffmpeg", runner);
-            match ffmpeg_trim(input, output, start, dur)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("trimmed {input} -> {output} ({start}, +{dur})");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("edit media trim failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["media", "extract-frame", input, output, timestamp] => {
-            let p = ffmpeg("ffmpeg", runner);
-            match ffmpeg_extract_frame(input, output, timestamp)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("extracted frame {input} -> {output} (@ {timestamp})");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("edit media extract-frame failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["media", "normalize", input, output] => {
-            let p = ffmpeg("ffmpeg", runner);
-            match ffmpeg_normalize(input, output)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("normalized {input} -> {output}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("edit media normalize failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["media", "crop", input, output, expr] => {
-            let p = ffmpeg("ffmpeg", runner);
-            match ffmpeg_crop(input, output, expr)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("cropped media {input} -> {output} ({expr})");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("edit media crop failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["media", "rotate", input, output, deg] => {
-            let Ok(degrees) = deg.parse::<i32>() else {
-                eprintln!("invalid rotation degrees: {deg}");
-                return ExitCode::from(2);
-            };
-            let p = ffmpeg("ffmpeg", runner);
-            match ffmpeg_rotate(input, output, degrees)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("rotated media {input} -> {output} ({degrees}deg)");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("edit media rotate failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["media", "subtitles", video, subs, output] => {
-            let p = ffmpeg("ffmpeg", runner);
-            match ffmpeg_subtitles(video, subs, output)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("muxed subtitles {subs} into {video} -> {output}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("edit media subtitles failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["pdf", "rotate", input, output, angle, pages] => {
-            let p = qpdf("qpdf", runner);
-            match qpdf_rotate(input, output, angle, pages)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("rotated PDF {input} -> {output} ({angle}:{pages})");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("edit pdf rotate failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["pdf", "extract-pages", input, output, pages] => {
-            let p = qpdf("qpdf", runner);
-            match qpdf_extract_pages(input, output, pages)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("extracted PDF pages {pages} -> {output}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("edit pdf extract-pages failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["pdf", "redact", input, output, page, x, y, w, h, confirm] if *confirm == "--confirm" => {
-            let (Ok(page), Ok(x), Ok(y), Ok(w), Ok(h)) = (
-                page.parse::<u32>(),
-                x.parse::<f64>(),
-                y.parse::<f64>(),
-                w.parse::<f64>(),
-                h.parse::<f64>(),
-            ) else {
-                eprintln!("invalid redaction geometry (expected numeric page x y w h)");
-                return ExitCode::from(2);
-            };
-            let req = PermanentRedactionRequest {
-                targets: vec![RedactionTarget {
-                    page,
-                    bounds: PageBounds {
-                        width: 612.0_f64.max(x + w),
-                        height: 792.0_f64.max(y + h),
-                    },
-                    rect: RedactionRect {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                    },
-                }],
-                confirmed: true,
-                flattened_output: true,
-                allow_annotation_only: false,
-            };
-            if let Err(err) = validate_permanent_redaction(&req) {
-                eprintln!("redaction policy rejected request: {err}");
-                return ExitCode::from(1);
-            }
-            let p = resolve_imagemagick();
-            match imagemagick_redact_flattened(
-                input, output, x as f32, y as f32, w as f32, h as f32,
-            )
-            .map_err(|e| e.to_string())
-            .and_then(|inv| p.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("permanently redacted {input} -> {output} (page {page})");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("edit pdf redact failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        _ => {
-            eprintln!("usage: omniform edit <image <resize|crop|rotate|compress|apply-profile|colorspace> ... | media <trim|normalize> ... | pdf <rotate|extract-pages|redact> ...>");
-            ExitCode::from(2)
-        }
-    }
-}
-
-fn archive_compressor(path: &Path) -> Option<&'static str> {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        Some("gzip")
-    } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
-        Some("bzip2")
-    } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
-        Some("xz")
-    } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
-        Some("zstd")
-    } else {
-        None
-    }
-}
-
-fn decompress_to_temp_tar(archive: &Path, tool: &str) -> Result<PathBuf, String> {
-    let tmp_tar = env::temp_dir().join(format!(
-        "omniform-arc-{}-{}.tar",
-        std::process::id(),
-        archive
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("archive")
-    ));
-    let mut child = std::process::Command::new(tool)
-        .arg("-dc")
-        .arg(archive)
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{tool} unavailable: {e}"))?;
-    let mut output = fs::File::create(&tmp_tar).map_err(|e| e.to_string())?;
-    if let Some(mut stdout) = child.stdout.take() {
-        io::copy(&mut stdout, &mut output).map_err(|e| e.to_string())?;
-    }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    if !status.success() {
-        let _ = fs::remove_file(&tmp_tar);
-        return Err(format!("{tool} decompression failed"));
-    }
-    Ok(tmp_tar)
-}
-
-fn compress_temp_tar(tmp_tar: &Path, out_archive: &Path, tool: &str) -> Result<(), String> {
-    let mut child = std::process::Command::new(tool)
-        .arg("-c")
-        .arg(tmp_tar)
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{tool} unavailable: {e}"))?;
-    let mut output = AtomicOutput::create(out_archive).map_err(|e| e.to_string())?;
-    if let Some(mut stdout) = child.stdout.take() {
-        io::copy(&mut stdout, &mut output).map_err(|e| e.to_string())?;
-    }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(format!("{tool} compression failed"));
-    }
-    output.commit().map_err(|e| e.to_string())
-}
-
-fn rewrite_tar_archive(
-    archive: &Path,
-    additions: &[PathBuf],
-    remove_name: Option<&str>,
-) -> Result<usize, String> {
-    let staging = env::temp_dir().join(format!("omniform-arc-rewrite-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
-    let source_tar = if let Some(tool) = archive_compressor(archive) {
-        decompress_to_temp_tar(archive, tool)?
-    } else {
-        archive.to_path_buf()
-    };
-    let result = (|| {
-        let mut members = extract_tar(&source_tar, &staging, DEFAULT_MAX_EXTRACT_BYTES)
-            .map_err(|e| e.to_string())?;
-        if let Some(target) = remove_name {
-            members.retain(|p| p.file_name().and_then(|n| n.to_str()) != Some(target));
-        }
-        for path in additions {
-            if !path.is_file() {
-                return Err(format!("not a file: {}", path.display()));
-            }
-            members.push(path.clone());
-        }
-        let temp_tar = archive.with_file_name(format!(
-            ".omniform-rewrite-{}-{}.tar",
-            std::process::id(),
-            archive
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("archive")
-        ));
-        let _ = fs::remove_file(&temp_tar);
-        let count = create_tar(&temp_tar, &members).map_err(|e| e.to_string())?;
-        if let Some(tool) = archive_compressor(archive) {
-            compress_temp_tar(&temp_tar, archive, tool)?;
-            let _ = fs::remove_file(&temp_tar);
-        } else {
-            fs::rename(&temp_tar, archive).map_err(|e| e.to_string())?;
-        }
-        Ok(count)
-    })();
-    if source_tar != archive {
-        let _ = fs::remove_file(source_tar);
-    }
-    let _ = fs::remove_dir_all(&staging);
-    result
-}
-
-fn archive_cmd(args: Vec<String>) -> ExitCode {
-    match args.first().map(String::as_str) {
-        Some("create") if args.len() >= 3 => {
-            let out = Path::new(&args[1]);
-            let inputs: Vec<PathBuf> = args[2..].iter().map(PathBuf::from).collect();
-            if let Some(tool) = archive_compressor(out) {
-                let tmp_tar =
-                    env::temp_dir().join(format!("omniform-crt-{}.tar", std::process::id()));
-                let res = create_tar(&tmp_tar, &inputs)
-                    .map_err(|e| e.to_string())
-                    .and_then(|n| compress_temp_tar(&tmp_tar, out, tool).map(|()| n));
-                let _ = fs::remove_file(&tmp_tar);
-                return match res {
-                    Ok(n) => {
-                        println!("archived {n} file(s) -> {}", out.display());
-                        ExitCode::SUCCESS
-                    }
-                    Err(err) => {
-                        eprintln!("archive create failed: {err}");
-                        ExitCode::from(1)
-                    }
-                };
-            }
-            let ext = out
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let res = match ext.as_str() {
-                "tar" => create_tar(out, &inputs),
-                "zip" => create_zip(out, &inputs),
-                "7z" => {
-                    let provider = omniform_providers::ExternalProvider::new(
-                        omniform_providers::ProviderDescriptor {
-                            id: "7z",
-                            display_name: "7-Zip",
-                            executable: "7z",
-                            capabilities: &[],
-                        },
-                        "7z",
-                        SystemCommandRunner,
-                    );
-                    seven_zip_create(&inputs, out)
-                        .map_err(|e| omniform_core::CoreError::InvalidInput(e.to_string()))
-                        .and_then(|inv| {
-                            provider
-                                .execute(&inv)
-                                .map(|_| inputs.len())
-                                .map_err(|e| omniform_core::CoreError::InvalidInput(e.to_string()))
-                        })
-                }
-                _ => {
-                    eprintln!(
-                        "unsupported archive format (use .tar, .zip, .7z, .tar.gz, .tar.bz2, .tar.xz, .tar.zst): {}",
-                        out.display()
-                    );
-                    return ExitCode::from(2);
-                }
-            };
-            match res {
-                Ok(n) => {
-                    println!("archived {n} file(s) -> {}", out.display());
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("archive create failed: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        Some("list") if args.len() == 2 => {
-            let archive = Path::new(&args[1]);
-            if let Some(tool) = archive_compressor(archive) {
-                let res = decompress_to_temp_tar(archive, tool).and_then(|tmp| {
-                    let entries = list_tar(&tmp).map_err(|e| e.to_string());
-                    let _ = fs::remove_file(&tmp);
-                    entries
-                });
-                return match res {
-                    Ok(entries) => {
-                        for e in entries {
-                            println!(
-                                "{:?}\t{} bytes\tsafe={}\t{}",
-                                e.kind, e.size, e.safe, e.name
-                            );
-                        }
-                        ExitCode::SUCCESS
-                    }
-                    Err(err) => {
-                        eprintln!("archive list failed: {err}");
-                        ExitCode::from(1)
-                    }
-                };
-            }
-            let ext = archive
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let res = match ext.as_str() {
-                "tar" => list_tar(archive),
-                "zip" => list_zip(archive),
-                "7z" | "rar" => list_external_archive(archive, &ext)
-                    .map_err(omniform_core::CoreError::InvalidInput),
-                _ => {
-                    eprintln!("unsupported archive format: {}", archive.display());
-                    return ExitCode::from(2);
-                }
-            };
-            match res {
-                Ok(entries) => {
-                    for e in entries {
-                        println!(
-                            "{:?}\t{} bytes\tsafe={}\t{}",
-                            e.kind, e.size, e.safe, e.name
-                        );
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("archive list failed: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        Some("extract") if args.len() == 3 => {
-            let archive = Path::new(&args[1]);
-            let dest = Path::new(&args[2]);
-            if let Some(tool) = archive_compressor(archive) {
-                let res = decompress_to_temp_tar(archive, tool).and_then(|tmp| {
-                    let files = extract_tar(&tmp, dest, DEFAULT_MAX_EXTRACT_BYTES)
-                        .map_err(|e| e.to_string());
-                    let _ = fs::remove_file(&tmp);
-                    files
-                });
-                return match res {
-                    Ok(files) => {
-                        println!("extracted {} file(s) -> {}", files.len(), dest.display());
-                        ExitCode::SUCCESS
-                    }
-                    Err(err) => {
-                        eprintln!("archive extract failed: {err}");
-                        ExitCode::from(1)
-                    }
-                };
-            }
-            let ext = archive
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let res = match ext.as_str() {
-                "tar" => extract_tar(archive, dest, DEFAULT_MAX_EXTRACT_BYTES),
-                "zip" => extract_zip(archive, dest, DEFAULT_MAX_EXTRACT_BYTES),
-                "7z" | "rar" => extract_external_archive(archive, dest, &ext)
-                    .map_err(omniform_core::CoreError::InvalidInput),
-                _ => {
-                    eprintln!("unsupported archive format: {}", archive.display());
-                    return ExitCode::from(2);
-                }
-            };
-            match res {
-                Ok(files) => {
-                    println!("extracted {} file(s) -> {}", files.len(), dest.display());
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("archive extract failed: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        Some("add") if args.len() >= 3 => {
-            let archive = Path::new(&args[1]);
-            let additions: Vec<PathBuf> = args[2..].iter().map(PathBuf::from).collect();
-            let res = rewrite_tar_archive(archive, &additions, None);
-            match res {
-                Ok(n) => {
-                    println!("rewrote archive {} ({n} member(s))", archive.display());
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("archive add failed: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        Some("remove") if args.len() == 3 => {
-            let archive = Path::new(&args[1]);
-            let target = &args[2];
-            let res = rewrite_tar_archive(archive, &[], Some(target));
-            match res {
-                Ok(n) => {
-                    println!(
-                        "removed '{target}' from {} ({n} member(s) left)",
-                        archive.display()
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("archive remove failed: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        _ => {
-            eprintln!("usage: omniform archive <create <OUT.(tar|zip|tar.gz|tar.bz2|tar.xz|tar.zst)> <FILE>... | list <ARCHIVE> | extract <ARCHIVE> <DIR> | add <ARCHIVE.tar> <FILE>... | remove <ARCHIVE.tar> <MEMBER>>");
-            ExitCode::from(2)
-        }
-    }
-}
-
-fn list_external_archive(
-    archive: &Path,
-    ext: &str,
-) -> Result<Vec<omniform_core::archive::ArchiveEntry>, String> {
-    let (program, args): (&str, Vec<String>) = if ext == "7z" {
-        (
-            "7z",
-            vec!["l".into(), "-slt".into(), archive.display().to_string()],
-        )
-    } else {
-        ("unrar", vec!["lb".into(), archive.display().to_string()])
-    };
-    let out = std::process::Command::new(program)
-        .args(args)
-        .output()
-        .map_err(|e| format!("{program} unavailable: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let names = if ext == "7z" {
-        text.lines()
-            .filter_map(|line| line.strip_prefix("Path = "))
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    } else {
-        text.lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
-    names
-        .into_iter()
-        .map(|name| {
-            let safe = omniform_core::archive::validate_member_name(&name).is_ok();
-            if !safe {
-                return Err(format!("unsafe archive member: {name}"));
-            }
-            Ok(omniform_core::archive::ArchiveEntry {
-                name,
-                size: 0,
-                kind: omniform_core::archive::EntryKind::File,
-                safe: true,
-            })
-        })
-        .collect()
-}
-
-fn extract_external_archive(
-    archive: &Path,
-    dest: &Path,
-    ext: &str,
-) -> Result<Vec<PathBuf>, String> {
-    let entries = list_external_archive(archive, ext)?;
-    fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-    let output = if ext == "7z" {
-        seven_zip_extract(archive, dest).map_err(|e| e.to_string())?
-    } else {
-        unrar_extract(archive, dest).map_err(|e| e.to_string())?
-    };
-    let program = if ext == "7z" { "7z" } else { "unrar" };
-    let out = std::process::Command::new(program)
-        .args(output.args)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    Ok(entries
-        .into_iter()
-        .map(|e| dest.join(e.name))
-        .filter(|p| p.exists())
-        .collect())
-}
-
-fn duplicates_cmd(args: Vec<String>) -> ExitCode {
-    if args.is_empty() {
-        eprintln!("usage: omniform duplicates <FILE_OR_DIR>...");
-        return ExitCode::from(2);
-    }
-    let mut files = Vec::new();
-    for raw in args {
-        let p = PathBuf::from(raw);
-        if p.is_dir() {
-            if let Ok(entries) = fs::read_dir(&p) {
-                for entry in entries.flatten() {
-                    if entry.path().is_file() {
-                        files.push(entry.path());
-                    }
-                }
-            }
-        } else {
-            files.push(p);
-        }
-    }
-    match find_duplicates(&files) {
-        Ok(groups) if groups.is_empty() => {
-            println!("no duplicate files found ({} scanned)", files.len());
-            ExitCode::SUCCESS
-        }
-        Ok(groups) => {
-            for (digest, paths) in groups {
-                println!("sha256:{digest}");
-                for path in paths {
-                    println!("  {}", path.display());
-                }
-            }
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("duplicates failed: {err}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn pdf_cmd(args: Vec<String>) -> ExitCode {
-    let provider = qpdf("qpdf", SystemCommandRunner);
-    match args.first().map(String::as_str) {
-        Some("check") if args.len() == 2 => match qpdf_check(&args[1])
-            .map_err(|e| e.to_string())
-            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
-        {
-            Ok(out) => {
-                println!(
-                    "pdf check ok{}",
-                    if out.stdout.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {}", out.stdout.trim())
-                    }
-                );
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("pdf check failed: {err}");
-                ExitCode::from(1)
-            }
-        },
-        Some("merge") if args.len() >= 3 => {
-            let out_path = Path::new(&args[1]);
-            let inputs: Vec<&str> = args[2..].iter().map(String::as_str).collect();
-            match qpdf_merge(&inputs, out_path)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("merged {} PDF(s) -> {}", inputs.len(), out_path.display());
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("pdf merge failed: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        Some("compress") if args.len() == 3 => match qpdf_compress(&args[1], &args[2])
-            .map_err(|e| e.to_string())
-            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
-        {
-            Ok(_) => {
-                println!("compressed PDF {} -> {}", args[1], args[2]);
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("pdf compress failed: {err}");
-                ExitCode::from(1)
-            }
-        },
-        Some("encrypt") if args.len() == 5 => {
-            match qpdf_encrypt(&args[1], &args[2], &args[3], &args[4])
-                .map_err(|e| e.to_string())
-                .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("encrypted PDF {} -> {}", args[1], args[2]);
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("pdf encrypt failed: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        Some("decrypt") if args.len() == 4 => match qpdf_decrypt(&args[1], &args[2], &args[3])
-            .map_err(|e| e.to_string())
-            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
-        {
-            Ok(_) => {
-                println!("decrypted PDF {} -> {}", args[1], args[2]);
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("pdf decrypt failed: {err}");
-                ExitCode::from(1)
-            }
-        },
-        Some("split") if args.len() == 3 => match qpdf_split(&args[1], &args[2])
-            .map_err(|e| e.to_string())
-            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
-        {
-            Ok(_) => {
-                println!("split PDF {} -> {}", args[1], args[2]);
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("pdf split failed: {err}");
-                ExitCode::from(1)
-            }
-        },
-        Some("reorder") if args.len() == 4 => match qpdf_reorder(&args[1], &args[2], &args[3])
-            .map_err(|e| e.to_string())
-            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
-        {
-            Ok(_) => {
-                println!("reordered PDF {} -> {} ({})", args[1], args[2], args[3]);
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("pdf reorder failed: {err}");
-                ExitCode::from(1)
-            }
-        },
-        Some("inspect-json") if args.len() == 2 => match qpdf_json_inspect(&args[1])
-            .map_err(|e| e.to_string())
-            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
-        {
-            Ok(out) => {
-                println!("{}", out.stdout);
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("pdf inspect-json failed: {err}");
-                ExitCode::from(1)
-            }
-        },
-        Some("inspect-annotations") if args.len() == 2 => {
-            match qpdf_form_annotation_inspect(&args[1])
-                .map_err(|e| e.to_string())
-                .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(out) => {
-                    println!("{}", out.stdout);
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("pdf annotation inspection failed: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        Some("clean") if args.len() == 3 => match mutool_clean_pdf(&args[1], &args[2])
-            .map_err(|e| e.to_string())
-            .and_then(|inv| {
-                let p = mutool_provider("mutool", SystemCommandRunner);
-                p.execute(&inv).map_err(|e| e.to_string())
-            }) {
-            Ok(_) => {
-                println!("cleaned PDF {} -> {}", args[1], args[2]);
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("pdf clean failed: {err}");
-                ExitCode::from(1)
-            }
-        },
-        Some("ocr") if args.len() == 3 => {
-            let inv = match tesseract_ocr_pdf(&args[1], &args[2]) {
-                Ok(i) => i,
-                Err(err) => {
-                    eprintln!("pdf ocr failed: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-            match std::process::Command::new("tesseract")
-                .args(&inv.args)
-                .output()
-            {
-                Ok(out) if out.status.success() => {
-                    println!("ocr PDF {}.pdf generated", args[2]);
-                    ExitCode::SUCCESS
-                }
-                Ok(out) => {
-                    eprintln!(
-                        "pdf ocr failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    );
-                    ExitCode::from(1)
-                }
-                Err(err) => {
-                    eprintln!("pdf ocr unavailable (tesseract not installed): {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        Some("ocrmypdf") if args.len() == 3 => match ocrmypdf(&args[1], &args[2])
-            .map_err(|e| e.to_string())
-            .and_then(|inv| {
-                std::process::Command::new("ocrmypdf")
-                    .args(inv.args)
-                    .output()
-                    .map_err(|e| e.to_string())
-            }) {
-            Ok(out) if out.status.success() => {
-                println!("OCR/PDF-A written to {}", args[2]);
-                ExitCode::SUCCESS
-            }
-            Ok(out) => {
-                eprintln!("ocrmypdf failed: {}", String::from_utf8_lossy(&out.stderr));
-                ExitCode::from(1)
-            }
-            Err(err) => {
-                eprintln!("ocrmypdf failed: {err}");
-                ExitCode::from(1)
-            }
-        },
-        Some("fill-form") if args.len() == 4 || args.len() == 5 => {
-            let flatten = args.len() == 5 && args[4] == "--flatten";
-            match pdftk_fill_form(&args[1], &args[2], &args[3], flatten)
-                .map_err(|e| e.to_string())
-                .and_then(|inv| {
-                    std::process::Command::new("pdftk")
-                        .args(inv.args)
-                        .output()
-                        .map_err(|e| e.to_string())
-                }) {
-                Ok(out) if out.status.success() => {
-                    println!("filled PDF written to {}", args[3]);
-                    ExitCode::SUCCESS
-                }
-                Ok(out) => {
-                    eprintln!("pdftk failed: {}", String::from_utf8_lossy(&out.stderr));
-                    ExitCode::from(1)
-                }
-                Err(err) => {
-                    eprintln!("pdftk failed: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        Some("validate-pdfa") if args.len() == 2 => match verapdf_validate(&args[1])
-            .map_err(|e| e.to_string())
-            .and_then(|inv| {
-                std::process::Command::new("verapdf")
-                    .args(inv.args)
-                    .output()
-                    .map_err(|e| e.to_string())
-            }) {
-            Ok(out) if out.status.success() => {
-                print!("{}", String::from_utf8_lossy(&out.stdout));
-                ExitCode::SUCCESS
-            }
-            Ok(out) => {
-                eprintln!("veraPDF failed: {}", String::from_utf8_lossy(&out.stderr));
-                ExitCode::from(1)
-            }
-            Err(err) => {
-                eprintln!("veraPDF failed: {err}");
-                ExitCode::from(1)
-            }
-        },
-        _ => {
-            eprintln!("usage: omniform pdf <check <FILE> | inspect-json <FILE> | inspect-annotations <FILE> | clean <IN.pdf> <OUT.pdf> | ocr ... | ocrmypdf ... | fill-form ... | validate-pdfa ... | merge ...>");
-            ExitCode::from(2)
-        }
-    }
-}
-
-fn media_cmd(args: Vec<String>) -> ExitCode {
-    let provider = ffmpeg("ffmpeg", SystemCommandRunner);
-    match args.first().map(String::as_str) {
-        Some("extract-audio") if args.len() == 3 => match ffmpeg_extract_audio(&args[1], &args[2])
-            .map_err(|e| e.to_string())
-            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
-        {
-            Ok(_) => {
-                println!("extracted audio {} -> {}", args[1], args[2]);
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("extract-audio failed: {err}");
-                ExitCode::from(1)
-            }
-        },
-        Some("probe") if args.len() == 2 => {
-            let ffprobe = ffmpeg("ffprobe", SystemCommandRunner);
-            match ffmpeg_probe(&args[1])
-                .map_err(|e| e.to_string())
-                .and_then(|inv| ffprobe.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(out) => {
-                    println!("{}", out.stdout);
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("media probe failed: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        Some("merge") if args.len() >= 4 => {
-            let inputs: Vec<&str> = args[1..args.len() - 1].iter().map(String::as_str).collect();
-            match ffmpeg_merge(&inputs, &args[args.len() - 1])
-                .map_err(|e| e.to_string())
-                .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!(
-                        "merged {} input(s) -> {}",
-                        inputs.len(),
-                        args[args.len() - 1]
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("media merge failed: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        Some("loudness") if args.len() == 2 => match ffmpeg_loudness_measure(&args[1])
-            .map_err(|e| e.to_string())
-            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
-        {
-            Ok(out) => {
-                print!("{}", out.stderr);
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("loudness measurement failed: {err}");
-                ExitCode::from(1)
-            }
-        },
-        Some("normalize-measured") if args.len() == 4 => {
-            match ffmpeg_normalize_with_measurement(&args[1], &args[2], &args[3])
-                .map_err(|e| e.to_string())
-                .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("normalized {} -> {}", args[1], args[2]);
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("measured normalization failed: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        Some("hardware-encode") if args.len() == 4 => {
-            match ffmpeg_hardware_encode(&args[1], &args[2], &args[3])
-                .map_err(|e| e.to_string())
-                .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("hardware-encoded {} -> {}", args[1], args[2]);
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("hardware encoding failed: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        _ => {
-            eprintln!("usage: omniform media <extract-audio <IN> <OUT> | probe <IN> | merge <IN1> <IN2>... <OUT> | loudness <IN> | normalize-measured <IN> <OUT> <MEASUREMENT> | hardware-encode <IN> <OUT> <ENCODER>>");
-            ExitCode::from(2)
-        }
-    }
-}
-
-fn metadata_cmd(args: Vec<String>) -> ExitCode {
-    let provider = exiftool("exiftool", SystemCommandRunner);
-    match args.first().map(String::as_str) {
-        Some("inspect") if args.len() == 2 => match exiftool_inspect(&args[1])
-            .map_err(|e| e.to_string())
-            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
-        {
-            Ok(out) => {
-                println!("{}", out.stdout);
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("metadata inspect failed: {err}");
-                ExitCode::from(1)
-            }
-        },
-        Some("strip") if args.len() == 3 => match exiftool_strip_metadata(&args[1], &args[2])
-            .map_err(|e| e.to_string())
-            .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
-        {
-            Ok(_) => {
-                println!("stripped metadata {} -> {}", args[1], args[2]);
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("metadata strip failed: {err}");
-                ExitCode::from(1)
-            }
-        },
-        Some("set") if args.len() == 6 => {
-            match exiftool_set_metadata(&args[1], &args[2], &args[3], &args[4], &args[5])
-                .map_err(|e| e.to_string())
-                .and_then(|inv| provider.execute(&inv).map_err(|e| e.to_string()))
-            {
-                Ok(_) => {
-                    println!("metadata written {} -> {}", args[1], args[2]);
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("metadata set failed: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        _ => {
-            eprintln!("usage: omniform metadata <inspect <FILE> | strip <IN> <OUT> | set <IN> <OUT> <TITLE> <AUTHOR> <DESCRIPTION>>");
-            ExitCode::from(2)
-        }
-    }
-}
-
-fn default_plugins_dir() -> PathBuf {
-    env::var_os("OMNIFORM_PLUGINS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| env::temp_dir().join("omniform-plugins"))
-}
-
-fn plugin_cmd(args: Vec<String>) -> ExitCode {
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    match refs.as_slice() {
-        ["validate", path] => {
-            let raw = match fs::read_to_string(path) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("failed to read plugin manifest: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-            match PluginManifest::from_json(&raw) {
-                Ok(manifest) => {
-                    println!(
-                        "plugin valid: {} v{} ({} permission(s))",
-                        manifest.id,
-                        manifest.version,
-                        manifest.permissions.len()
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("invalid plugin manifest: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["install", path, rest @ ..] => {
-            let mut dir = default_plugins_dir();
-            let mut approved_names: Vec<&str> = Vec::new();
-            let mut yes = false;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i] {
-                    "--dir" if i + 1 < rest.len() => {
-                        dir = PathBuf::from(rest[i + 1]);
-                        i += 2
-                    }
-                    "--approve" if i + 1 < rest.len() => {
-                        approved_names.extend(rest[i + 1].split(','));
-                        i += 2
-                    }
-                    "--yes" => {
-                        yes = true;
-                        i += 1
-                    }
-                    _ => {
-                        eprintln!("usage: omniform plugin install <MANIFEST_JSON> [--dir <DIR>] [--approve PERM,...] [--yes]");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            let raw = match fs::read_to_string(path) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("failed to read plugin manifest: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-            let manifest = match PluginManifest::from_json(&raw) {
-                Ok(m) => m,
-                Err(err) => {
-                    eprintln!("invalid plugin manifest: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-            if manifest.api_version != "1" {
-                eprintln!(
-                    "incompatible plugin api_version '{}' (expected '1')",
-                    manifest.api_version
-                );
-                return ExitCode::from(1);
-            }
-            let approved = if yes {
-                manifest.permissions.clone()
-            } else {
-                approved_names
-                    .into_iter()
-                    .filter_map(|x| match x {
-                        "read_files" => Some(Permission::ReadFiles),
-                        "write_files" => Some(Permission::WriteFiles),
-                        "execute_processes" => Some(Permission::ExecuteProcesses),
-                        "network" => Some(Permission::Network),
-                        "read_metadata" => Some(Permission::ReadMetadata),
-                        "write_metadata" => Some(Permission::WriteMetadata),
-                        "access_clipboard" => Some(Permission::AccessClipboard),
-                        "use_ai_models" => Some(Permission::UseAiModels),
-                        _ => None,
-                    })
-                    .collect()
-            };
-            if !manifest.permissions.is_subset(&approved) {
-                let missing = manifest
-                    .permissions
-                    .difference(&approved)
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                eprintln!("permission prompt: plugin requests [{missing}]; rerun with --approve {missing} or --yes");
-                return ExitCode::from(3);
-            }
-            let store = match PluginStore::new(&dir) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("failed to open plugin store: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-            let entry = Path::new(path)
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(&manifest.entrypoint);
-            if !entry.is_file() {
-                eprintln!("plugin entrypoint is missing: {}", entry.display());
-                return ExitCode::from(1);
-            }
-            let dest_dir = match store.install(manifest.clone(), Path::new(path), &approved) {
-                Ok(p) => p,
-                Err(err) => {
-                    eprintln!("plugin install failed: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-            let dest_file = dest_dir.join("manifest.json");
-            println!(
-                "installed plugin {} v{} -> {}",
-                manifest.id,
-                manifest.version,
-                dest_file.display()
-            );
-            ExitCode::SUCCESS
-        }
-        ["list", rest @ ..] => {
-            let dir = match rest {
-                ["--dir", d] => PathBuf::from(d),
-                [] => default_plugins_dir(),
-                _ => {
-                    eprintln!("usage: omniform plugin list [--dir <DIR>]");
-                    return ExitCode::from(2);
-                }
-            };
-            let Ok(entries) = fs::read_dir(&dir) else {
-                println!("no plugins installed in {}", dir.display());
-                return ExitCode::SUCCESS;
-            };
-            let mut count = 0usize;
-            for entry in entries.flatten() {
-                let manifest_path = entry.path().join("manifest.json");
-                if let Ok(raw) = fs::read_to_string(&manifest_path) {
-                    if let Ok(m) = PluginManifest::from_json(&raw) {
-                        println!(
-                            "{}  v{}  api={}  perms={}",
-                            m.id,
-                            m.version,
-                            m.api_version,
-                            m.permissions.len()
-                        );
-                        count += 1;
-                    }
-                }
-            }
-            if count == 0 {
-                println!("no plugins installed in {}", dir.display());
-            }
-            ExitCode::SUCCESS
-        }
-        ["remove", id, rest @ ..] => {
-            let dir = match rest {
-                ["--dir", d] => PathBuf::from(d),
-                [] => default_plugins_dir(),
-                _ => {
-                    eprintln!("usage: omniform plugin remove <PLUGIN_ID> [--dir <DIR>]");
-                    return ExitCode::from(2);
-                }
-            };
-            let target = dir.join(id);
-            if !target.exists() {
-                eprintln!("plugin not installed: {id}");
-                return ExitCode::from(1);
-            }
-            match fs::remove_dir_all(&target) {
-                Ok(()) => {
-                    println!("removed plugin {id}");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("failed to remove plugin {id}: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["run", id, rest @ ..] => {
-            let dir = match rest {
-                ["--dir", d, args @ ..] => (PathBuf::from(d), args),
-                [] => (default_plugins_dir(), &[][..]),
-                _ => {
-                    eprintln!("usage: omniform plugin run <PLUGIN_ID> [--dir <DIR>] [ARGS...]");
-                    return ExitCode::from(2);
-                }
-            };
-            let manifest_path = dir.0.join(id).join("manifest.json");
-            let manifest = match fs::read_to_string(&manifest_path)
-                .ok()
-                .and_then(|x| PluginManifest::from_json(&x).ok())
-            {
-                Some(m) => m,
-                None => {
-                    eprintln!("plugin not installed: {id}");
-                    return ExitCode::from(1);
-                }
-            };
-            let Some(runtime) = WasmRuntime::discover() else {
-                eprintln!(
-                    "no WASM runtime available; install wasmtime or set OMNIFORM_WASM_RUNTIME"
-                );
-                return ExitCode::from(1);
-            };
-            let store = match PluginStore::new(&dir.0) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("plugin store failed: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-            match runtime.execute_plugin(
-                &store,
-                &manifest,
-                &dir.1.iter().map(|x| (*x).to_string()).collect::<Vec<_>>(),
-                std::time::Duration::from_secs(30),
-            ) {
-                Ok(out) => {
-                    print!("{out}");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("plugin execution failed: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        _ => {
-            eprintln!("usage: omniform plugin <validate <JSON> | install <JSON> [--dir <DIR>] | list [--dir <DIR>] | remove <ID> [--dir <DIR>] | run <ID> [--dir <DIR>]>");
-            ExitCode::from(2)
-        }
-    }
-}
-
-fn ai_config_dir() -> PathBuf {
-    env::var_os("OMNIFORM_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| env::temp_dir().join("omniform-ai-config"))
-}
-
-fn ai_models_dir() -> PathBuf {
-    env::var_os("OMNIFORM_MODELS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| ai_config_dir().join("models"))
-}
-
-fn ai_cmd(args: Vec<String>) -> ExitCode {
-    use omniform_local_ai::catalog::{builtin_catalog, find_model, is_model_installed};
-    use omniform_local_ai::plan::ActionPlan;
-    use omniform_local_ai::providers::{
-        ApiCompatibility, CredentialBackend, Locality, NativeCredentialStore, ProviderStore,
-        RemoteProviderConfig,
-    };
-    use omniform_local_ai::runtimes::probe_all_runtimes;
-    use std::io::Read;
-
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    match refs.as_slice() {
-        ["models"] => {
-            let models_dir = ai_models_dir();
-            for m in builtin_catalog() {
-                let installed = is_model_installed(&m, &models_dir);
-                println!(
-                    "{:<22} {:<20} {:<15} {:<12} installed={}  {}",
-                    m.id,
-                    m.display_name,
-                    m.runtime.as_str(),
-                    m.tier.as_str(),
-                    installed,
-                    m.role
-                );
-            }
-            ExitCode::SUCCESS
-        }
-        ["models", "--installed"] => {
-            let models_dir = ai_models_dir();
-            let mut count = 0usize;
-            for m in builtin_catalog() {
-                if is_model_installed(&m, &models_dir) {
-                    println!("{}  {}  {}", m.id, m.display_name, m.runtime.as_str());
-                    count += 1;
-                }
-            }
-            if count == 0 {
-                println!("no local models installed in {}", models_dir.display());
-            }
-            ExitCode::SUCCESS
-        }
-        ["models", "inspect", id] => match find_model(id) {
-            Some(m) => {
-                let installed = is_model_installed(&m, &ai_models_dir());
-                println!(
-                    "id: {}\ndisplay_name: {}\nfamily: {}\nrole: {}\nruntime: {}\ntier: {}\nlicense: {}\nsource_url: {}\nmin_memory_mb: {}\ncpu: {}\ngpu: {}\ncontext_limit: {}\noffline_policy: {}\ninstalled: {}",
-                    m.id,
-                    m.display_name,
-                    m.family,
-                    m.role,
-                    m.runtime.as_str(),
-                    m.tier.as_str(),
-                    m.license,
-                    m.source_url,
-                    m.min_memory_mb,
-                    m.cpu_requirements,
-                    m.gpu_requirements,
-                    m.context_limit.map(|c| c.to_string()).unwrap_or_else(|| "n/a".into()),
-                    m.offline_policy,
-                    installed
-                );
-                ExitCode::SUCCESS
-            }
-            None => {
-                eprintln!("unknown model id: {id}");
-                ExitCode::from(1)
-            }
-        },
-        ["runtimes"] => {
-            for rt in probe_all_runtimes() {
-                println!(
-                    "{:<14} available={}  {}",
-                    rt.runtime_id, rt.available, rt.detail
-                );
-            }
-            ExitCode::SUCCESS
-        }
-        ["plan", sub @ ("validate" | "explain"), path] => {
-            let raw = match fs::read_to_string(path) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("failed to read action plan: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-            let plan = match ActionPlan::from_json(&raw) {
-                Ok(p) => p,
-                Err(err) => {
-                    eprintln!("invalid action plan: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-            if let Err(err) = plan.validate(None, false) {
-                eprintln!("action plan rejected: {err}");
-                return ExitCode::from(1);
-            }
-            if *sub == "explain" {
-                println!("{}", plan.explain());
-            } else {
-                println!("action plan valid: {} ({})", plan.operation, plan.input);
-            }
-            ExitCode::SUCCESS
-        }
-        ["plan", "run", rest @ ..] => {
-            let mut model = None;
-            let mut prompt = None;
-            let mut approved_root = None;
-            let mut i = 0usize;
-            while i < rest.len() {
-                match rest[i] {
-                    "--model" if i + 1 < rest.len() => {
-                        model = Some(PathBuf::from(rest[i + 1]));
-                        i += 2;
-                    }
-                    "--prompt" if i + 1 < rest.len() => {
-                        prompt = Some(rest[i + 1].to_string());
-                        i += 2;
-                    }
-                    "--root" if i + 1 < rest.len() => {
-                        approved_root = Some(PathBuf::from(rest[i + 1]));
-                        i += 2;
-                    }
-                    other => {
-                        eprintln!("unknown option: {other}");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            let (Some(model), Some(prompt)) = (model, prompt) else {
-                eprintln!("usage: omniform ai plan run --model <GGUF> --prompt <TEXT> [--root <DIR>]");
-                return ExitCode::from(2);
-            };
-            let manifest = ModelManifest {
-                id: "cli-llama-planner".into(),
-                display_name: "CLI llama.cpp planner".into(),
-                version: "1".into(),
-                format: ModelFormat::Gguf,
-                artifact: model,
-                sha256: None,
-                capabilities: vec![ModelCapability {
-                    task: Task::ActionPlanning,
-                    input_mime: "text/plain",
-                    output_kind: "application/json",
-                }],
-                resources: ResourceLimits::conservative(),
-                offline_only: true,
-            };
-            let planner = match LlamaCppPlanner::new(manifest) {
-                Ok(planner) => planner,
-                Err(error) => {
-                    eprintln!("local planner rejected: {error}");
-                    return ExitCode::from(1);
-                }
-            };
-            match planner.plan(
-                &prompt,
-                ResourceRequest {
-                    memory_bytes: 256 * 1024 * 1024,
-                    cpu_threads: 2,
-                    input_bytes: 1,
-                    output_bytes: 64 * 1024,
-                    duration_seconds: 300,
-                },
-                approved_root.as_deref(),
-            ) {
-                Ok(plan) => {
-                    println!("{}", plan.explain());
-                    ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("local planner failed: {error}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["providers"] => {
-            let store = match ProviderStore::new(ai_config_dir()) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("failed to open AI provider store: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-            match store.load_all() {
-                Ok(list) if list.is_empty() => {
-                    println!("no AI providers configured");
-                    ExitCode::SUCCESS
-                }
-                Ok(list) => {
-                    for p in list {
-                        println!(
-                            "{}  {}  {}  model={}  enabled={}  network_permitted={}  cred_ref={}",
-                            p.provider_id,
-                            p.api_type.as_str(),
-                            p.locality.as_str(),
-                            p.model_id,
-                            p.enabled,
-                            p.network_permitted,
-                            p.credential_ref
-                        );
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("failed to load AI providers: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["provider", "add", rest @ ..] => {
-            if rest
-                .iter()
-                .any(|a| *a == "--api-key" || a.starts_with("--api-key="))
-            {
-                eprintln!(
-                    "refusing API key on command line; use OMNIFORM_AI_API_KEY env var or --stdin"
-                );
-                return ExitCode::from(2);
-            }
-            let mut id = None;
-            let mut name = None;
-            let mut endpoint = None;
-            let mut model = None;
-            let mut api_type = ApiCompatibility::OpenAiCompatible;
-            let mut network_permitted = false;
-            let mut use_stdin = false;
-            let mut i = 0usize;
-            while i < rest.len() {
-                match rest[i] {
-                    "--id" if i + 1 < rest.len() => {
-                        id = Some(rest[i + 1].to_string());
-                        i += 2;
-                    }
-                    "--name" if i + 1 < rest.len() => {
-                        name = Some(rest[i + 1].to_string());
-                        i += 2;
-                    }
-                    "--endpoint" if i + 1 < rest.len() => {
-                        endpoint = Some(rest[i + 1].to_string());
-                        i += 2;
-                    }
-                    "--model" if i + 1 < rest.len() => {
-                        model = Some(rest[i + 1].to_string());
-                        i += 2;
-                    }
-                    "--api-type" if i + 1 < rest.len() => {
-                        let Some(parsed) = ApiCompatibility::parse(rest[i + 1]) else {
-                            eprintln!("unsupported api-type: {}", rest[i + 1]);
-                            return ExitCode::from(2);
-                        };
-                        api_type = parsed;
-                        i += 2;
-                    }
-                    "--network-permitted" => {
-                        network_permitted = true;
-                        i += 1;
-                    }
-                    "--stdin" => {
-                        use_stdin = true;
-                        i += 1;
-                    }
-                    other => {
-                        eprintln!("unknown option: {other}");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            let (Some(provider_id), Some(endpoint), Some(model_id)) = (id, endpoint, model) else {
-                eprintln!("usage: omniform ai provider add --id <ID> --endpoint <URL> --model <MODEL> [--name <NAME>] [--api-type <TYPE>] [--network-permitted] [--stdin]");
-                return ExitCode::from(2);
-            };
-            let locality = if matches!(
-                api_type,
-                ApiCompatibility::Ollama | ApiCompatibility::LmStudio
-            ) {
-                Locality::Local
-            } else {
-                Locality::Remote
-            };
-            let cred_ref = RemoteProviderConfig::credential_ref_for(api_type, &provider_id);
-            let secret = if use_stdin {
-                let mut buf = String::new();
-                if let Err(err) = std::io::stdin().read_to_string(&mut buf) {
-                    eprintln!("failed to read API key from stdin: {err}");
-                    return ExitCode::from(1);
-                }
-                Some(buf.trim().to_string())
-            } else {
-                env::var("OMNIFORM_AI_API_KEY")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-            };
-            if let Some(key) = secret {
-                if let Err(err) = NativeCredentialStore.store(&cred_ref, &key) {
-                    eprintln!("failed to store credential in OS keyring: {err}");
-                    return ExitCode::from(1);
-                }
-            }
-            let cfg = RemoteProviderConfig {
-                display_name: name.unwrap_or_else(|| provider_id.clone()),
-                provider_id,
-                endpoint,
-                model_id,
-                api_type,
-                credential_ref: cred_ref,
-                locality,
-                enabled: true,
-                network_permitted,
-                max_requests_per_min: None,
-            };
-            let store = match ProviderStore::new(ai_config_dir()) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("failed to open AI provider store: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-            match store.upsert(cfg) {
-                Ok(()) => {
-                    println!("saved AI provider configuration (credential stored securely)");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("failed to save AI provider: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["provider", sub @ ("status" | "test" | "remove" | "revoke"), id] => {
-            let store = match ProviderStore::new(ai_config_dir()) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("failed to open AI provider store: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-            let list = match store.load_all() {
-                Ok(l) => l,
-                Err(err) => {
-                    eprintln!("failed to load AI providers: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-            let Some(cfg) = list.into_iter().find(|p| p.provider_id == *id) else {
-                eprintln!("unknown AI provider: {id}");
-                return ExitCode::from(1);
-            };
-            match *sub {
-                "status" => {
-                    let cred_present = NativeCredentialStore
-                        .exists(&cfg.credential_ref)
-                        .unwrap_or(false);
-                    println!(
-                        "id={} api={} locality={} enabled={} network_permitted={} credential_present={}",
-                        cfg.provider_id,
-                        cfg.api_type.as_str(),
-                        cfg.locality.as_str(),
-                        cfg.enabled,
-                        cfg.network_permitted,
-                        cred_present
-                    );
-                    ExitCode::SUCCESS
-                }
-                "test" => {
-                    use omniform_local_ai::providers::{
-                        probe_remote_endpoint, ConsentLedger, ConsentPrompt,
-                    };
-                    let prompt = ConsentPrompt {
-                        provider_id: cfg.provider_id.clone(),
-                        model_id: cfg.model_id.clone(),
-                        endpoint: cfg.endpoint.clone(),
-                        locality: cfg.locality,
-                        possible_cost: if matches!(
-                            cfg.locality,
-                            omniform_local_ai::providers::Locality::Local
-                        ) {
-                            "local (no API fee)".into()
-                        } else {
-                            "metered by user API key".into()
-                        },
-                        data_summary: "models endpoint metadata probe only (no file upload)".into(),
-                        network_permitted: cfg.network_permitted,
-                    };
-                    println!("{}", prompt.format_summary());
-                    let ledger = ConsentLedger::default();
-                    match probe_remote_endpoint(&cfg, &NativeCredentialStore, &ledger, true) {
-                        Ok(msg) => {
-                            println!("provider '{}' {msg}", cfg.provider_id);
-                            ExitCode::SUCCESS
-                        }
-                        Err(err) => {
-                            eprintln!("provider '{}' test failed: {err}", cfg.provider_id);
-                            ExitCode::from(1)
-                        }
-                    }
-                }
-                "revoke" => {
-                    let _ = NativeCredentialStore.delete(&cfg.credential_ref);
-                    let mut updated = cfg;
-                    updated.network_permitted = false;
-                    if let Err(err) = store.upsert(updated) {
-                        eprintln!("failed to revoke provider: {err}");
-                        return ExitCode::from(1);
-                    }
-                    println!("revoked credential and network consent for '{id}'");
-                    ExitCode::SUCCESS
-                }
-                "remove" => {
-                    let _ = NativeCredentialStore.delete(&cfg.credential_ref);
-                    match store.remove(id) {
-                        Ok(true) => {
-                            println!("removed AI provider '{id}'");
-                            ExitCode::SUCCESS
-                        }
-                        Ok(false) => {
-                            eprintln!("unknown AI provider: {id}");
-                            ExitCode::from(1)
-                        }
-                        Err(err) => {
-                            eprintln!("failed to remove AI provider: {err}");
-                            ExitCode::from(1)
-                        }
-                    }
-                }
-                _ => ExitCode::from(2),
-            }
-        }
-        ["check", artifact, rest @ ..] => {
-            let sha256 = match rest {
-                ["--sha256", hex] => Some((*hex).to_string()),
-                [] => None,
-                _ => {
-                    eprintln!("usage: omniform ai check <MODEL_ARTIFACT_PATH> [--sha256 <HEX>]");
-                    return ExitCode::from(2);
-                }
-            };
-            let manifest = ModelManifest {
-                id: "local-check".into(),
-                display_name: "Local Model Artifact".into(),
-                version: "1.0.0".into(),
-                format: ModelFormat::Onnx,
-                artifact: PathBuf::from(artifact),
-                sha256,
-                capabilities: vec![ModelCapability {
-                    task: Task::Classification,
-                    input_mime: "application/octet-stream",
-                    output_kind: "json",
-                }],
-                resources: ResourceLimits::conservative(),
-                offline_only: true,
-            };
-            match LocalArtifactChecker.check(&manifest, OfflinePolicy::RequireLocalArtifact) {
-                Ok(status) => {
-                    println!("available={} detail={}", status.available, status.detail);
-                    if status.available {
-                        ExitCode::SUCCESS
-                    } else {
-                        ExitCode::from(1)
-                    }
-                }
-                Err(err) => {
-                    eprintln!("ai check failed: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        _ => {
-            eprintln!("usage: omniform ai <models [--installed|inspect <ID>] | runtimes | check <PATH> [--sha256 <HEX>] | plan <validate|explain> <JSON> | providers | provider <add|status|test|revoke|remove> ...>");
-            ExitCode::from(2)
-        }
-    }
-}
-
-fn bench_cmd() -> ExitCode {
-    let payload = vec![0x5au8; 4 * 1024 * 1024];
-    let t0 = Instant::now();
-    let digest = sha256_hex(&payload);
-    let sha_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    let csv_sample = "a,b,c\n".repeat(10_000);
-    let t1 = Instant::now();
-    let tsv = csv_to_tsv(&csv_sample);
-    let csv_ms = t1.elapsed().as_secs_f64() * 1000.0;
-
-    let json_sample = format!("[{}]", vec!["{\"k\":\"v\",\"n\":1}"; 500].join(","));
-    let t2 = Instant::now();
-    let formatted = format_json(&json_sample, true).unwrap_or_default();
-    let json_ms = t2.elapsed().as_secs_f64() * 1000.0;
-
-    let bench_dir = env::temp_dir().join(format!("omniform-bench-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&bench_dir);
-    let _ = fs::create_dir_all(&bench_dir);
-    let sample_file = bench_dir.join("sample.bin");
-    let tar_file = bench_dir.join("sample.tar");
-    let out_dir = bench_dir.join("out");
-    let _ = fs::write(&sample_file, &payload[..256 * 1024]);
-    let t3 = Instant::now();
-    let _ = create_tar(&tar_file, std::slice::from_ref(&sample_file));
-    let _ = extract_tar(&tar_file, &out_dir, DEFAULT_MAX_EXTRACT_BYTES);
-    let tar_ms = t3.elapsed().as_secs_f64() * 1000.0;
-    let _ = fs::remove_dir_all(&bench_dir);
-
-    println!("OMNIFORM micro-benchmark");
-    println!("sha256_4mib_ms: {sha_ms:.2} (digest={})", &digest[..12]);
-    println!("csv_to_tsv_10k_rows_ms: {csv_ms:.2} (bytes={})", tsv.len());
-    println!(
-        "json_format_500_objs_ms: {json_ms:.2} (bytes={})",
-        formatted.len()
-    );
-    println!("tar_256kib_roundtrip_ms: {tar_ms:.2}");
-    ExitCode::SUCCESS
-}
-
-fn schedule_cmd(args: Vec<String>) -> ExitCode {
-    use omniform_workflows::schedules::{ScheduleEntry, ScheduleStore};
-
-    let mut dir = env::temp_dir().join("omniform-schedules");
-    let mut positional: Vec<&str> = Vec::new();
-    let mut i = 0usize;
-    while i < args.len() {
-        if args[i] == "--dir" && i + 1 < args.len() {
-            dir = PathBuf::from(&args[i + 1]);
-            i += 2;
-        } else {
-            positional.push(&args[i]);
-            i += 1;
-        }
-    }
-    let store = match ScheduleStore::new(&dir) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("failed to open schedule store: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    match positional.as_slice() {
-        ["add", id, workflow_path, interval] => {
-            let Ok(interval_seconds) = interval.parse::<u64>() else {
-                eprintln!("invalid interval seconds: {interval}");
-                return ExitCode::from(2);
-            };
-            let entry = ScheduleEntry {
-                id: (*id).to_string(),
-                workflow_path: (*workflow_path).to_string(),
-                interval_seconds,
-                enabled: true,
-            };
-            match store.upsert(entry) {
-                Ok(()) => {
-                    println!("scheduled workflow '{id}' every {interval_seconds}s");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("schedule add failed: {err}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        ["list"] => match store.load_all() {
-            Ok(list) if list.is_empty() => {
-                println!("no schedules in {}", dir.display());
-                ExitCode::SUCCESS
-            }
-            Ok(list) => {
-                for s in list {
-                    println!(
-                        "{}  {}  every {}s  enabled={}",
-                        s.id, s.workflow_path, s.interval_seconds, s.enabled
-                    );
-                }
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("schedule list failed: {err}");
-                ExitCode::from(1)
-            }
-        },
-        ["remove", id] => match store.remove(id) {
-            Ok(true) => {
-                println!("removed schedule '{id}'");
-                ExitCode::SUCCESS
-            }
-            Ok(false) => {
-                eprintln!("schedule not found: {id}");
-                ExitCode::from(1)
-            }
-            Err(err) => {
-                eprintln!("schedule remove failed: {err}");
-                ExitCode::from(1)
-            }
-        },
-        [action @ ("enable" | "disable"), id] => match store.set_enabled(id, *action == "enable") {
-            Ok(true) => {
-                println!("{} schedule '{}'", action, id);
-                ExitCode::SUCCESS
-            }
-            Ok(false) => {
-                eprintln!("schedule not found: {id}");
-                ExitCode::from(1)
-            }
-            Err(err) => {
-                eprintln!("schedule update failed: {err}");
-                ExitCode::from(1)
-            }
-        },
-        _ => {
-            eprintln!("usage: omniform schedule <add <ID> <WORKFLOW_JSON> <SECONDS> | list | remove|enable|disable <ID>> [--dir <DIR>]");
-            ExitCode::from(2)
-        }
-    }
-}
-
-fn watch_cmd(args: Vec<String>) -> ExitCode {
-    if matches!(
-        args.first().map(String::as_str),
-        Some("add" | "list" | "remove")
-    ) {
-        let mut dir = env::temp_dir().join("omniform-schedules");
-        let mut p = Vec::new();
-        let mut i = 0;
-        while i < args.len() {
-            if args[i] == "--dir" && i + 1 < args.len() {
-                dir = PathBuf::from(&args[i + 1]);
-                i += 2
-            } else {
-                p.push(args[i].as_str());
-                i += 1
-            }
-        }
-        let store = match WatchStore::new(&dir) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("watch store failed: {e}");
-                return ExitCode::from(1);
-            }
-        };
-        let result = match p.as_slice() {
-            ["add", id, folder, wf] => store
-                .upsert(WatchEntry {
-                    id: (*id).into(),
-                    folder: (*folder).into(),
-                    workflow_path: (*wf).into(),
-                    recursive: true,
-                    enabled: true,
-                })
-                .map(|_| {
-                    println!("watch '{id}' registered");
-                    ExitCode::SUCCESS
-                }),
-            ["list"] => store.load_all().map(|xs| {
-                for x in xs {
-                    println!("{}  {}  workflow={}", x.id, x.folder, x.workflow_path);
-                }
-                ExitCode::SUCCESS
-            }),
-            ["remove", id] => store.remove(id).map(|ok| {
-                if ok {
-                    println!("removed watch '{id}'");
-                    ExitCode::SUCCESS
-                } else {
-                    eprintln!("watch not found: {id}");
-                    ExitCode::from(1)
-                }
-            }),
-            [action @ ("enable" | "disable"), id] => store.set_enabled(id, *action == "enable").map(|ok| {
-                if ok { println!("{} watch '{}'", action, id); ExitCode::SUCCESS } else { eprintln!("watch not found: {id}"); ExitCode::from(1) }
-            }),
-            _ => Err(omniform_workflows::WorkflowError::InvalidCondition(
-                "usage: watch add <ID> <FOLDER> <WORKFLOW_JSON> | list | remove|enable|disable <ID>".into(),
-            )),
-        };
-        return result.unwrap_or_else(|e| {
-            eprintln!("watch failed: {e}");
-            ExitCode::from(1)
-        });
-    }
-    let mut dir: Option<PathBuf> = None;
-    let mut to_ext: Option<String> = None;
-    let mut outdir: Option<PathBuf> = None;
-    let mut once = false;
-    let mut iter = args.into_iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--to" => to_ext = iter.next(),
-            "--outdir" => outdir = iter.next().map(PathBuf::from),
-            "--once" => once = true,
-            _ if dir.is_none() => dir = Some(PathBuf::from(arg)),
-            _ => {}
-        }
-    }
-    let (Some(watch_dir), Some(ext)) = (dir, to_ext) else {
-        eprintln!("usage: omniform watch <DIR> --to <EXT> [--outdir <DIR>] [--once]");
-        return ExitCode::from(2);
-    };
-    let target_dir = outdir.unwrap_or_else(|| watch_dir.join("out"));
-    loop {
-        match watch_once(&watch_dir, &ext, &target_dir) {
-            Ok(converted) => {
-                for line in converted {
-                    println!("{line}");
-                }
-            }
-            Err(err) => {
-                eprintln!("watch error: {err}");
-                if once {
-                    return ExitCode::from(1);
-                }
-            }
-        }
-        if once {
-            return ExitCode::SUCCESS;
-        }
-        std::thread::sleep(std::time::Duration::from_secs(2));
-    }
-}
-
-fn daemon_cmd(args: Vec<String>) -> ExitCode {
-    let mut state = env::temp_dir().join("omniform-daemon");
-    let mut address = "127.0.0.1:38741".to_string();
-    let mut once = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--state" if i + 1 < args.len() => {
-                state = PathBuf::from(&args[i + 1]);
-                i += 2
-            }
-            "--address" if i + 1 < args.len() => {
-                address = args[i + 1].clone();
-                i += 2
-            }
-            "--once" => {
-                once = true;
-                i += 1
-            }
-            _ => {
-                eprintln!("usage: omniform daemon [--state DIR] [--address HOST:PORT] [--once]");
-                return ExitCode::from(2);
-            }
-        }
-    }
-    let watches = match WatchStore::new(&state) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("daemon state failed: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    let schedules = match omniform_workflows::schedules::ScheduleStore::new(&state) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("daemon schedule state failed: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    let now = || {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
-    };
-    if once {
-        for w in watches
-            .load_all()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|w| w.enabled)
-        {
-            match watches.poll(&w) {
-                Ok(paths) => {
-                    for p in paths {
-                        println!(
-                            "watch {}: changed {} -> {}",
-                            w.id,
-                            p.display(),
-                            w.workflow_path
-                        );
-                        let _ = run_workflow_cmd(vec![w.workflow_path.clone()]);
-                    }
-                }
-                Err(e) => eprintln!("watch {}: {e}", w.id),
-            }
-        }
-        for schedule in schedules.due(now()).unwrap_or_default() {
-            println!(
-                "schedule {}: running {}",
-                schedule.id, schedule.workflow_path
-            );
-            let _ = run_workflow_cmd(vec![schedule.workflow_path.clone()]);
-            let _ = schedules.mark_run(&schedule.id, now());
-        }
-        return ExitCode::SUCCESS;
-    }
-    let server = WorkerServer {
-        address: address.clone(),
-        state_dir: state,
-    };
-    if let Err(e) = server.write_endpoint() {
-        eprintln!("daemon endpoint state failed: {e}");
-        return ExitCode::from(1);
-    }
-    eprintln!("omniform worker listening on {address}");
-    let tick_watches = watches.clone();
-    let tick_schedules = schedules.clone();
-    match server.run_with_tick(
-        |cmd| {
-            if cmd == "ping" {
-                "pong".into()
-            } else if let Some(path) = cmd.strip_prefix("run ") {
-                match run_workflow_cmd(vec![path.into()]) {
-                    ExitCode::SUCCESS => "ok".into(),
-                    _ => "failed".into(),
-                }
-            } else {
-                "unknown command".into()
-            }
-        },
-        move || {
-            for watch in tick_watches
-                .load_all()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|w| w.enabled)
-            {
-                if let Ok(paths) = tick_watches.poll(&watch) {
-                    for path in paths {
-                        eprintln!(
-                            "watch {}: changed {} -> {}",
-                            watch.id,
-                            path.display(),
-                            watch.workflow_path
-                        );
-                        let _ = run_workflow_cmd(vec![watch.workflow_path.clone()]);
-                    }
-                }
-            }
-            for schedule in tick_schedules.due(now()).unwrap_or_default() {
-                let _ = run_workflow_cmd(vec![schedule.workflow_path.clone()]);
-                let _ = tick_schedules.mark_run(&schedule.id, now());
-            }
-        },
-    ) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("daemon failed: {e}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn watch_once(watch_dir: &Path, to_ext: &str, outdir: &Path) -> Result<Vec<String>, String> {
-    if !watch_dir.is_dir() {
-        return Err(format!("not a directory: {}", watch_dir.display()));
-    }
-    fs::create_dir_all(outdir).map_err(|e| e.to_string())?;
-    let ext = to_ext.trim_start_matches('.').to_ascii_lowercase();
-    let graph = ConversionGraph::default_graph();
-    let mut results = Vec::new();
-    for entry in fs::read_dir(watch_dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(from_ext) = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-        else {
-            continue;
-        };
-        if from_ext == ext || graph.find_path(&from_ext, &ext).is_none() {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let output = outdir.join(format!("{stem}.{ext}"));
-        if output.exists() {
-            continue;
-        }
-        results.push(execute_convert(&path, &output, false, false)?);
-    }
-    Ok(results)
-}
-
-fn presets_cmd() -> ExitCode {
-    println!("web-image      Convert images to WebP (png -> webp)");
-    println!("lossless-audio Convert WAV audio to FLAC (wav -> flac)");
-    println!("clean-csv      Convert CSV rows to JSON Lines (csv -> jsonl)");
-    println!("markdown-html  Render Markdown to standalone HTML5 (md -> html)");
-    println!("archive-tar    Bundle files into a safe POSIX ustar .tar archive");
-    ExitCode::SUCCESS
-}
-
-fn font_cmd(args: Vec<String>) -> ExitCode {
-    if args.is_empty() {
-        eprintln!("usage: omniform font <inspect FONT> | convert <IN> <OUT> | decompress-woff2 <IN> <OUT_DIR> | compress-woff2 <IN> <OUT_DIR>");
-        return ExitCode::from(2);
-    }
-    if args[0] == "convert" && args.len() == 3 {
-        return match fontforge_convert(&args[1], &args[2])
-            .map_err(|e| e.to_string())
-            .and_then(|inv| {
-                std::process::Command::new("fontforge")
-                    .args(inv.args)
-                    .output()
-                    .map_err(|e| e.to_string())
-            }) {
-            Ok(out) if out.status.success() => {
-                println!("converted font {} -> {}", args[1], args[2]);
-                ExitCode::SUCCESS
-            }
-            Ok(out) => {
-                eprintln!("fontforge failed: {}", String::from_utf8_lossy(&out.stderr));
-                ExitCode::from(1)
-            }
-            Err(err) => {
-                eprintln!("fontforge failed: {err}");
-                ExitCode::from(1)
-            }
-        };
-    }
-    if args[0] == "decompress-woff2" && args.len() == 3 {
-        return match fonttools_woff2_decompress(&args[1], &args[2])
-            .map_err(|e| e.to_string())
-            .and_then(|inv| {
-                std::process::Command::new("python3")
-                    .args(inv.args)
-                    .output()
-                    .map_err(|e| e.to_string())
-            }) {
-            Ok(out) if out.status.success() => {
-                println!("decompressed WOFF2 into {}", args[2]);
-                ExitCode::SUCCESS
-            }
-            Ok(out) => {
-                eprintln!("fontTools failed: {}", String::from_utf8_lossy(&out.stderr));
-                ExitCode::from(1)
-            }
-            Err(err) => {
-                eprintln!("fontTools failed: {err}");
-                ExitCode::from(1)
-            }
-        };
-    }
-    if args[0] == "compress-woff2" && args.len() == 3 {
-        return match fonttools_woff2_compress(&args[1], &args[2])
-            .map_err(|e| e.to_string())
-            .and_then(|inv| {
-                std::process::Command::new("python3")
-                    .args(inv.args)
-                    .output()
-                    .map_err(|e| e.to_string())
-            }) {
-            Ok(out) if out.status.success() => {
-                println!("compressed font into {}", args[2]);
-                ExitCode::SUCCESS
-            }
-            Ok(out) => {
-                eprintln!("fontTools failed: {}", String::from_utf8_lossy(&out.stderr));
-                ExitCode::from(1)
-            }
-            Err(err) => {
-                eprintln!("fontTools failed: {err}");
-                ExitCode::from(1)
-            }
-        };
-    }
-    let path = if args[0] == "inspect" && args.len() == 2 {
-        &args[1]
-    } else if args.len() == 1 {
-        &args[0]
-    } else {
-        eprintln!("usage: omniform font <inspect FONT> | convert <IN> <OUT> | decompress-woff2 <IN> <OUT_DIR> | compress-woff2 <IN> <OUT_DIR>");
-        return ExitCode::from(2);
-    };
-    match fs::read(path)
-        .map_err(|e| e.to_string())
-        .and_then(|bytes| inspect_font_header(&bytes).map_err(|e| e.to_string()))
-    {
-        Ok((format, tables)) => {
-            println!("format: {format}");
-            println!(
-                "tables: {}",
-                if tables.is_empty() {
-                    "(none)".into()
-                } else {
-                    tables.join(", ")
-                }
-            );
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("font inspect failed: {err}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn mesh_cmd(args: Vec<String>) -> ExitCode {
-    match args.as_slice() {
-        [op, input] if op == "inspect" => match assimp_inspect(input)
-            .map_err(|e| e.to_string())
-            .and_then(|inv| {
-                std::process::Command::new("assimp")
-                    .args(inv.args)
-                    .output()
-                    .map_err(|e| e.to_string())
-            }) {
-            Ok(out) if out.status.success() => {
-                print!("{}", String::from_utf8_lossy(&out.stdout));
-                ExitCode::SUCCESS
-            }
-            Ok(out) => {
-                eprintln!("assimp failed: {}", String::from_utf8_lossy(&out.stderr));
-                ExitCode::from(1)
-            }
-            Err(err) => {
-                eprintln!("assimp failed: {err}");
-                ExitCode::from(1)
-            }
-        },
-        [op, input, output] if op == "convert" => match assimp_convert(input, output)
-            .map_err(|e| e.to_string())
-            .and_then(|inv| {
-                std::process::Command::new("assimp")
-                    .args(inv.args)
-                    .output()
-                    .map_err(|e| e.to_string())
-            }) {
-            Ok(out) if out.status.success() => {
-                println!("converted mesh {input} -> {output}");
-                ExitCode::SUCCESS
-            }
-            Ok(out) => {
-                eprintln!("assimp failed: {}", String::from_utf8_lossy(&out.stderr));
-                ExitCode::from(1)
-            }
-            Err(err) => {
-                eprintln!("assimp failed: {err}");
-                ExitCode::from(1)
-            }
-        },
-        _ => {
-            eprintln!("usage: omniform mesh <inspect FILE> | convert <IN> <OUT>");
-            ExitCode::from(2)
-        }
-    }
-}
-
-fn filter_csv_cmd(args: Vec<String>) -> ExitCode {
-    if args.len() != 3 {
-        eprintln!("usage: omniform filter-csv <INPUT.csv> <OUTPUT.csv> <NEEDLE>");
-        return ExitCode::from(2);
-    }
-    let input = Path::new(&args[0]);
-    let output = Path::new(&args[1]);
-    if input == output || output.exists() {
-        eprintln!("filter-csv failed: output must be a new path distinct from input");
-        return ExitCode::from(1);
-    }
-    match fs::read_to_string(input) {
-        Ok(text) => {
-            let filtered = filter_csv_rows(&text, &args[2]);
-            if let Err(err) = atomic_write(output, filtered.as_bytes()) {
-                eprintln!("filter-csv failed: {err}");
-                return ExitCode::from(1);
-            }
-            println!("filtered {} -> {}", input.display(), output.display());
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("filter-csv failed: {err}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn print_help() {
-    println!(
-        "OMNIFORM {VERSION}\n\nUSAGE:\n    omniform inspect <FILE>...\n    omniform convert <INPUT> <OUTPUT> [--force] [--compact] [--auto-rename]\n    omniform batch <FILE>... --to <EXT> [--outdir <DIR>] [--force]\n    omniform watch <DIR> --to <EXT> [--outdir <DIR>] [--once]\n    omniform presets\n    omniform dedupe <INPUT> <OUTPUT> [--force]\n    omniform copy <INPUT> <OUTPUT> [--backup]\n    omniform edit <image|media|pdf> ...\n    omniform archive <create|list|extract> ...\n    omniform duplicates <FILE_OR_DIR>...\n    omniform pdf <check|merge|compress|encrypt|decrypt> ...\n    omniform media <extract-audio|probe> ...\n    omniform metadata <inspect|strip> ...\n    omniform font <FONT_FILE>\n    omniform filter-csv <INPUT.csv> <OUTPUT.csv> <NEEDLE>\n    omniform plugin validate <MANIFEST_JSON>\n    omniform ai check <MODEL_ARTIFACT_PATH>\n    omniform bench\n    omniform hash <FILE>...\n    omniform graph <FROM> [<TO>]\n    omniform workflow <WORKFLOW_JSON>\n    omniform jobs [retry <ID>|clear] [--dir <STATE_DIR>]\n    omniform doctor [--fix]\n    omniform setup [--check] [--dry-run] [--yes]\n    omniform --version\n    omniform --help"
-    );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use omniform_workflows::Workflow;
-
-    #[test]
-    fn cli_convert_executes_builtin_csv_to_jsonl_and_refuses_overwrite() {
-        let dir = env::temp_dir().join(format!("omniform-cli-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let input = dir.join("users.csv");
-        let output = dir.join("users.jsonl");
-        fs::write(&input, "name,role\nAda,engineer\n").unwrap();
-
-        let summary = execute_convert(&input, &output, false, false).unwrap();
-        assert!(summary.contains("builtin-data"));
-        assert!(summary.contains("lossless"));
-        let jsonl = fs::read_to_string(&output).unwrap();
-        assert_eq!(jsonl, "{\"name\":\"Ada\",\"role\":\"engineer\"}");
-
-        let err = execute_convert(&input, &output, false, false).unwrap_err();
-        assert!(err.contains("already exists"));
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn cli_convert_force_preserves_existing_output_when_conversion_fails() {
-        let dir = env::temp_dir().join(format!("omniform-cli-atomic-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let input = dir.join("broken.json");
-        let output = dir.join("result.json");
-        fs::write(&input, "not valid JSON").unwrap();
-        fs::write(&output, b"keep this result").unwrap();
-
-        let error = execute_convert(&input, &output, true, false).unwrap_err();
-
-        assert!(!error.is_empty());
-        assert_eq!(fs::read(&output).unwrap(), b"keep this result");
-        assert!(fs::read_dir(&dir).unwrap().all(|entry| {
-            !entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .contains("omniform-stage")
-        }));
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn cli_workflow_executes_inspect_and_convert_dag() {
-        let dir = env::temp_dir().join(format!("omniform-cli-wf-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let input = dir.join("data.csv");
-        let output = dir.join("data.tsv");
-        fs::write(&input, "col1,col2\n1,2\n").unwrap();
-
-        let wf_json = format!(
-            "{{\"id\":\"wf1\",\"name\":\"demo\",\"version\":1,\"steps\":[{{\"id\":\"s1\",\"operation\":\"inspect\",\"depends_on\":[],\"condition\":{{\"type\":\"always\"}},\"arguments\":{{\"input\":\"{}\"}}}},{{\"id\":\"s2\",\"operation\":\"convert\",\"depends_on\":[\"s1\"],\"condition\":{{\"type\":\"previous_succeeded\",\"step\":\"s1\"}},\"arguments\":{{\"input\":\"{}\",\"output\":\"{}\"}}}}]}}",
-            input.display().to_string().replace('\\', "\\\\"),
-            input.display().to_string().replace('\\', "\\\\"),
-            output.display().to_string().replace('\\', "\\\\"),
-        );
-        let wf = Workflow::from_json(&wf_json).unwrap();
-        let mut exec = CliStepExecutor;
-        let report = execute_workflow(&wf, &BTreeMap::new(), &NoCancel, &mut exec).unwrap();
-        assert_eq!(report.statuses.len(), 2);
-        assert_eq!(fs::read_to_string(&output).unwrap(), "col1\tcol2\n1\t2");
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn cli_batch_converts_multiple_files_into_outdir() {
-        let dir = env::temp_dir().join(format!("omniform-cli-batch-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let outdir = dir.join("out");
-        fs::create_dir_all(&dir).unwrap();
-        let f1 = dir.join("a.csv");
-        let f2 = dir.join("b.csv");
-        fs::write(&f1, "k,v\n1,2\n").unwrap();
-        fs::write(&f2, "k,v\n3,4\n").unwrap();
-
-        let res = execute_batch(&[f1, f2], "tsv", Some(&outdir), false).unwrap();
-        assert_eq!(res.len(), 2);
-        assert_eq!(
-            fs::read_to_string(outdir.join("a.tsv")).unwrap(),
-            "k\tv\n1\t2"
-        );
-        assert_eq!(
-            fs::read_to_string(outdir.join("b.tsv")).unwrap(),
-            "k\tv\n3\t4"
-        );
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn cli_convert_executes_multi_hop_pipelines() {
-        let dir = env::temp_dir().join(format!("omniform-cli-hop-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        let tsv = dir.join("rows.tsv");
-        let jsonl = dir.join("rows.jsonl");
-        fs::write(&tsv, "name\trole\nAda\tengineer\n").unwrap();
-        let summary = execute_convert(&tsv, &jsonl, false, false).unwrap();
-        assert!(summary.contains("builtin-data -> builtin-data"));
-        assert_eq!(
-            fs::read_to_string(&jsonl).unwrap(),
-            "{\"name\":\"Ada\",\"role\":\"engineer\"}"
-        );
-
-        let md = dir.join("note.md");
-        let txt = dir.join("note.txt");
-        fs::write(&md, "# Hello\n\n- item\n").unwrap();
-        let md_summary = execute_convert(&md, &txt, false, false).unwrap();
-        assert!(md_summary.contains("lossy"));
-        let plain = fs::read_to_string(&txt).unwrap();
-        assert!(plain.contains("Hello"));
-        assert!(plain.contains("item"));
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn cli_live_providers_execute_real_conversions() {
-        let dir = env::temp_dir().join(format!("omniform-live-p02-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        let runner = SystemCommandRunner;
-        if ffmpeg("ffmpeg", runner).discover().available {
-            // Pure-Rust 2x2 PPM -> BMP -> PNG (multi-hop) -> WebP & JPG
-            let ppm = dir.join("sample.ppm");
-            let png = dir.join("sample.png");
-            let webp = dir.join("sample.webp");
-            let jpg = dir.join("sample.jpg");
-            fs::write(
-                &ppm,
-                b"P6\n2 2\n255\n\xff\x00\x00\x00\xff\x00\x00\x00\xff\xff\xff\xff",
-            )
-            .unwrap();
-            execute_convert(&ppm, &png, false, false).unwrap();
-            assert_eq!(inspect_file(&png).unwrap().mime, "image/png");
-
-            execute_convert(&png, &webp, false, false).unwrap();
-            assert_eq!(inspect_file(&webp).unwrap().mime, "image/webp");
-
-            execute_convert(&png, &jpg, false, false).unwrap();
-            assert_eq!(inspect_file(&jpg).unwrap().mime, "image/jpeg");
-
-            if exiftool("exiftool", runner).discover().available {
-                let stripped = dir.join("stripped.png");
-                let inv = exiftool_strip_metadata(&png, &stripped).unwrap();
-                exiftool("exiftool", runner).execute(&inv).unwrap();
-                assert_eq!(inspect_file(&stripped).unwrap().mime, "image/png");
-            }
-        }
-
-        if pandoc("pandoc", runner).discover().available {
-            let md = dir.join("doc.md");
-            let docx = dir.join("doc.docx");
-            fs::write(&md, "# OMNIFORM\n\nLive Pandoc test.\n").unwrap();
-            execute_convert(&md, &docx, false, false).unwrap();
-            assert!(fs::metadata(&docx).unwrap().len() > 100);
-        }
-
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn cli_watch_once_converts_and_skips_existing() {
-        let dir = env::temp_dir().join(format!("omniform-watch-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let outdir = dir.join("out");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("one.csv"), "a,b\n1,2\n").unwrap();
-
-        let first = watch_once(&dir, "tsv", &outdir).unwrap();
-        assert_eq!(first.len(), 1);
-        assert_eq!(
-            fs::read_to_string(outdir.join("one.tsv")).unwrap(),
-            "a\tb\n1\t2"
-        );
-
-        let second = watch_once(&dir, "tsv", &outdir).unwrap();
-        assert!(second.is_empty());
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn cli_live_imagemagick_edit_works() {
-        let im = resolve_imagemagick();
-        if !im.discover().available {
-            return;
-        }
-        let dir = env::temp_dir().join(format!("omniform-im-edit-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let ppm = dir.join("in.ppm");
-        let resized = dir.join("out.png");
-        fs::write(
-            &ppm,
-            b"P6\n4 4\n255\n\
-            \xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\
-            \x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\
-            \x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\
-            \xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-        )
-        .unwrap();
-        fs::write(dir.join("run.wasm"), b"not-a-real-module").unwrap();
-
-        let inv = imagemagick_resize(&ppm, &resized, "8x8").unwrap();
-        im.execute(&inv).unwrap();
-        assert_eq!(inspect_file(&resized).unwrap().mime, "image/png");
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn cli_live_audio_and_pdf_engines_work() {
-        let dir = env::temp_dir().join(format!("omniform-live-ap-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let runner = SystemCommandRunner;
-
-        if ffmpeg("ffmpeg", runner).discover().available {
-            // Minimal valid 44-byte header + 8000 PCM mono 8kHz 16-bit samples (0.5s silence)
-            let wav = dir.join("tone.wav");
-            let data_len = 8000u32;
-            let mut buf = Vec::with_capacity(44 + data_len as usize);
-            buf.extend_from_slice(b"RIFF");
-            buf.extend_from_slice(&(36 + data_len).to_le_bytes());
-            buf.extend_from_slice(b"WAVEfmt ");
-            buf.extend_from_slice(&16u32.to_le_bytes());
-            buf.extend_from_slice(&1u16.to_le_bytes());
-            buf.extend_from_slice(&1u16.to_le_bytes());
-            buf.extend_from_slice(&8000u32.to_le_bytes());
-            buf.extend_from_slice(&16000u32.to_le_bytes());
-            buf.extend_from_slice(&2u16.to_le_bytes());
-            buf.extend_from_slice(&16u16.to_le_bytes());
-            buf.extend_from_slice(b"data");
-            buf.extend_from_slice(&data_len.to_le_bytes());
-            buf.resize(44 + data_len as usize, 0);
-            fs::write(&wav, &buf).unwrap();
-
-            let flac = dir.join("tone.flac");
-            execute_convert(&wav, &flac, false, false).unwrap();
-            assert_eq!(inspect_file(&flac).unwrap().mime, "audio/flac");
-
-            let mp3 = dir.join("tone.mp3");
-            execute_convert(&wav, &mp3, false, false).unwrap();
-            assert!(fs::metadata(&mp3).unwrap().len() > 100);
-        }
-
-        if qpdf("qpdf", runner).discover().available {
-            // Build a valid 1-page PDF 1.4 with exact xref offsets
-            let pdf1 = dir.join("p1.pdf");
-            let mut pdf_bytes = b"%PDF-1.4\n".to_vec();
-            let o1 = pdf_bytes.len();
-            pdf_bytes.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-            let o2 = pdf_bytes.len();
-            pdf_bytes
-                .extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
-            let o3 = pdf_bytes.len();
-            pdf_bytes.extend_from_slice(
-                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> >>\nendobj\n",
-            );
-            let xref = pdf_bytes.len();
-            pdf_bytes.extend_from_slice(
-                format!(
-                    "xref\n0 4\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
-                )
-                .as_bytes(),
-            );
-            fs::write(&pdf1, &pdf_bytes).unwrap();
-
-            let converted = dir.join("converted.pdf");
-            execute_convert(&pdf1, &converted, false, false).unwrap();
-            assert_eq!(inspect_file(&converted).unwrap().mime, "application/pdf");
-
-            let qp = qpdf("qpdf", runner);
-            qp.execute(&qpdf_check(&pdf1).unwrap()).unwrap();
-
-            let merged = dir.join("merged.pdf");
-            qp.execute(&qpdf_merge(&[&pdf1, &pdf1], &merged).unwrap())
-                .unwrap();
-            assert_eq!(inspect_file(&merged).unwrap().mime, "application/pdf");
-
-            let rotated = dir.join("rotated.pdf");
-            qp.execute(&qpdf_rotate(&merged, &rotated, "+90", "1-z").unwrap())
-                .unwrap();
-            assert_eq!(inspect_file(&rotated).unwrap().mime, "application/pdf");
-
-            let page1 = dir.join("page1.pdf");
-            qp.execute(&qpdf_extract_pages(&merged, &page1, "1").unwrap())
-                .unwrap();
-            assert_eq!(inspect_file(&page1).unwrap().mime, "application/pdf");
-
-            let compressed = dir.join("compressed.pdf");
-            qp.execute(&qpdf_compress(&merged, &compressed).unwrap())
-                .unwrap();
-            assert_eq!(inspect_file(&compressed).unwrap().mime, "application/pdf");
-
-            let encrypted = dir.join("encrypted.pdf");
-            qp.execute(&qpdf_encrypt(&page1, &encrypted, "userpw", "ownerpw").unwrap())
-                .unwrap();
-            assert_eq!(inspect_file(&encrypted).unwrap().mime, "application/pdf");
-
-            let decrypted = dir.join("decrypted.pdf");
-            qp.execute(&qpdf_decrypt(&encrypted, &decrypted, "userpw").unwrap())
-                .unwrap();
-            assert_eq!(inspect_file(&decrypted).unwrap().mime, "application/pdf");
-
-            let reordered = dir.join("reordered.pdf");
-            qp.execute(&qpdf_reorder(&merged, &reordered, "2,1").unwrap())
-                .unwrap();
-            assert_eq!(inspect_file(&reordered).unwrap().mime, "application/pdf");
-
-            let split_pattern = dir.join("split-%d.pdf");
-            qp.execute(&qpdf_split(&merged, &split_pattern).unwrap())
-                .unwrap();
-            assert_eq!(
-                inspect_file(dir.join("split-1.pdf")).unwrap().mime,
-                "application/pdf"
-            );
-            assert_eq!(
-                inspect_file(dir.join("split-2.pdf")).unwrap().mime,
-                "application/pdf"
-            );
-        }
-
-        let im = resolve_imagemagick();
-        if im.discover().available {
-            let ppm = dir.join("mini.ppm");
-            let flipped = dir.join("flipped.png");
-            let watermarked = dir.join("watermarked.png");
-            let stripped = dir.join("stripped.png");
-            let gif = dir.join("mini.gif");
-            let tiff = dir.join("mini.tiff");
-            fs::write(
-                &ppm,
-                b"P6\n4 4\n255\n\
-                \xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\
-                \x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\
-                \x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\
-                \xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-            )
-            .unwrap();
-            im.execute(&imagemagick_flip(&ppm, &flipped, true).unwrap())
-                .unwrap();
-            assert_eq!(inspect_file(&flipped).unwrap().mime, "image/png");
-            im.execute(&imagemagick_watermark(&flipped, &watermarked, "OMNIFORM").unwrap())
-                .unwrap();
-            assert_eq!(inspect_file(&watermarked).unwrap().mime, "image/png");
-            im.execute(&imagemagick_strip_profile(&watermarked, &stripped).unwrap())
-                .unwrap();
-            assert_eq!(inspect_file(&stripped).unwrap().mime, "image/png");
-            im.execute(&imagemagick_convert(&stripped, &gif).unwrap())
-                .unwrap();
-            assert_eq!(inspect_file(&gif).unwrap().mime, "image/gif");
-            im.execute(&imagemagick_convert(&stripped, &tiff).unwrap())
-                .unwrap();
-            assert_eq!(inspect_file(&tiff).unwrap().mime, "image/tiff");
-        }
-
-        let job_dir = dir.join("jobs");
-        let store = JobStore::new(&job_dir).unwrap();
-        let mut job = Job::new(
-            "convert",
-            vec![dir.join("in.txt")],
-            Some(dir.join("out.txt")),
-        );
-        job.start();
-        store.save(&job).unwrap();
-        assert_eq!(store.recover_interrupted().unwrap(), 1);
-        assert_eq!(
-            list_jobs(vec![
-                "retry".into(),
-                job.id.clone(),
-                "--dir".into(),
-                job_dir.display().to_string()
-            ]),
-            ExitCode::SUCCESS
-        );
-        let reloaded = store.load_all().unwrap();
-        assert_eq!(reloaded[0].state, omniform_core::JobState::Queued);
-
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn setup_checks_missing_dependencies_and_builds_package_manager_commands() {
-        assert_eq!(
-            PackageManager::AptGet.package_for("exiftool"),
-            Some("libimage-exiftool-perl")
-        );
-        assert_eq!(
-            PackageManager::Brew.package_for("exiftool"),
-            Some("exiftool")
-        );
-        assert_eq!(
-            PackageManager::Winget.package_for("ffmpeg"),
-            Some("Gyan.FFmpeg")
-        );
-        let apt_cmds = PackageManager::AptGet.build_install_commands(&["ffmpeg", "qpdf"]);
-        assert_eq!(
-            apt_cmds,
-            vec![vec!["sudo", "apt-get", "install", "-y", "ffmpeg", "qpdf"]]
-        );
-        let winget_cmds =
-            PackageManager::Winget.build_install_commands(&["Gyan.FFmpeg", "QPDF.QPDF"]);
-        assert_eq!(winget_cmds.len(), 2);
-        assert_eq!(setup_cmd(vec!["--dry-run".into()]), ExitCode::SUCCESS);
-        assert_eq!(
-            doctor_cmd(vec!["--fix".into(), "--check".into()]),
-            ExitCode::SUCCESS
-        );
-    }
-
-    #[test]
-    fn compressed_archives_and_tar_rewriting_work() {
-        let dir = env::temp_dir().join(format!("omniform-arc-ext-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let a = dir.join("a.txt");
-        let b = dir.join("b.txt");
-        fs::write(&a, b"alpha").unwrap();
-        fs::write(&b, b"beta").unwrap();
-
-        let tar_path = dir.join("bundle.tar");
-        assert_eq!(
-            archive_cmd(vec![
-                "create".into(),
-                tar_path.display().to_string(),
-                a.display().to_string()
-            ]),
-            ExitCode::SUCCESS
-        );
-        assert_eq!(
-            archive_cmd(vec![
-                "add".into(),
-                tar_path.display().to_string(),
-                b.display().to_string()
-            ]),
-            ExitCode::SUCCESS
-        );
-        assert_eq!(list_tar(&tar_path).unwrap().len(), 2);
-        assert_eq!(
-            archive_cmd(vec![
-                "remove".into(),
-                tar_path.display().to_string(),
-                "a.txt".into()
-            ]),
-            ExitCode::SUCCESS
-        );
-        let remaining = list_tar(&tar_path).unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].name, "b.txt");
-
-        if std::process::Command::new("gzip")
-            .arg("--version")
-            .output()
-            .is_ok()
-        {
-            let tgz = dir.join("bundle.tar.gz");
-            let out_dir = dir.join("out_tgz");
-            assert_eq!(
-                archive_cmd(vec![
-                    "create".into(),
-                    tgz.display().to_string(),
-                    a.display().to_string()
-                ]),
-                ExitCode::SUCCESS
-            );
-            assert_eq!(
-                archive_cmd(vec!["list".into(), tgz.display().to_string()]),
-                ExitCode::SUCCESS
-            );
-            assert_eq!(
-                archive_cmd(vec![
-                    "extract".into(),
-                    tgz.display().to_string(),
-                    out_dir.display().to_string()
-                ]),
-                ExitCode::SUCCESS
-            );
-            assert_eq!(fs::read(out_dir.join("a.txt")).unwrap(), b"alpha");
-        }
-
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn plugin_install_list_and_remove_lifecycle() {
-        let dir = env::temp_dir().join(format!("omniform-plug-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let manifest_path = dir.join("plugin.json");
-        let plugins_dir = dir.join("installed");
-        fs::write(
-            &manifest_path,
-            r#"{"id":"demo.plugin","name":"Demo","version":"1.0.0","api_version":"1","entrypoint":"run.wasm","permissions":["read_files"]}"#,
-        )
-        .unwrap();
-        fs::write(dir.join("run.wasm"), b"not executed in lifecycle test").unwrap();
-
-        assert_eq!(
-            plugin_cmd(vec![
-                "install".into(),
-                manifest_path.display().to_string(),
-                "--dir".into(),
-                plugins_dir.display().to_string(),
-                "--approve".into(),
-                "read_files".into(),
-            ]),
-            ExitCode::SUCCESS
-        );
-        assert!(plugins_dir
-            .join("demo.plugin")
-            .join("manifest.json")
-            .is_file());
-        assert_eq!(
-            plugin_cmd(vec![
-                "list".into(),
-                "--dir".into(),
-                plugins_dir.display().to_string()
-            ]),
-            ExitCode::SUCCESS
-        );
-        assert_eq!(
-            plugin_cmd(vec![
-                "remove".into(),
-                "demo.plugin".into(),
-                "--dir".into(),
-                plugins_dir.display().to_string(),
-            ]),
-            ExitCode::SUCCESS
-        );
-        assert!(!plugins_dir.join("demo.plugin").exists());
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn interrupted_subprocess_job_recovers_and_retries() {
-        let dir = env::temp_dir().join(format!("omniform-crash-rec-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let store = JobStore::new(&dir).unwrap();
-        let mut job = Job::new("convert", vec![dir.join("a.png")], Some(dir.join("a.webp")));
-        job.start();
-        store.save(&job).unwrap();
-
-        let mut child = std::process::Command::new("sleep")
-            .arg("10")
-            .spawn()
-            .unwrap();
-        let _ = child.kill();
-        let _ = child.wait();
-
-        assert_eq!(store.recover_interrupted().unwrap(), 1);
-        assert_eq!(
-            list_jobs(vec![
-                "retry".into(),
-                job.id.clone(),
-                "--dir".into(),
-                dir.display().to_string(),
-            ]),
-            ExitCode::SUCCESS
-        );
-        let jobs = store.load_all().unwrap();
-        assert_eq!(jobs[0].state, omniform_core::JobState::Queued);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn live_media_edit_image_formats_qpdf_json_libreoffice_schedule_and_bench() {
-        let dir = env::temp_dir().join(format!("omniform-live-full-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let runner = SystemCommandRunner;
-
-        // 1. FFmpeg live video generation + crop + rotate + extract-frame + audio normalize
-        if ffmpeg("ffmpeg", runner).discover().available {
-            let mp4 = dir.join("clip.mp4");
-            let gen = std::process::Command::new("ffmpeg")
-                .args([
-                    "-nostdin",
-                    "-y",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "testsrc=duration=1:size=64x64:rate=10",
-                    &mp4.to_string_lossy(),
-                ])
-                .output();
-            if let Ok(out) = gen {
-                if out.status.success() {
-                    let ff = ffmpeg("ffmpeg", runner);
-                    let cropped = dir.join("cropped.mp4");
-                    ff.execute(&ffmpeg_crop(&mp4, &cropped, "32:32:0:0").unwrap())
-                        .unwrap();
-                    assert!(fs::metadata(&cropped).unwrap().len() > 100);
-
-                    let rotated = dir.join("rotated.mp4");
-                    ff.execute(&ffmpeg_rotate(&mp4, &rotated, 90).unwrap())
-                        .unwrap();
-                    assert!(fs::metadata(&rotated).unwrap().len() > 100);
-
-                    let frame = dir.join("frame.png");
-                    ff.execute(&ffmpeg_extract_frame(&mp4, &frame, "00:00:00").unwrap())
-                        .unwrap();
-                    assert_eq!(inspect_file(&frame).unwrap().mime, "image/png");
-                }
-            }
-        }
-
-        // 2. ImageMagick live WebP & ICO conversions
-        let im = resolve_imagemagick();
-        if im.discover().available {
-            let ppm = dir.join("src.ppm");
-            let webp = dir.join("out.webp");
-            let ico = dir.join("out.ico");
-            fs::write(
-                &ppm,
-                b"P6\n4 4\n255\n\
-                \xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\
-                \x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\
-                \x00\x00\xff\x00\x00\xff\x00\x00\xff\x00\x00\xff\
-                \xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-            )
-            .unwrap();
-            if im
-                .execute(&imagemagick_convert(&ppm, &webp).unwrap())
-                .is_ok()
-            {
-                assert_eq!(inspect_file(&webp).unwrap().mime, "image/webp");
-            }
-            im.execute(&imagemagick_convert(&ppm, &ico).unwrap())
-                .unwrap();
-            assert!(fs::metadata(&ico).unwrap().len() > 10);
-        }
-
-        // 3. QPDF --json inspection
-        if qpdf("qpdf", runner).discover().available {
-            let pdf1 = dir.join("j.pdf");
-            let mut pdf_bytes = b"%PDF-1.4\n".to_vec();
-            let o1 = pdf_bytes.len();
-            pdf_bytes.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-            let o2 = pdf_bytes.len();
-            pdf_bytes
-                .extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
-            let o3 = pdf_bytes.len();
-            pdf_bytes.extend_from_slice(
-                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> >>\nendobj\n",
-            );
-            let xref = pdf_bytes.len();
-            pdf_bytes.extend_from_slice(
-                format!(
-                    "xref\n0 4\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
-                )
-                .as_bytes(),
-            );
-            fs::write(&pdf1, &pdf_bytes).unwrap();
-            let out = qpdf("qpdf", runner)
-                .execute(&qpdf_json_inspect(&pdf1).unwrap())
-                .unwrap();
-            assert!(out.stdout.contains("\"qpdf\"") || out.stdout.contains("pages"));
-        }
-
-        // 4. LibreOffice live HTML -> PDF (when soffice is installed, e.g. CI live-providers)
-        let lo = libreoffice("soffice", runner);
-        if lo.discover().available {
-            let html = dir.join("doc.html");
-            let pdf = dir.join("doc.pdf");
-            fs::write(&html, "<html><body><h1>OMNIFORM</h1></body></html>").unwrap();
-            lo.execute(&libreoffice_document_to_pdf(&html, &pdf).unwrap())
-                .unwrap();
-            assert_eq!(inspect_file(&pdf).unwrap().mime, "application/pdf");
-        }
-
-        // 5. Schedule CLI & bench CLI
-        let sched_dir = dir.join("sched");
-        assert_eq!(
-            schedule_cmd(vec![
-                "add".into(),
-                "daily".into(),
-                "wf.json".into(),
-                "86400".into(),
-                "--dir".into(),
-                sched_dir.display().to_string(),
-            ]),
-            ExitCode::SUCCESS
-        );
-        assert_eq!(
-            schedule_cmd(vec![
-                "list".into(),
-                "--dir".into(),
-                sched_dir.display().to_string(),
-            ]),
-            ExitCode::SUCCESS
-        );
-        assert_eq!(
-            schedule_cmd(vec![
-                "remove".into(),
-                "daily".into(),
-                "--dir".into(),
-                sched_dir.display().to_string(),
-            ]),
-            ExitCode::SUCCESS
-        );
-        assert_eq!(bench_cmd(), ExitCode::SUCCESS);
-
-        let _ = fs::remove_dir_all(dir);
-    }
-}
+Yªçx-®éÜj×¢ëiºÚ+§j[héÜ¢éíçxé:-jZ.¶­)Þ³WW6RöÖæf÷&Õö6÷&S£¦&6fS£§°¢7&VFU÷F"Â7&VFU÷¦ÂWG&7E÷F"ÂWG&7E÷¦ÂÆ7E÷F"ÂÆ7E÷¦ÂDTdTÅEôÔôUE$5Eô%DU2À§Ó°§W6RöÖæf÷&Õö6÷&S£¦FF£§°¢77e÷Fõ÷G7bÂFVGWUöÆæW2ÂfÇFW%ö77e÷&÷w2ÂfæEöGWÆ6FW2Âf÷&ÖEö§6öâÂf÷&ÖE÷ÖÂÀ¢FÖÅ÷Fõ÷FWBÂç7V7EöföçEöVFW"ÂÖ&¶F÷vå÷FõöFÖÂÂ6#SeöWÂ7G&VÕö&×÷Fõ÷ÒÀ¢7G&VÕö§6öå÷G&ç6f÷&ÒÂ7G&VÕ÷Õ÷Fõö&×ÂFöÖÅ÷Fõö§6öâÂÖÅ÷Fõö§6öâÀ§Ó°§W6RöÖæf÷&Õö6÷&S£¦w&£§´6öçfW'6öäVFvRÂ6öçfW'6öäw&Ó°§W6RöÖæf÷&Õö6÷&S£§7F÷&S£¤¦ö%7F÷&S°§W6RöÖæf÷&Õö6÷&S£§°¢FöÖ5÷w&FRÂ6öÆÆ6öå÷6fUö÷WGWBÂç7V7EöfÆRÂFöÖ4÷WGWBÂ¦ö"ÂdU%4ôâÀ§Ó°§W6RöÖæf÷&ÕöVFF÷'3£§°¢fÆFFU÷W&ÖæVçE÷&VF7FöâÂVFF÷$÷W&FöâÂ¦ö%ÆâÂ÷fW'w&FUöÆ7ÂvT&÷VæG2À¢W&ÖæVçE&VF7Föå&WVW7BÂ&VF7Föå&V7BÂ&VF7FöåF&vWBÀ§Ó°§W6RöÖæf÷&ÕöÆö6Åö£§°¢7FöåÆææW"ÂÆÆÖ7ÆææW"ÂÆö6Ä'Ff7D6V6¶W"ÂÖöFVÄfÆ&ÆGÂÖöFVÄ6&ÆGÀ¢ÖöFVÄf÷&ÖBÂÖöFVÄÖæfW7BÂöffÆæUöÆ7Â&W6÷W&6TÆÖG2Â&W6÷W&6U&WVW7BÂF6²À§Ó°§W6RöÖæf÷&Õ÷&÷fFW'3£§°¢76×ö6öçfW'BÂ76×öç7V7BÂWgFööÂÂWgFööÅöç7V7BÂWgFööÅ÷6WEöÖWFFFÀ¢WgFööÅ÷7G&öÖWFFFÂff×VrÂff×Vuö7&÷Âff×VuöWG&7EöVFòÂff×VuöWG&7Eög&ÖRÀ¢ff×Vuö&Gv&UöVæ6öFRÂff×VuöÆ÷VFæW75öÖV7W&RÂff×VuöÖW&vRÂff×Vuöæ÷&ÖÆ¦RÀ¢ff×Vuöæ÷&ÖÆ¦U÷vFöÖV7W&VÖVçBÂff×Vu÷&ö&RÂff×Vu÷&÷FFRÂff×Vu÷7V'FFÆW2À¢ff×Vu÷G&ç66öFRÂff×Vu÷G&ÒÂföçFf÷&vUö6öçfW'BÂföçGFööÇ5÷vöfc%ö6ö×&W72À¢föçGFööÇ5÷vöfc%öFV6ö×&W72ÂÖvVÖv6µöÇ÷&öfÆRÂÖvVÖv6µö6ö×&W72À¢ÖvVÖv6µö6öçfW'BÂÖvVÖv6µö6öçfW'Eö6öÆ÷'76RÂÖvVÖv6µö7&÷ÂÖvVÖv6µöfÆÀ¢ÖvVÖv6µ÷vFöfÆÆ&6²À¢ÖvVÖv6µ÷&VF7EöfÆGFVæVBÂÖvVÖv6µ÷&W6¦RÂÖvVÖv6µ÷&÷FFRÀ¢ÖvVÖv6µ÷7G&÷&öfÆRÂÖvVÖv6µ÷vFW&Ö&²ÂÆ'&Vöff6RÂÆ'&Vöff6UöFö7VÖVçE÷Fõ÷FbÀ¢×WFööÅö6ÆVå÷FbÂ×WFööÅ÷&÷fFW"Âö7&×FbÂæFö2ÂæFö5ö6öçfW'BÂFgFµöfÆÅöf÷&ÒÂFbÀ¢Feö6V6²ÂFeö6ö×&W72ÂFeöFV7'BÂFeöVæ7'BÂFeöWG&7E÷vW2À¢Feöf÷&Õöææ÷FFöåöç7V7BÂFeö§6öåöç7V7BÂFeöÖW&vRÂFe÷&V÷&FW"ÂFe÷&÷FFRÀ¢Fe÷7ÆBÂ6WfVå÷¦ö7&VFRÂ6WfVå÷¦öWG&7BÂFW76W&7Eöö7%÷FbÂVç&%öWG&7BÀ¢fW&Fe÷fÆFFRÂ6öÖÖæE'VææW"Â6öÖÖæE7V2Â&÷fFW"Â77FVÔ6öÖÖæE'VææW"À§Ó°§W6RöÖæf÷&Õ÷v÷&¶fÆ÷w3£§ÇVvç3£§µÇVvå7F÷&RÂv6Õ'VçFÖWÓ°§W6RöÖæf÷&Õ÷v÷&¶fÆ÷w3£§6W'f6S£§µ'Vå7F÷&RÂv÷&¶W%6W'fW'Ó°§W6RöÖæf÷&Õ÷v÷&¶fÆ÷w3£§vF6W3£§µvF6VçG'ÂvF67F÷&WÓ°§W6RöÖæf÷&Õ÷v÷&¶fÆ÷w3£¥W&Ö76öã°§W6RöÖæf÷&Õ÷v÷&¶fÆ÷w3£§°¢WV7WFR2WV7WFU÷v÷&¶fÆ÷rÂ6æ6VÆÆFöåFö¶VâÂÇVväÖæfW7BÂ7FWÂ7FWWV7WF÷"À¢v÷&¶fÆ÷tFö7VÖVçBÀ§Ó°§W6R7FC£¦6öÆÆV7Föç3£¤%G&VTÖ°§W6R7FC£¦Vçc°§W6R7FC£¦g3°§W6R7FC£¦ó°§W6R7FC£§F£§µFÂF'VgÓ°§W6R7FC£§&ö6W73£¤WD6öFS°§W6R7FC£§FÖS£¤ç7FçC° ¦fâÖâÓâWD6öFR°¢ÆWB×WB&w2ÒVçc£¦&w2ç6¶°¢ÖF6&w2ææWBæ5öFW&Vb°¢6öÖR&ç7V7B"Óâç7V7B&w2æ6öÆÆV7BÀ¢6öÖR&Fö7F÷""ÓâFö7F÷%ö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR'6WGW"Óâ6WGWö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR&6öçfW'B"Óâ6öçfW'B&w2æ6öÆÆV7BÀ¢6öÖR&&F6"Óâ&F6ö6öçfW'B&w2æ6öÆÆV7BÀ¢6öÖR&FVGWR"ÓâFVGWUö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR&6÷"Óâ6÷ö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR&VFB"ÓâVFEö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR&&6fR"Óâ&6fUö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR&GWÆ6FW2"ÓâGWÆ6FW5ö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR'Fb"ÓâFeö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR&ÖVF"ÓâÖVFö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR&ÖWFFF"ÓâÖWFFFö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR'ÇVvâ"ÓâÇVvåö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR&"Óâö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR&&Væ6"Óâ&Væ6ö6ÖBÀ¢6öÖR&6"Óâ6öfÆW2&w2æ6öÆÆV7BÀ¢6öÖR&w&"ÓâVW'öw&&w2æ6öÆÆV7BÀ¢6öÖR'v÷&¶fÆ÷r"Óâ'Vå÷v÷&¶fÆ÷uö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR'66VGVÆR"Óâ66VGVÆUö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR'vF6"ÓâvF6ö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR&FVÖöâ"ÓâFVÖöåö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR'&W6WG2"Óâ&W6WG5ö6ÖBÀ¢6öÖR&föçB"ÓâföçEö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR&ÖW6"ÓâÖW6ö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR&fÇFW"Ö77b"ÓâfÇFW%ö77eö6ÖB&w2æ6öÆÆV7BÀ¢6öÖR&¦ö'2"ÓâÆ7Eö¦ö'2&w2æ6öÆÆV7BÀ¢6öÖR"Ò×fW'6öâ"Â6öÖR"Õb"Óâ°¢&çFÆâ$ôÔädõ$ÒµdU%4ôçÒ"°¢WD6öFS£¥5T44U50¢Ð¢æöæRÂ6öÖR"ÒÖVÇ"Â6öÖR"Ö"Óâ°¢&çEöVÇ°¢WD6öFS£¥5T44U50¢Ð¢6öÖR6öÖÖæBÓâ°¢W&çFÆâ'Væ¶æ÷vâ6öÖÖæC¢¶6öÖÖæGÕÆâ"°¢&çEöVÇ°¢WD6öFS£¦g&öÒ"¢Ð¢Ð§Ð ¦fâç7V7BF3¢fV3Å7G&æsâÓâWD6öFR°¢bF2æ5öV×G°¢W&çFÆâ&ç7V7B&WV&W2BÆV7BöæRF"°¢&WGW&âWD6öFS£¦g&öÒ"°¢Ð¢ÆWB×WBfÆVBÒfÇ6S°¢f÷"FâF2°¢ÖF6ç7V7EöfÆRgF°¢ö²æfòÓâ°¢&çFÆâ¢'F¢·ÕÆææÖS¢·ÕÆç6¦S¢·Ò'FW5Ææ¶æC¢·ÕÆæÖÖS¢·ÕÆæWFVç6öã¢·ÕÆæFWFV7FVEö'¢·ÕÆç&VF&ÆS¢·ÕÆâ"À¢æfòçFæF7ÆÀ¢æfòæfÆUöæÖRÀ¢æfòç6¦RÀ¢æfòæ¶æBÀ¢æfòæÖÖRÀ¢æfòæWFVç6öâæ5öFW&VbçVçw&ö÷""æöæR"À¢æfòç6÷W&6RÀ¢æfòç&VF&ÆP¢°¢Ð¢W'"W'&÷"Óâ°¢W&çFÆâ'·Ó¢¶W'&÷'Ò"ÂF°¢fÆVBÒG'VS°¢Ð¢Ð¢Ð¢bfÆVB°¢WD6öFS£¦g&öÒ¢ÒVÇ6R°¢WD6öFS£¥5T44U50¢Ð§Ð ¦fâFö7F÷"ÓâWD6öFR°¢&çFÆâ$ôÔädõ$ÒFö7F÷""°¢&çFÆâ'fW'6öã¢µdU%4ôçÒ"°¢&çFÆâ'ÆFf÷&Ó¢·Ò"ÂVçc£¦6öç7G3£¤õ2°¢&çFÆâ&&6FV7GW&S¢·Ò"ÂVçc£¦6öç7G3£¤$4°¢&çFÆâ¢&7U÷F&VG3¢·Ò"À¢7FC£§F&VC£¦fÆ&ÆU÷&ÆÆVÆ6Ò¢æÖÆçÂâævWB¢çVçw&ö÷"¢°¢&çFÆâ¢&7W'&VçEöF&V7F÷'¢·Ò"À¢Vçc£¦7W'&VçEöF"¢æÖÇÂæF7ÆçFõ÷7G&ær¢çVçw&ö÷%öVÇ6RÅ÷Â'VæfÆ&ÆR"æçFò¢°¢ÆWBFV×ÒVçc£§FV×öF"°¢ÆWBFV×öö²ÒFV×æ5öF"bbg3£¦ÖWFFFgFV×æ5öö²°¢&çFÆâ¢'FV×öF&V7F÷'¢·ÕÆçFV×öF&V7F÷'÷w&F&ÆS¢·ÕÆæ6÷&U÷7FGW3¢&VG"À¢FV×æF7ÆÀ¢FV×öö°¢°¢&çFÆâ'&÷fFW"æ'VÇFâÖFF¢fÆ&ÆR§6öâÂ77bÂG7bÂ§6öæÂÂÖBÂFÖÂÂGB"°¢&çFÆâ'&÷fFW"æ'VÇFâÖÖvS¢fÆ&ÆR&×ÂÒ"° ¢ÆWB'VææW"Ò77FVÔ6öÖÖæE'VææW#°¢bÆWBö²rÒ'VææW"ç'Vâ¢d6öÖÖæE7V3£¦æWr&ff×Vr"¢æ&r"ÖFUö&ææW""¢æ&r"Öv66VÇ2"À¢°¢brç7FGW2ÓÒ6öÖR°¢ÆWB66VÇ3¢fV3Âg7G#âÒp¢ç7FF÷W@¢æÆæW2¢æÖ7G#£§G&Ò¢æfÇFW"ÆÇÂÂæ5öV×GbbÂç7F'G5÷vF$&Gv&R66VÆW&Föâ"¢æ6öÆÆV7B°¢&çFÆâ¢&ff×Vuöv66VÇ3¢·Ò"À¢b66VÇ2æ5öV×G°¢&æöæR"çFõ÷7G&ær¢ÒVÇ6R°¢66VÇ2æ¦öâ"Â"¢Ð¢°¢Ð¢Ð¢f÷"7FGW2â°¢ff×Vr&ff×Vr"Â'VææW"æF66÷fW"À¢Æ'&Vöff6R'6öff6R"Â'VææW"æF66÷fW"À¢Fb'Fb"Â'VææW"æF66÷fW"À¢&W6öÇfUöÖvVÖv6²æF66÷fW"À¢æFö2'æFö2"Â'VææW"æF66÷fW"À¢WgFööÂ&WgFööÂ"Â'VææW"æF66÷fW"À¢Ò°¢ÆWBFWFÂÒ7FGW2çfW'6öâæ5öFW&VbçVçw&ö÷"7FGW2æFWFÂæ5÷7G"°¢&çFÆâ¢'&÷fFW"ç·Ó¢·Ò¶FWFÇÒ"À¢7FGW2æFW67&F÷"æBÀ¢b7FGW2æfÆ&ÆR°¢&fÆ&ÆR ¢ÒVÇ6R°¢'VæfÆ&ÆR ¢Ð¢°¢Ð ¢ÆWB62ÒöÖæf÷&Õ÷ÆFf÷&Ó£¦7W'&VçEö6&ÆFW2°¢&çFÆâ¢'ÆFf÷&ÒæçFVw&Föã¢·Ò·Ò"À¢62çÆFf÷&ÒÂ62ææFfUöFFW ¢°¢f÷"VçG'â62æ6&ÆFW2°¢&çFÆâ'ÆFf÷&Òç·Ó¢³£÷Ò"ÂVçG'æ6&ÆGææÖRÂVçG'ç7FGW2°¢Ð ¢bFV×öö²°¢WD6öFS£¥5T44U50¢ÒVÇ6R°¢WD6öFS£¦g&öÒ¢Ð§Ð ¦fâFö7F÷%ö6ÖB&w3¢fV3Å7G&æsâÓâWD6öFR°¢b&w2æFW"æçÆÂÓÒ"ÒÖf"ÇÂÓÒ"ÒÖç7FÆÂ"°¢ÆWBf÷'v&FVC¢fV3Å7G&æsâÒ&w0¢æçFõöFW"¢æfÇFW"ÆÂÒ"ÒÖf"bbÒ"ÒÖç7FÆÂ"¢æ6öÆÆV7B°¢&WGW&â6WGWö6ÖBf÷'v&FVB°¢Ð¢Fö7F÷"§Ð ¢5¶FW&fRFV'VrÂ6ÆöæRÂ6÷Â'FÄWÂWÐ¦VçVÒ6¶vTÖævW"°¢DvWBÀ¢FæbÀ¢6ÖâÀ¢'&WrÀ¢vævWBÀ¢6ö6òÀ§Ð ¦×Â6¶vTÖævW"°¢fâFWFV7B'VææW#¢×Â6öÖÖæE'VææW"Óâ÷FöãÅ6VÆcâ°¢ÆWB6æFFFW3¢e²g7G"Â6VÆbÒÒe°¢&BÖvWB"Â6VÆc£¤DvWBÀ¢&Fæb"Â6VÆc£¤FæbÀ¢'6Öâ"Â6VÆc£¥6ÖâÀ¢&'&Wr"Â6VÆc£¤'&WrÀ¢'vævWB"Â6VÆc£¥vævWBÀ¢&6ö6ò"Â6VÆc£¤6ö6òÀ¢Ó°¢f÷"&âÂÒâ6æFFFW2°¢bÆWBö²÷WBÒ'VææW"ç'Vâd6öÖÖæE7V3£¦æWr&âæ&r"Ò×fW'6öâ"°¢b÷WBç7FGW2ÓÒ6öÖR°¢&WGW&â6öÖR§Ò°¢Ð¢Ð¢Ð¢æöæP¢Ð ¢fâ6¶vUöf÷"6VÆbÂ&÷fFW%öC¢g7G"Óâ÷FöãÂbw7FF27G#â°¢ÖF66VÆbÂ&÷fFW%öB°¢6VÆc£¤DvWBÂ&ff×Vr"Óâ6öÖR&ff×Vr"À¢6VÆc£¤DvWBÂ&Æ'&Vöff6R"Óâ6öÖR&Æ'&Vöff6R"À¢6VÆc£¤DvWBÂ'Fb"Óâ6öÖR'Fb"À¢6VÆc£¤DvWBÂ&ÖvVÖv6²"Óâ6öÖR&ÖvVÖv6²"À¢6VÆc£¤DvWBÂ'æFö2"Óâ6öÖR'æFö2"À¢6VÆc£¤DvWBÂ&WgFööÂ"Óâ6öÖR&Æ&ÖvRÖWgFööÂ×W&Â"À ¢6VÆc£¤FæbÂ&ff×Vr"Óâ6öÖR&ff×Vr"À¢6VÆc£¤FæbÂ&Æ'&Vöff6R"Óâ6öÖR&Æ'&Vöff6R"À¢6VÆc£¤FæbÂ'Fb"Óâ6öÖR'Fb"À¢6VÆc£¤FæbÂ&ÖvVÖv6²"Óâ6öÖR$ÖvTÖv6²"À¢6VÆc£¤FæbÂ'æFö2"Óâ6öÖR'æFö2"À¢6VÆc£¤FæbÂ&WgFööÂ"Óâ6öÖR'W&ÂÔÖvRÔWeFööÂ"À ¢6VÆc£¥6ÖâÂ&ff×Vr"Óâ6öÖR&ff×Vr"À¢6VÆc£¥6ÖâÂ&Æ'&Vöff6R"Óâ6öÖR&Æ'&Vöff6RÖg&W6"À¢6VÆc£¥6ÖâÂ'Fb"Óâ6öÖR'Fb"À¢6VÆc£¥6ÖâÂ&ÖvVÖv6²"Óâ6öÖR&ÖvVÖv6²"À¢6VÆc£¥6ÖâÂ'æFö2"Óâ6öÖR'æFö2"À¢6VÆc£¥6ÖâÂ&WgFööÂ"Óâ6öÖR'W&ÂÖÖvRÖWgFööÂ"À ¢6VÆc£¤'&WrÂ&ff×Vr"Óâ6öÖR&ff×Vr"À¢6VÆc£¤'&WrÂ&Æ'&Vöff6R"Óâ6öÖR&Æ'&Vöff6R"À¢6VÆc£¤'&WrÂ'Fb"Óâ6öÖR'Fb"À¢6VÆc£¤'&WrÂ&ÖvVÖv6²"Óâ6öÖR&ÖvVÖv6²"À¢6VÆc£¤'&WrÂ'æFö2"Óâ6öÖR'æFö2"À¢6VÆc£¤'&WrÂ&WgFööÂ"Óâ6öÖR&WgFööÂ"À ¢6VÆc£¥vævWBÂ&ff×Vr"Óâ6öÖR$wâädf×Vr"À¢6VÆc£¥vævWBÂ&Æ'&Vöff6R"Óâ6öÖR%FTFö7VÖVçDf÷VæFFöâäÆ'&Töff6R"À¢6VÆc£¥vævWBÂ'Fb"Óâ6öÖR%DbåDb"À¢6VÆc£¥vævWBÂ&ÖvVÖv6²"Óâ6öÖR$ÖvTÖv6²äÖvTÖv6²"À¢6VÆc£¥vævWBÂ'æFö2"Óâ6öÖR$¦öäÖ4f&ÆæRåæFö2"À¢6VÆc£¥vævWBÂ&WgFööÂ"Óâ6öÖR$öÆfW$&WG¢äWeFööÂ"À ¢6VÆc£¤6ö6òÂ&ff×Vr"Óâ6öÖR&ff×Vr"À¢6VÆc£¤6ö6òÂ&Æ'&Vöff6R"Óâ6öÖR&Æ'&Vöff6RÖg&W6"À¢6VÆc£¤6ö6òÂ'Fb"Óâ6öÖR'Fb"À¢6VÆc£¤6ö6òÂ&ÖvVÖv6²"Óâ6öÖR&ÖvVÖv6²"À¢6VÆc£¤6ö6òÂ'æFö2"Óâ6öÖR'æFö2"À¢6VÆc£¤6ö6òÂ&WgFööÂ"Óâ6öÖR&WgFööÂ"À ¢òÓâæöæRÀ¢Ð¢Ð ¢fâ'VÆEöç7FÆÅö6öÖÖæG26VÆbÂ6¶vW3¢e²g7G%ÒÓâfV3ÅfV3Å7G&æsãâ°¢b6¶vW2æ5öV×G°¢&WGW&âfV3£¦æWr°¢Ð¢ÖF66VÆb°¢6VÆc£¤DvWBÓâ°¢ÆWB×WB6ÖBÒfV2°¢'7VFò"æçFòÀ¢&BÖvWB"æçFòÀ¢&ç7FÆÂ"æçFòÀ¢"×"æçFòÀ¢Ó°¢6ÖBæWFVæB6¶vW2æFW"æÖÇÂ§çFõ÷7G&ær°¢fV2¶6ÖEÐ¢Ð¢6VÆc£¤FæbÓâ°¢ÆWB×WB6ÖBÒfV2²'7VFò"æçFòÂ&Fæb"æçFòÂ&ç7FÆÂ"æçFòÂ"×"æçFòÓ°¢6ÖBæWFVæB6¶vW2æFW"æÖÇÂ§çFõ÷7G&ær°¢fV2¶6ÖEÐ¢Ð¢6VÆc£¥6ÖâÓâ°¢ÆWB×WB6ÖBÒfV2°¢'7VFò"æçFòÀ¢'6Öâ"æçFòÀ¢"Õ2"æçFòÀ¢"ÒÖæö6öæf&Ò"æçFòÀ¢Ó°¢6ÖBæWFVæB6¶vW2æFW"æÖÇÂ§çFõ÷7G&ær°¢fV2¶6ÖEÐ¢Ð¢6VÆc£¤'&WrÓâ°¢ÆWB×WB6ÖBÒfV2²&'&Wr"æçFòÂ&ç7FÆÂ"æçFòÓ°¢6ÖBæWFVæB6¶vW2æFW"æÖÇÂ§çFõ÷7G&ær°¢fV2¶6ÖEÐ¢Ð¢6VÆc£¥vævWBÓâ6¶vW0¢æFW"¢æÖÇÂ°¢fV2°¢'vævWB"æçFòÀ¢&ç7FÆÂ"æçFòÀ¢"ÒÖB"æçFòÀ¢§çFõ÷7G&ærÀ¢"ÖR"æçFòÀ¢Ð¢Ò¢æ6öÆÆV7BÀ¢6VÆc£¤6ö6òÓâ°¢ÆWB×WB6ÖBÒfV2²&6ö6ò"æçFòÂ&ç7FÆÂ"æçFòÂ"×"æçFòÓ°¢6ÖBæWFVæB6¶vW2æFW"æÖÇÂ§çFõ÷7G&ær°¢fV2¶6ÖEÐ¢Ð¢Ð¢Ð§Ð ¦fâF66÷fW%öÖ76æu÷&÷fFW'2'VææW#¢77FVÔ6öÖÖæE'VææW"ÓâfV3Âbw7FF27G#â°¢°¢ff×Vr&ff×Vr"Â'VææW"æF66÷fW"À¢Æ'&Vöff6R'6öff6R"Â'VææW"æF66÷fW"À¢Fb'Fb"Â'VææW"æF66÷fW"À¢&W6öÇfUöÖvVÖv6²æF66÷fW"À¢æFö2'æFö2"Â'VææW"æF66÷fW"À¢WgFööÂ&WgFööÂ"Â'VææW"æF66÷fW"À¢Ð¢æçFõöFW"¢æfÇFW"Ç7Â2æfÆ&ÆR¢æÖÇ7Â2æFW67&F÷"æB¢æ6öÆÆV7B§Ð ¦fâ6WGWö6ÖB&w3¢fV3Å7G&æsâÓâWD6öFR°¢W6R7FC£¦ó£§´5FW&ÖæÂÂw&FWÓ° ¢ÆWB×WB6V6µööæÇÒfÇ6S°¢ÆWB×WBG'÷'VâÒfÇ6S°¢ÆWB×WBWFõ÷W2ÒfÇ6S°¢f÷"&râf&w2°¢ÖF6&ræ5÷7G"°¢"ÒÖ6V6²"Óâ6V6µööæÇÒG'VRÀ¢"ÒÖG'×'Vâ"ÓâG'÷'VâÒG'VRÀ¢"Ò×W2"Â"×"ÓâWFõ÷W2ÒG'VRÀ¢÷FW"Óâ°¢W&çFÆâ'Væ¶æ÷vâ6WGW÷Föã¢¶÷FW'Ò"°¢W&çFÆâ'W6vS¢öÖæf÷&Ò6WGW²ÒÖ6V6µÒ²ÒÖG'×'VåÒ²Ò×W5Ò"°¢&WGW&âWD6öFS£¦g&öÒ"°¢Ð¢Ð¢Ð ¢ÆWBòÒFö7F÷"°¢ÆWB'VææW"Ò77FVÔ6öÖÖæE'VææW#°¢ÆWBÖ76ærÒF66÷fW%öÖ76æu÷&÷fFW'2'VææW"°¢bÖ76æræ5öV×G°¢&çFÆâ%Æç6WGW¢ÆÂWFW&æÂ&÷fFW'2&RÇ&VGç7FÆÆVBâ"°¢&WGW&âWD6öFS£¥5T44U53°¢Ð ¢&çFÆâ¢%Æç6WGW¢Ö76ærWFW&æÂ&÷fFW"2¢·Ò"À¢Ö76æræ¦öâ"Â"¢°¢ÆWB6öÖRÒÒ6¶vTÖævW#£¦FWFV7B'VææW"VÇ6R°¢&çFÆâ¢'6WGW¢æò7W÷'FVB6¶vRÖævW"FWFV7FVC²ç7FÆÂ·ÒÖçVÆÇæB&R×'VâöÖæf÷&ÒFö7F÷&â"À¢Ö76æræ¦öâ"Â"¢°¢&WGW&âWD6öFS£¥5T44U53°¢Ó° ¢ÆWB6¶vW3¢fV3Âg7G#âÒÖ76æræFW"æfÇFW%öÖÆGÂÒç6¶vUöf÷"Bæ6öÆÆV7B°¢ÆWB6öÖÖæG2ÒÒæ'VÆEöç7FÆÅö6öÖÖæG2g6¶vW2°¢f÷"6ÖBâf6öÖÖæG2°¢&çFÆâ'6WGW¢ç7FÆÂ6öÖÖæC¢·Ò"Â6ÖBæ¦öâ""°¢Ð ¢b6V6µööæÇÇÂG'÷'Vâ°¢&çFÆâ'6WGW¢'VâöÖæf÷&Ò6WGW÷"öÖæf÷&Ò6WGWÒ×W6Fòç7FÆÂÖ76ærFWVæFVæ6W2â"°¢&WGW&âWD6öFS£¥5T44U53°¢Ð ¢ÆWB&÷fVBÒbWFõ÷W2°¢G'VP¢ÒVÇ6Rb7FC£¦ó£§7FFâæ5÷FW&ÖæÂ°¢&çB$ç7FÆÂÖ76ærFWVæFVæ6W2æ÷sò·ôåÓ¢"°¢ÆWBòÒ7FC£¦ó£§7FF÷WBæfÇW6°¢ÆWB×WBÆæRÒ7G&æs£¦æWr°¢b7FC£¦ó£§7FFâç&VEöÆæRf×WBÆæRæ5öö²°¢ÖF6W2ÆæRçG&ÒçFõö66öÆ÷vW&66Ræ5÷7G"Â'"Â'W2"¢ÒVÇ6R°¢fÇ6P¢Ð¢ÒVÇ6R°¢&çFÆâ'6WGW¢æöâÖçFW&7FfR7FFã²72Ò×W6Fòç7FÆÂWFöÖF6ÆÇâ"°¢fÇ6P¢Ó° ¢b&÷fVB°¢&çFÆâ'6WGW¢6¶VBç7FÆÆFöã²W7Fær77FVÒÆVgBVæ6ævVBâ"°¢&WGW&âWD6öFS£¥5T44U53°¢Ð ¢f÷"6ÖBâf6öÖÖæG2°¢ÆWB×WB&ö2Ò7FC£§&ö6W73£¤6öÖÖæC£¦æWrf6ÖE³Ò°¢&ö2æ&w2f6ÖE³âåÒ°¢ÖF6&ö2ç7FGW2°¢ö²7FGW2b7FGW2ç7V66W72Óâ·Ð¢ö²7FGW2Óâ°¢W&çFÆâ¢'6WGW¢6öÖÖæBWFVBvF7FGW2·7FGW7Ó¢·Ò"À¢6ÖBæ¦öâ""¢°¢&WGW&âWD6öFS£¦g&öÒ°¢Ð¢W'"W'"Óâ°¢W&çFÆâ'6WGW¢fÆVBFò'Vâ·Ó¢¶W''Ò"Â6ÖE³Ò°¢&WGW&âWD6öFS£¦g&öÒ°¢Ð¢Ð¢Ð ¢ÆWB&VÖæærÒF66÷fW%öÖ76æu÷&÷fFW'2'VææW"°¢b&VÖææræ5öV×G°¢&çFÆâ'6WGW¢ÆÂÖ76ærFWVæFVæ6W2ç7FÆÆVBæBfW&fVBâ"°¢WD6öFS£¥5T44U50¢ÒVÇ6R°¢W&çFÆâ¢'6WGW¢7FÆÂÖ76ærgFW"ç7FÆÃ¢·Ò"À¢&VÖææræ¦öâ"Â"¢°¢WD6öFS£¦g&öÒ¢Ð§Ð ¦fâ6öçfW'B&w3¢fV3Å7G&æsâÓâWD6öFR°¢ÆWB×WBf÷&6RÒfÇ6S°¢ÆWB×WB6ö×7BÒfÇ6S°¢ÆWB×WBWFõ÷&VæÖRÒfÇ6S°¢ÆWB×WB÷6FöæÂÒfV3£¦æWr°¢f÷"&râ&w2°¢ÖF6&ræ5÷7G"°¢"ÒÖf÷&6R"Â"Öb"Óâf÷&6RÒG'VRÀ¢"ÒÖ6ö×7B"Óâ6ö×7BÒG'VRÀ¢"ÒÖWFò×&VæÖR"ÓâWFõ÷&VæÖRÒG'VRÀ¢òÓâ÷6FöæÂçW6&rÀ¢Ð¢Ð¢b÷6FöæÂæÆVâÒ"°¢W&çFÆâ'W6vS¢öÖæf÷&Ò6öçfW'BÄåUCâÄõUEUCâ²ÒÖf÷&6UÒ²ÒÖ6ö×7EÒ²ÒÖWFò×&VæÖUÒ"°¢&WGW&âWD6öFS£¦g&öÒ"°¢Ð¢ÆWBçWBÒF'Vc£¦g&öÒg÷6FöæÅ³Ò°¢ÆWB&uö÷WGWBÒF'Vc£¦g&öÒg÷6FöæÅ³Ò°¢ÆWB÷WGWBÒbWFõ÷&VæÖRbbf÷&6R°¢6öÆÆ6öå÷6fUö÷WGWBg&uö÷WGWB¢ÒVÇ6R°¢&uö÷WGW@¢Ó°¢ÖF6WV7WFUö6öçfW'BfçWBÂf÷WGWBÂf÷&6RÂ6ö×7B°¢ö²7VÖÖ'Óâ°¢&çFÆâ'·7VÖÖ'Ò"°¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ&6öçfW'BfÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢Ð§Ð ¦fâWV7WFUö6öçfW'B¢çWC¢eFÀ¢÷WGWC¢eFÀ¢f÷&6S¢&ööÂÀ¢6ö×7C¢&ööÂÀ¢Óâ&W7VÇCÅ7G&ærÂ7G&æsâ°¢bçWBÓÒ÷WGWB°¢&WGW&âW'"&÷WGWBF×W7BFffW"g&öÒçWBF"æçFò°¢Ð¢b÷WGWBæW7G2bbf÷&6R°¢&WGW&âW'"f÷&ÖB¢&÷WGWBÇ&VGW7G272ÒÖf÷&6RFò÷fW'w&FR¢·Ò"À¢÷WGWBæF7Æ¢°¢Ð ¢ÆWBæfòÒç7V7EöfÆRçWBæÖöW'"ÆWÂRçFõ÷7G&æró°¢ÆWBg&öÕöWBÒæfð¢æWFVç6öà¢æ5öFW&Vb¢æÖ7G#£§Fõö66öÆ÷vW&66R¢æöµö÷%öVÇ6RÇÂ&6÷VÆBæ÷BFWFW&ÖæRçWBWFVç6öâ"çFõö÷væVBó°¢ÆWBFõöWBÒ÷WGW@¢æWFVç6öâ¢ææE÷FVâÆWÂRçFõ÷7G"¢æÖ7G#£§Fõö66öÆ÷vW&66R¢æöµö÷%öVÇ6RÇÂ&÷WGWBF×W7BfRâWFVç6öâ"çFõö÷væVBó° ¢ÆWBw&Ò6öçfW'6öäw&£¦FVfVÇEöw&°¢ÆWBFÒw&¢æfæE÷Ffg&öÕöWBÂgFõöWB¢æöµö÷%öVÇ6RÇÂf÷&ÖB&æò6öçfW'6öâFg&öÒw¶g&öÕöWGÒrFòw·FõöWGÒr"ó°¢ÆWB×WB¦ö"Ò¦ö#£¦æWr¢f÷&ÖB&6öçfW'C§¶g&öÕöWGÒÓç·FõöWGÒ"À¢fV2¶çWBçFõ÷Fö'VbÒÀ¢6öÖR÷WGWBçFõ÷Fö'VbÀ¢°¢¦ö"ç7F'B° ¢ÆWB×WBFV×3¢fV3ÅF'VcâÒfV3£¦æWr°¢ÆWB×WB7W'&VçEöçWBÒçWBçFõ÷Fö'Vb°¢ÆWB×WB÷÷&÷fFW'2ÒfV3£§vFö66GFæÆVâ°¢ÆWB×WBv÷'7EöÆ÷72ÒF³ÒæÆ÷73°¢ÆWB7FvVEö÷WGWBÒ7FvVEö÷WGWE÷F÷WGWBó°¢FV×2çW67FvVEö÷WGWBæ6ÆöæR° ¢ÆWB×WBWV5÷&W7VÇC¢&W7VÇCÂÂ7G&æsâÒö²°¢f÷"GÂVFvRâFæFW"æVçVÖW&FR°¢bVFvRæÆ÷72âv÷'7EöÆ÷72°¢v÷'7EöÆ÷72ÒVFvRæÆ÷73°¢Ð¢÷÷&÷fFW'2çW6VFvRç&÷fFW"°¢ÆWB5öÆ7BÒG²ÓÒFæÆVâ°¢ÆWB7FWö÷WGWBÒb5öÆ7B°¢7FvVEö÷WGWBæ6ÆöæR¢ÒVÇ6R°¢ÆWBF×ÒVçc£§FV×öF"æ¦öâf÷&ÖB¢&öÖæf÷&ÒÖ÷×·Ò×¶GÒç·Ò"À¢7FC£§&ö6W73£¦BÀ¢VFvRçFð¢°¢ÆWBòÒg3£§&VÖ÷fUöfÆRgF×°¢FV×2çW6F×æ6ÆöæR°¢F× ¢Ó°¢bÆWBW'"W'"ÒWV7WFU÷6ævÆUö÷f7W'&VçEöçWBÂg7FWö÷WGWBÂVFvRÂ6ö×7B°¢WV5÷&W7VÇBÒW'"W'"°¢'&V³°¢Ð¢7W'&VçEöçWBÒ7FWö÷WGWC°¢Ð ¢bÆWBW'"W'"ÒWV5÷&W7VÇB°¢f÷"F×âgFV×2°¢ÆWBòÒg3£§&VÖ÷fUöfÆRF×°¢Ð¢¦ö"æfÂfW'"°¢&WGW&âW'"W'"°¢Ð¢b7FvVEö÷WGWBæ5öfÆR°¢ÆWBW'"Òf÷&ÖB&6öçfW'6öâ6ö×ÆWFVBvF÷WB&öGV6ær·Ò"Â7FvVEö÷WGWBæF7Æ°¢f÷"F×âgFV×2°¢ÆWBòÒg3£§&VÖ÷fUöfÆRF×°¢Ð¢¦ö"æfÂfW'"°¢&WGW&âW'"W'"°¢Ð¢bÆWBW'"W'"ÒöÖæf÷&Õö6÷&S£§V&Æ6÷7FvVBg7FvVEö÷WGWBÂ÷WGWBæÖöW'"ÆWÂRçFõ÷7G&ær°¢f÷"F×âgFV×2°¢ÆWBòÒg3£§&VÖ÷fUöfÆRF×°¢Ð¢¦ö"æfÂfW'"°¢&WGW&âW'"W'"°¢Ð¢f÷"F×âgFV×2°¢ÆWBòÒg3£§&VÖ÷fUöfÆRF×°¢Ð¢¦ö"ç7V66VVB°¢ö²f÷&ÖB¢&6öçfW'FVB·ÒÓâ·Òf·Ò·Ò"À¢çWBæF7ÆÀ¢÷WGWBæF7ÆÀ¢÷÷&÷fFW'2æ¦öâ"Óâ"À¢v÷'7EöÆ÷70¢§Ð ¦fâ7FvVEö÷WGWE÷F÷WGWC¢eFÓâ&W7VÇCÅF'VbÂ7G&æsâ°¢ÆWB&VçBÒ÷WGWBç&VçBçVçw&ö÷%öVÇ6RÇÂF£¦æWr"â"°¢ÆWBæÖRÒ÷WGW@¢æfÆUöæÖR¢ææE÷FVâÆæÖWÂæÖRçFõ÷7G"¢æöµö÷%öVÇ6RÇÂ&÷WGWBF2æòfÆRæÖR"çFõö÷væVBó°¢ÆWBWFVç6öâÒ÷WGW@¢æWFVç6öâ¢ææE÷FVâÆWFVç6öçÂWFVç6öâçFõ÷7G"¢æöµö÷%öVÇ6RÇÂ&÷WGWBF×W7BfRâWFVç6öâ"çFõö÷væVBó°¢f÷"GFV×Bââã°¢ÆWB6æFFFRÒ&VçBæ¦öâf÷&ÖB¢"ç¶æÖWÒæöÖæf÷&Ò×7FvR×·Ò×¶GFV×GÒç¶WFVç6öçÒ"À¢7FC£§&ö6W73£¦B¢°¢b6æFFFRæW7G2°¢&WGW&âö²6æFFFR°¢Ð¢Ð¢W'"f÷&ÖB&6÷VÆBæ÷B&W6W'fR7FværF&W6FR·Ò"Â÷WGWBæF7Æ§Ð ¦fâWV7WFU÷6ævÆUö÷¢çWC¢eFÀ¢÷WGWC¢eFÀ¢VFvS¢d6öçfW'6öäVFvRÀ¢6ö×7C¢&ööÂÀ¢Óâ&W7VÇCÂÂ7G&æsâ°¢ÖF6VFvRæg&öÒÂVFvRçFò°¢&§6öâ"Â&§6öâ"Óâ7G&VÕö§6öå÷G&ç6f÷&ÒçWBÂ÷WGWBÂ6ö×7B¢æÖÅ÷Â¢æÖöW'"ÆWÂRçFõ÷7G&ærÀ¢'ÖÂ"Â&§6öâ"Â'ÖÂ"Â&§6öâ"Óâ°¢ÆWBFWBÒg3£§&VE÷Fõ÷7G&ærçWBæÖöW'"ÆWÂRçFõ÷7G&æró°¢ÆWB§6öâÒÖÅ÷Fõö§6öâgFWBæÖöW'"ÆWÂRçFõ÷7G&æró°¢FöÖ5÷w&FR÷WGWBÂ§6öâæ5ö'FW2æÖöW'"ÆWÂRçFõ÷7G&ær¢Ð¢'FöÖÂ"Â&§6öâ"Óâ°¢ÆWBFWBÒg3£§&VE÷Fõ÷7G&ærçWBæÖöW'"ÆWÂRçFõ÷7G&æró°¢ÆWB§6öâÒFöÖÅ÷Fõö§6öâgFWBæÖöW'"ÆWÂRçFõ÷7G&æró°¢FöÖ5÷w&FR÷WGWBÂ§6öâæ5ö'FW2æÖöW'"ÆWÂRçFõ÷7G&ær¢Ð¢'ÖÂ"Â'ÖÂ"Óâ°¢ÆWBFWBÒg3£§&VE÷Fõ÷7G&ærçWBæÖöW'"ÆWÂRçFõ÷7G&æró°¢ÆWBÖÂÒf÷&ÖE÷ÖÂgFWBæÖöW'"ÆWÂRçFõ÷7G&æró°¢FöÖ5÷w&FR÷WGWBÂÖÂæ5ö'FW2æÖöW'"ÆWÂRçFõ÷7G&ær¢Ð¢&77b"Â'G7b"ÓâöÖæf÷&Õö6÷&S£¦FF£§7G&VÕö77e÷Fõ÷G7bçWBÂ÷WGWB¢æÖÅ÷Â¢æÖöW'"ÆWÂRçFõ÷7G&ærÀ¢'G7b"Â&77b"ÓâöÖæf÷&Õö6÷&S£¦FF£§7G&VÕ÷G7e÷Fõö77bçWBÂ÷WGWB¢æÖÅ÷Â¢æÖöW'"ÆWÂRçFõ÷7G&ærÀ¢&77b"Â&§6öæÂ"ÓâöÖæf÷&Õö6÷&S£¦FF£§7G&VÕö77e÷Fõö§6öæÂçWBÂ÷WGWB¢æÖÅ÷Â¢æÖöW'"ÆWÂRçFõ÷7G&ærÀ¢&§6öæÂ"Â&§6öæÂ"ÓâöÖæf÷&Õö6÷&S£¦FF£§7G&VÕö§6öæÅöf÷&ÖBçWBÂ÷WGWBÂ6ö×7B¢æÖÅ÷Â¢æÖöW'"ÆWÂRçFõ÷7G&ærÀ¢&ÖB"Â&FÖÂ"Óâ°¢ÆWBFWBÒg3£§&VE÷Fõ÷7G&ærçWBæÖöW'"ÆWÂRçFõ÷7G&æró°¢FöÖ5÷w&FR÷WGWBÂÖ&¶F÷vå÷FõöFÖÂgFWBæ5ö'FW2æÖöW'"ÆWÂRçFõ÷7G&ær¢Ð¢&FÖÂ"Â'GB"Óâ°¢ÆWBFWBÒg3£§&VE÷Fõ÷7G&ærçWBæÖöW'"ÆWÂRçFõ÷7G&æró°¢FöÖ5÷w&FR÷WGWBÂFÖÅ÷Fõ÷FWBgFWBæ5ö'FW2æÖöW'"ÆWÂRçFõ÷7G&ær¢Ð¢&&×"Â'Ò"Óâ7G&VÕö&×÷Fõ÷ÒçWBÂ÷WGWBæÖöW'"ÆWÂRçFõ÷7G&ærÀ¢'Ò"Â&&×"Óâ7G&VÕ÷Õ÷Fõö&×çWBÂ÷WGWBæÖöW'"ÆWÂRçFõ÷7G&ærÀ¢òbVFvRç&÷fFW"ÓÒ&ff×Vr"Óâ°¢ÆWB&÷fFW"Òff×Vr&ff×Vr"Â77FVÔ6öÖÖæE'VææW"°¢ÆWBçbÒff×Vu÷G&ç66öFRçWBÂ÷WGWBæÖöW'"ÆWÂRçFõ÷7G&æró°¢&÷fFW ¢æWV7WFRfçb¢æÖÅ÷Â¢æÖöW'"ÆWÂRçFõ÷7G&ær¢Ð¢òbVFvRç&÷fFW"ÓÒ&Æ'&Vöff6R"Óâ°¢ÆWB&÷fFW"ÒÆ'&Vöff6R'6öff6R"Â77FVÔ6öÖÖæE'VææW"°¢ÆWBçbÒÆ'&Vöff6UöFö7VÖVçE÷Fõ÷FbçWBÂ÷WGWBæÖöW'"ÆWÂRçFõ÷7G&æró°¢&÷fFW ¢æWV7WFRfçb¢æÖÅ÷Â¢æÖöW'"ÆWÂRçFõ÷7G&ær¢Ð¢òbVFvRç&÷fFW"ÓÒ'Fb"Óâ°¢ÆWB&÷fFW"ÒFb'Fb"Â77FVÔ6öÖÖæE'VææW"°¢ÆWBçbÒFeö6ö×&W72çWBÂ÷WGWBæÖöW'"ÆWÂRçFõ÷7G&æró°¢&÷fFW ¢æWV7WFRfçb¢æÖÅ÷Â¢æÖöW'"ÆWÂRçFõ÷7G&ær¢Ð¢òbVFvRç&÷fFW"ÓÒ&ÖvVÖv6²"Óâ°¢ÆWB&÷fFW"ÒÖvVÖv6µ÷vFöfÆÆ&6²77FVÔ6öÖÖæE'VææW"°¢ÆWBçbÒÖvVÖv6µö6öçfW'BçWBÂ÷WGWBæÖöW'"ÆWÂRçFõ÷7G&æró°¢&÷fFW ¢æWV7WFRfçb¢æÖÅ÷Â¢æÖöW'"ÆWÂRçFõ÷7G&ær¢Ð¢òbVFvRç&÷fFW"ÓÒ'æFö2"Óâ°¢ÆWB&÷fFW"ÒæFö2'æFö2"Â77FVÔ6öÖÖæE'VææW"°¢ÆWBçbÒæFö5ö6öçfW'BçWBÂ÷WGWBæÖöW'"ÆWÂRçFõ÷7G&æró°¢&÷fFW ¢æWV7WFRfçb¢æÖÅ÷Â¢æÖöW'"ÆWÂRçFõ÷7G&ær¢Ð¢òÓâW'"f÷&ÖB¢'&÷fFW"w·Òr2æ÷Bv&VBf÷"w·ÒrÓâw·Òr"À¢VFvRç&÷fFW"ÂVFvRæg&öÒÂVFvRçFð¢À¢Ð§Ð ¦fâ6öfÆW2F3¢fV3Å7G&æsâÓâWD6öFR°¢bF2æ5öV×G°¢W&çFÆâ&6&WV&W2BÆV7BöæRF"°¢&WGW&âWD6öFS£¦g&öÒ"°¢Ð¢ÆWB×WBfÆVBÒfÇ6S°¢f÷"FâF2°¢ÖF6öÖæf÷&Õö6÷&S£¦FF£§6#SeöfÆRgF°¢ö²FvW7BÓâ&çFÆâ'¶FvW7GÒ·FÒ"À¢W'"W'"Óâ°¢W&çFÆâ'·FÓ¢¶W''Ò"°¢fÆVBÒG'VS°¢Ð¢Ð¢Ð¢bfÆVB°¢WD6öFS£¦g&öÒ¢ÒVÇ6R°¢WD6öFS£¥5T44U50¢Ð§Ð ¦fâVW'öw&&w3¢fV3Å7G&æsâÓâWD6öFR°¢ÆWBw&Ò6öçfW'6öäw&£¦FVfVÇEöw&°¢ÖF6&w2æ5÷6Æ6R°¢¶g&öÕÒÓâ°¢ÆWBF&vWG2Òw&çF&vWG5öf÷"g&öÒ°¢bF&vWG2æ5öV×G°¢&çFÆâ&æòF&V7B6öçfW'6öç2g&öÒw¶g&ö×Òr"°¢ÒVÇ6R°¢f÷"VFvRâF&vWG2°¢&çFÆâ¢'·ÒÓâ·Ò·&÷fFW#¢·ÒÂÆ÷73¢·ÕÒ·Ò"À¢VFvRæg&öÒÂVFvRçFòÂVFvRç&÷fFW"ÂVFvRæÆ÷72ÂVFvRææ÷FW0¢°¢Ð¢Ð¢WD6öFS£¥5T44U50¢Ð¢¶g&öÒÂFõÒÓâÖF6w&æfæE÷Fg&öÒÂFò°¢6öÖRFÓâ°¢f÷"ÂVFvRâFæFW"æVçVÖW&FR°¢&çFÆâ¢'7FW·Ó¢·ÒÓâ·Ò·&÷fFW#¢·ÒÂÆ÷73¢·ÕÒ·Ò"À¢²À¢VFvRæg&öÒÀ¢VFvRçFòÀ¢VFvRç&÷fFW"À¢VFvRæÆ÷72À¢VFvRææ÷FW0¢°¢Ð¢WD6öFS£¥5T44U50¢Ð¢æöæRÓâ°¢W&çFÆâ&æò6öçfW'6öâFg&öÒw¶g&ö×ÒrFòw·F÷Òr"°¢WD6öFS£¦g&öÒ¢Ð¢ÒÀ¢òÓâ°¢W&çFÆâ'W6vS¢öÖæf÷&Òw&Äe$ôÓâ³ÅDóåÒ"°¢WD6öFS£¦g&öÒ"¢Ð¢Ð§Ð §7G'V7Bæô6æ6VÃ°¦×Â6æ6VÆÆFöåFö¶Vâf÷"æô6æ6VÂ°¢fâ5ö6æ6VÆÆVBg6VÆbÓâ&ööÂ°¢fÇ6P¢Ð§Ð §7G'V7B6Æ7FWWV7WF÷#°¦×Â7FWWV7WF÷"f÷"6Æ7FWWV7WF÷"°¢GRW'&÷"Ò7G&æs°¢fâWV7WFR¢f×WB6VÆbÀ¢7FW¢e7FWÀ¢ö6æ6VÆÆFöã¢fGâ6æ6VÆÆFöåFö¶VâÀ¢Óâ&W7VÇCÂÂ6VÆc£¤W'&÷#â°¢ÖF67FWæ÷W&Föâæ5÷7G"°¢&ç7V7B"Óâ°¢ÆWBçWBÒ7FW ¢æ&wVÖVçG0¢ævWB&çWB"¢æöµö÷"&ç7V7B7FWÖ76ærvçWBr"ó°¢ÆWBæfòÒç7V7EöfÆRçWBæÖöW'"ÆWÂRçFõ÷7G&æró°¢&çFÆâ¢'7FW·Ó¢ç7V7FVB·Ò·Ò"À¢7FWæBÂæfòæfÆUöæÖRÂæfòæÖÖP¢°¢ö²¢Ð¢&6öçfW'B"Óâ°¢ÆWBçWBÒ7FW ¢æ&wVÖVçG0¢ævWB&çWB"¢æöµö÷"&6öçfW'B7FWÖ76ærvçWBr"ó°¢ÆWB÷WGWBÒ7FW ¢æ&wVÖVçG0¢ævWB&÷WGWB"¢æöµö÷"&6öçfW'B7FWÖ76ærv÷WGWBr"ó°¢ÆWB7VÖÖ'ÒWV7WFUö6öçfW'BF£¦æWrçWBÂF£¦æWr÷WGWBÂfÇ6RÂfÇ6Ró°¢&çFÆâ'7FW·Ó¢·7VÖÖ'Ò"Â7FWæB°¢ö²¢Ð¢÷FW"ÓâW'"f÷&ÖB'Vç7W÷'FVBv÷&¶fÆ÷r÷W&Föã¢¶÷FW'Ò"À¢Ð¢Ð§Ð ¦fâ'Vå÷v÷&¶fÆ÷uö6ÖB&w3¢fV3Å7G&æsâÓâWD6öFR°¢b&w2æÆVâÓÒ2bb&w5³ÒÓÒ&Öw&FR"°¢ÆWB&rÒÖF6g3£§&VE÷Fõ÷7G&ærf&w5³Ò°¢ö²bÓâbÀ¢W'"RÓâ°¢W&çFÆâ&fÆVBFò&VBv÷&¶fÆ÷s¢¶WÒ"°¢&WGW&âWD6öFS£¦g&öÒ°¢Ð¢Ó°¢&WGW&âÖF6v÷&¶fÆ÷tFö7VÖVçC£¦Öw&FUö§6öâg&rææE÷FVâÇgÂ°¢g3£§w&FRf&w5³%ÒÂb¢æÖöW'"ÆWÂöÖæf÷&Õ÷v÷&¶fÆ÷w3£¥v÷&¶fÆ÷tW'&÷#£¤çfÆD§6öâRçFõ÷7G&ær¢Ò°¢ö²Óâ°¢&çFÆâ&Öw&FVBv÷&¶fÆ÷r·ÒÓâ·Ò"Â&w5³ÒÂ&w5³%Ò°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ'v÷&¶fÆ÷rÖw&FöâfÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ó°¢Ð¢b&w2æÆVâÒ°¢W&çFÆâ'W6vS¢öÖæf÷&Òv÷&¶fÆ÷rÅtõ$´dÄõuô¥4ôãâÂv÷&¶fÆ÷rÖw&FRÄãâÄõUCâ"°¢&WGW&âWD6öFS£¦g&öÒ"°¢Ð¢ÆWB&rÒÖF6g3£§&VE÷Fõ÷7G&ærf&w5³Ò°¢ö²6öçFVçBÓâ6öçFVçBÀ¢W'"W'"Óâ°¢W&çFÆâ&fÆVBFò&VBv÷&¶fÆ÷s¢¶W''Ò"°¢&WGW&âWD6öFS£¦g&öÒ°¢Ð¢Ó°¢ÆWBv÷&¶fÆ÷rÒÖF6v÷&¶fÆ÷tFö7VÖVçC£¦g&öÕö§6öâg&r°¢ö²Fö7VÖVçBÓâFö7VÖVçBçv÷&¶fÆ÷rÀ¢W'"W'"Óâ°¢W&çFÆâ&çfÆBv÷&¶fÆ÷s¢¶W''Ò"°¢&WGW&âWD6öFS£¦g&öÒ°¢Ð¢Ó°¢ÆWBf'2Ò%G&VTÖ£¦æWr°¢ÆWB×WBWV2Ò6Æ7FWWV7WF÷#°¢ÆWB7FFRÒVçc£§f%ö÷2$ôÔädõ$Õõtõ$´dÄõuõ5DDR"¢æÖF'Vc£¦g&öÒ¢çVçw&ö÷%öVÇ6RÇÂVçc£§FV×öF"æ¦öâ&öÖæf÷&Ò×v÷&¶fÆ÷w2"°¢ÆWB'VåöBÒf÷&ÖB'·Ò×·Ò"Âv÷&¶fÆ÷ræBÂ7FC£§&ö6W73£¦B°¢ÆWB'Vç2ÒÖF6'Vå7F÷&S£¦æWrg7FFR°¢ö²2Óâ2À¢W'"RÓâ°¢W&çFÆâ'v÷&¶fÆ÷r'Vâ7F÷&RfÆVC¢¶WÒ"°¢&WGW&âWD6öFS£¦g&öÒ°¢Ð¢Ó°¢ÆWBæ÷rÒÇÂ°¢7FC£§FÖS£¥77FVÕFÖS£¦æ÷r¢æGW&Föå÷6æ6R7FC£§FÖS£¥TäôUô4¢æÖÆGÂBæ5÷6V72¢çVçw&ö÷"¢Ó°¢ÆWBòÒ'Vç2æ&Vvâg'VåöBÂgv÷&¶fÆ÷ræBÂæ÷r°¢ÖF6WV7WFU÷v÷&¶fÆ÷rgv÷&¶fÆ÷rÂgf'2Âdæô6æ6VÂÂf×WBWV2°¢ö²&W÷'BÓâ°¢&çFÆâ¢'v÷&¶fÆ÷rw·Òr6ö×ÆWFVB·Ò7FW2"À¢v÷&¶fÆ÷rææÖRÀ¢&W÷'Bç7FGW6W2æÆVâ¢°¢ÆWBòÒ'Vç2æfæ6¢g'VåöBÀ¢æ÷rÀ¢'7V66VVFVB"À¢ff÷&ÖB'·Ò7FW2"Â&W÷'Bç7FGW6W2æÆVâÀ¢°¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ'v÷&¶fÆ÷rfÆVC¢¶W''Ò"°¢ÆWBòÒ'Vç2æfæ6g'VåöBÂæ÷rÂ&fÆVB"ÂfW'"çFõ÷7G&ær°¢WD6öFS£¦g&öÒ¢Ð¢Ð§Ð ¦fâÆ7Eö¦ö'2&w3¢fV3Å7G&æsâÓâWD6öFR°¢ÆWB×WBF"ÒVçc£§FV×öF"æ¦öâ&öÖæf÷&ÒÖ¦ö'2"°¢ÆWB×WB÷6FöæÃ¢fV3Å7G&æsâÒfV3£¦æWr°¢ÆWB×WBFW"Ò&w2æçFõöFW"°¢vÆRÆWB6öÖR&rÒFW"ææWB°¢b&rÓÒ"ÒÖF""°¢bÆWB6öÖRBÒFW"ææWB°¢F"ÒF'Vc£¦g&öÒB°¢Ð¢ÒVÇ6R°¢÷6FöæÂçW6&r°¢Ð¢Ð¢ÆWB7F÷&RÒÖF6¦ö%7F÷&S£¦æWrfF"°¢ö²2Óâ2À¢W'"W'"Óâ°¢W&çFÆâ&fÆVBFò÷Vâ¦ö"7F÷&S¢¶W''Ò"°¢&WGW&âWD6öFS£¦g&öÒ°¢Ð¢Ó°¢ÆWB&V6÷fW&VBÒ7F÷&Rç&V6÷fW%öçFW''WFVBçVçw&ö÷"°¢b&V6÷fW&VBâ°¢&çFÆâ'&V6÷fW&VB·&V6÷fW&VGÒçFW''WFVB¦ö"2"°¢Ð¢ÆWB&Vg3¢fV3Âg7G#âÒ÷6FöæÂæFW"æÖ7G&æs£¦5÷7G"æ6öÆÆV7B°¢ÖF6&Vg2æ5÷6Æ6R°¢²'&WG'"ÂEÒÓâÖF67F÷&RæÆöEöÆÂ°¢ö²¦ö'2Óâ°¢bÆWB6öÖR×WB¦ö"Ò¦ö'2æçFõöFW"æfæBÆ§Â¢æBÓÒ¦B°¢b¦ö"ç&WG'°¢W&çFÆâ&¦ö"¶GÒ2â7FFR·ÒæB6ææ÷B&R&WG&VB"Â¦ö"ç7FFR°¢&WGW&âWD6öFS£¦g&öÒ°¢Ð¢bÆWBW'"W'"Ò7F÷&Rç6fRf¦ö"°¢W&çFÆâ&fÆVBFòW'67B&WG&VB¦ö#¢¶W''Ò"°¢&WGW&âWD6öFS£¦g&öÒ°¢Ð¢&çFÆâ'&R×VWVVB¦ö"·Ò·Ò"Â¦ö"æBÂ¦ö"æ÷W&Föâ°¢WD6öFS£¥5T44U50¢ÒVÇ6R°¢W&çFÆâ&¦ö"æ÷Bf÷VæC¢¶GÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢W'"W'"Óâ°¢W&çFÆâ&fÆVBFòÆöB¦ö'3¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢ÒÀ¢²&6ÆV"%ÒÓâÖF67F÷&RæÆöEöÆÂ°¢ö²¦ö'2Óâ°¢ÆWB×WB&VÖ÷fVBÒW6¦S°¢f÷"¦ö"â¦ö'2°¢ÆWBFÒF"æ¦öâf÷&ÖB'·Òæ§6öâ"Â¦ö"æB°¢bg3£§&VÖ÷fUöfÆRgFæ5öö²°¢&VÖ÷fVB³Ò°¢Ð¢Ð¢&çFÆâ&6ÆV&VB·&VÖ÷fVGÒ¦ö"2g&öÒ·Ò"ÂF"æF7Æ°¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ&fÆVBFòÆöB¦ö'3¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢ÒÀ¢òÓâÖF67F÷&RæÆöEöÆÂ°¢ö²¦ö'2b¦ö'2æ5öV×GÓâ°¢&çFÆâ&æò¦ö'2â·Ò"ÂF"æF7Æ°¢WD6öFS£¥5T44U50¢Ð¢ö²¦ö'2Óâ°¢f÷"¦ö"â¦ö'2°¢&çFÆâ¢'·Ò·Ò·Ò·ÒR"À¢¦ö"æBÂ¦ö"æ÷W&FöâÂ¦ö"ç7FFRÂ¦ö"ç&öw&W75÷W&6Vç@¢°¢Ð¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ&fÆVBFòÆöB¦ö'3¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢ÒÀ¢Ð§Ð ¦fâ&F6ö6öçfW'B&w3¢fV3Å7G&æsâÓâWD6öFR°¢ÆWB×WBFõöWC¢÷FöãÅ7G&æsâÒæöæS°¢ÆWB×WB÷WFF#¢÷FöãÅF'VcâÒæöæS°¢ÆWB×WBf÷&6RÒfÇ6S°¢ÆWB×WBçWG2ÒfV3£¦æWr°¢ÆWB×WBFW"Ò&w2æçFõöFW"°¢vÆRÆWB6öÖR&rÒFW"ææWB°¢ÖF6&ræ5÷7G"°¢"Ò×Fò"ÓâFõöWBÒFW"ææWBÀ¢"ÒÖ÷WFF""Óâ÷WFF"ÒFW"ææWBæÖF'Vc£¦g&öÒÀ¢"ÒÖf÷&6R"Â"Öb"Óâf÷&6RÒG'VRÀ¢òÓâçWG2çW6F'Vc£¦g&öÒ&rÀ¢Ð¢Ð¢ÆWB6öÖRWBÒFõöWBVÇ6R°¢W&çFÆâ'W6vS¢öÖæf÷&Ò&F6ÄdÄSââââÒ×FòÄUCâ²ÒÖ÷WFF"ÄD#åÒ²ÒÖf÷&6UÒ"°¢&WGW&âWD6öFS£¦g&öÒ"°¢Ó°¢bçWG2æ5öV×G°¢W&çFÆâ&&F6&WV&W2BÆV7BöæRçWBfÆR"°¢&WGW&âWD6öFS£¦g&öÒ"°¢Ð¢ÖF6WV7WFUö&F6fçWG2ÂfWBÂ÷WFF"æ5öFW&VbÂf÷&6R°¢ö²ÆæW2Óâ°¢f÷"ÆæRâÆæW2°¢&çFÆâ'¶ÆæWÒ"°¢Ð¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ&&F6fÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢Ð§Ð ¦fâWV7WFUö&F6¢çWG3¢eµF'VeÒÀ¢FõöWC¢g7G"À¢÷WFF#¢÷FöãÂeFâÀ¢f÷&6S¢&ööÂÀ¢Óâ&W7VÇCÅfV3Å7G&æsâÂ7G&æsâ°¢ÆWBWBÒFõöWBçG&Õ÷7F'EöÖF6W2rârçFõö66öÆ÷vW&66R°¢bWBæ5öV×G°¢&WGW&âW'"'F&vWBWFVç6öâ×W7Bæ÷B&RV×G"æçFò°¢Ð¢bÆWB6öÖRF"Ò÷WFF"°¢g3£¦7&VFUöF%öÆÂF"æÖöW'"ÆWÂRçFõ÷7G&æró°¢Ð¢ÆWB×WB7VÖÖ&W2ÒfV3£§vFö66GçWG2æÆVâ°¢f÷"çWBâçWG2°¢ÆWB7FVÒÒçW@¢æfÆU÷7FVÒ¢ææE÷FVâÇ7Â2çFõ÷7G"¢æöµö÷%öVÇ6RÇÂf÷&ÖB&çfÆBçWBfÆVæÖS¢·Ò"ÂçWBæF7Æó°¢ÆWBF&vWEöF"Ò÷WFF"çVçw&ö÷%öVÇ6RÇÂçWBç&VçBçVçw&ö÷%öVÇ6RÇÂF£¦æWr"â"°¢ÆWB÷WGWBÒF&vWEöF"æ¦öâf÷&ÖB'·7FV×Òç¶WGÒ"°¢7VÖÖ&W2çW6WV7WFUö6öçfW'BçWBÂf÷WGWBÂf÷&6RÂfÇ6Rò°¢Ð¢ö²7VÖÖ&W2§Ð ¦fâFVGWUö6ÖB&w3¢fV3Å7G&æsâÓâWD6öFR°¢ÆWB×WBf÷&6RÒfÇ6S°¢ÆWB×WB÷6FöæÂÒfV3£¦æWr°¢f÷"&râ&w2°¢b&rÓÒ"ÒÖf÷&6R"ÇÂ&rÓÒ"Öb"°¢f÷&6RÒG'VS°¢ÒVÇ6R°¢÷6FöæÂçW6&r°¢Ð¢Ð¢b÷6FöæÂæÆVâÒ"°¢W&çFÆâ'W6vS¢öÖæf÷&ÒFVGWRÄåUCâÄõUEUCâ²ÒÖf÷&6UÒ"°¢&WGW&âWD6öFS£¦g&öÒ"°¢Ð¢ÆWBçWBÒF£¦æWrg÷6FöæÅ³Ò°¢ÆWB÷WGWBÒF£¦æWrg÷6FöæÅ³Ò°¢bçWBÓÒ÷WGWB°¢W&çFÆâ&FVGWRfÆVC¢÷WGWBF×W7BFffW"g&öÒçWBF"°¢&WGW&âWD6öFS£¦g&öÒ°¢Ð¢b÷WGWBæW7G2°¢bf÷&6R°¢W&çFÆâ&FVGWRfÆVC¢÷WGWBÇ&VGW7G3¢·Ò"Â÷WGWBæF7Æ°¢&WGW&âWD6öFS£¦g&öÒ°¢Ð¢bÆWBW'"W'"Òg3£§&VÖ÷fUöfÆR÷WGWB°¢W&çFÆâ&FVGWRfÆVC¢¶W''Ò"°¢&WGW&âWD6öFS£¦g&öÒ°¢Ð¢Ð¢ÖF6g3£§&VE÷Fõ÷7G&ærçWB°¢ö²6öçFVçBÓâ°¢ÆWBFVGWVBÒFVGWUöÆæW2f6öçFVçB°¢bÆWBW'"W'"ÒFöÖ5÷w&FR÷WGWBÂFVGWVBæ5ö'FW2°¢W&çFÆâ&FVGWRfÆVC¢¶W''Ò"°¢&WGW&âWD6öFS£¦g&öÒ°¢Ð¢&çFÆâ&FVGWÆ6FVB·ÒÓâ·Ò"ÂçWBæF7ÆÂ÷WGWBæF7Æ°¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ&FVGWRfÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢Ð§Ð ¦fâ6÷ö6ÖB&w3¢fV3Å7G&æsâÓâWD6öFR°¢ÆWB×WB&6·WÒfÇ6S°¢ÆWB×WB÷6FöæÂÒfV3£¦æWr°¢f÷"&râ&w2°¢b&rÓÒ"ÒÖ&6·W"°¢&6·WÒG'VS°¢ÒVÇ6R°¢÷6FöæÂçW6&r°¢Ð¢Ð¢b÷6FöæÂæÆVâÒ"°¢W&çFÆâ'W6vS¢öÖæf÷&Ò6÷ÄåUCâÄõUEUCâ²ÒÖ&6·WÒ"°¢&WGW&âWD6öFS£¦g&öÒ"°¢Ð¢ÆWBöÆ7Òb&6·W°¢÷fW'w&FUöÆ7£¤&6·WFVå&WÆ6P¢ÒVÇ6R°¢÷fW'w&FUöÆ7£¤æWfW ¢Ó°¢ÆWBÆâÒÖF6¦ö%Æã£¦'VÆB¢F£¦æWrg÷6FöæÅ³ÒÀ¢F£¦æWrg÷6FöæÅ³ÒÀ¢VFF÷$÷W&Föã£¤6÷À¢öÆ7À¢°¢ö²ÆâÓâÆâÀ¢W'"W'"Óâ°¢W&çFÆâ&6÷fÆVC¢¶W''Ò"°¢&WGW&âWD6öFS£¦g&öÒ°¢Ð¢Ó°¢ÖF6ÆâæWV7WFUö6÷°¢ö²Óâ°¢&çFÆâ&6÷VB·ÒÓâ·Ò"Â÷6FöæÅ³ÒÂ÷6FöæÅ³Ò°¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ&6÷fÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢Ð§Ð ¦fâ&W6öÇfUöÖvVÖv6²ÓâöÖæf÷&Õ÷&÷fFW'3£¤ÖvTÖv6µ&÷fFW#Å77FVÔ6öÖÖæE'VææW#â°¢ÖvVÖv6µ÷vFöfÆÆ&6²77FVÔ6öÖÖæE'VææW"§Ð ¦fâVFEö6ÖB&w3¢fV3Å7G&æsâÓâWD6öFR°¢ÆWB'VææW"Ò77FVÔ6öÖÖæE'VææW#°¢ÖF6&w0¢æFW"¢æÖ7G&æs£¦5÷7G"¢æ6öÆÆV7C££ÅfV3Åóãâ¢æ5÷6Æ6R¢°¢²&ÖvR"Â'&W6¦R"ÂçWBÂ÷WGWBÂvVöÕÒÓâ°¢ÆWBÒ&W6öÇfUöÖvVÖv6²°¢ÖF6ÖvVÖv6µ÷&W6¦RçWBÂ÷WGWBÂvVöÒ¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂæWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ'&W6¦VB¶çWGÒÓâ¶÷WGWGÒ¶vVö×Ò"°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ&VFBÖvR&W6¦RfÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢²&ÖvR"Â&7&÷"ÂçWBÂ÷WGWBÂvVöÕÒÓâ°¢ÆWBÒ&W6öÇfUöÖvVÖv6²°¢ÖF6ÖvVÖv6µö7&÷çWBÂ÷WGWBÂvVöÒ¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂæWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ&7&÷VB¶çWGÒÓâ¶÷WGWGÒ¶vVö×Ò"°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ&VFBÖvR7&÷fÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢²&ÖvR"Â'&÷FFR"ÂçWBÂ÷WGWBÂFVuÒÓâ°¢ÆWBö²FVw&VW2ÒFVrç'6S££Æ3#âVÇ6R°¢W&çFÆâ&çfÆB&÷FFöâFVw&VW3¢¶FVwÒ"°¢&WGW&âWD6öFS£¦g&öÒ"°¢Ó°¢ÆWBÒ&W6öÇfUöÖvVÖv6²°¢ÖF6ÖvVÖv6µ÷&÷FFRçWBÂ÷WGWBÂFVw&VW2¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂæWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ'&÷FFVB¶çWGÒÓâ¶÷WGWGÒ¶FVw&VW7ÖFVr"°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ&VFBÖvR&÷FFRfÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢²&ÖvR"Â&6ö×&W72"ÂçWBÂ÷WGWBÂVÅÒÓâ°¢ÆWBö²VÆGÒVÂç'6S££ÇSâVÇ6R°¢W&çFÆâ&çfÆBVÆGÓ¢·VÇÒ"°¢&WGW&âWD6öFS£¦g&öÒ"°¢Ó°¢ÆWBÒ&W6öÇfUöÖvVÖv6²°¢ÖF6ÖvVÖv6µö6ö×&W72çWBÂ÷WGWBÂVÆG¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂæWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ&6ö×&W76VB¶çWGÒÓâ¶÷WGWGÒ×·VÆGÒ"°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ&VFBÖvR6ö×&W72fÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢²&ÖvR"Â&fÆ"ÂçWBÂ÷WGWBÂF%ÒÓâ°¢ÆWBfW'F6ÂÒÖF6¦F"°¢'b"Â'fW'F6Â"ÓâG'VRÀ¢&"Â&÷&¦öçFÂ"ÓâfÇ6RÀ¢òÓâ°¢W&çFÆâ&çfÆBfÆF&V7FöâWV7FVBÇb¢¶F'Ò"°¢&WGW&âWD6öFS£¦g&öÒ"°¢Ð¢Ó°¢ÆWBÒ&W6öÇfUöÖvVÖv6²°¢ÖF6ÖvVÖv6µöfÆçWBÂ÷WGWBÂfW'F6Â¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂæWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ&fÆVB¶çWGÒÓâ¶÷WGWGÒ¶F'Ò"°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ&VFBÖvRfÆfÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢²&ÖvR"Â'vFW&Ö&²"ÂçWBÂ÷WGWBÂÆ&VÅÒÓâ°¢ÆWBÒ&W6öÇfUöÖvVÖv6²°¢ÖF6ÖvVÖv6µ÷vFW&Ö&²çWBÂ÷WGWBÂÆ&VÂ¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂæWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ'vFW&Ö&¶VB¶çWGÒÓâ¶÷WGWGÒ"°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ&VFBÖvRvFW&Ö&²fÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢²&ÖvR"Â'7G&×&öfÆR"ÂçWBÂ÷WGWEÒÓâ°¢ÆWBÒ&W6öÇfUöÖvVÖv6²°¢ÖF6ÖvVÖv6µ÷7G&÷&öfÆRçWBÂ÷WGWB¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂæWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ'7G&VB&öfÆR¶çWGÒÓâ¶÷WGWGÒ"°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ&VFBÖvR7G&×&öfÆRfÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢²&ÖvR"Â&Ç×&öfÆR"ÂçWBÂ&öfÆRÂ÷WGWEÒÓâ°¢ÆWBÒ&W6öÇfUöÖvVÖv6²°¢ÖF6ÖvVÖv6µöÇ÷&öfÆRçWBÂ&öfÆRÂ÷WGWB¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂæWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ&ÆVB42&öfÆR·&öfÆWÓ¢¶çWGÒÓâ¶÷WGWGÒ"°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ&VFBÖvRÇ×&öfÆRfÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢²&ÖvR"Â&6öÆ÷'76R"ÂçWBÂ÷WGWBÂ6öÆ÷'76UÒÓâ°¢ÆWBÒ&W6öÇfUöÖvVÖv6²°¢ÖF6ÖvVÖv6µö6öçfW'Eö6öÆ÷'76RçWBÂ÷WGWBÂ6öÆ÷'76R¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂæWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ&6öçfW'FVB6öÆ÷'76R¶çWGÒÓâ¶÷WGWGÒ¶6öÆ÷'76WÒ"°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ&VFBÖvR6öÆ÷'76RfÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢²&ÖVF"Â'G&Ò"ÂçWBÂ÷WGWBÂ7F'BÂGW%ÒÓâ°¢ÆWBÒff×Vr&ff×Vr"Â'VææW"°¢ÖF6ff×Vu÷G&ÒçWBÂ÷WGWBÂ7F'BÂGW"¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂæWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ'G&ÖÖVB¶çWGÒÓâ¶÷WGWGÒ·7F'GÒÂ·¶GW'Ò"°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ&VFBÖVFG&ÒfÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢²&ÖVF"Â&WG&7BÖg&ÖR"ÂçWBÂ÷WGWBÂFÖW7F×ÒÓâ°¢ÆWBÒff×Vr&ff×Vr"Â'VææW"°¢ÖF6ff×VuöWG&7Eög&ÖRçWBÂ÷WGWBÂFÖW7F×¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂæWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ&WG&7FVBg&ÖR¶çWGÒÓâ¶÷WGWGÒ·FÖW7F×Ò"°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ&VFBÖVFWG&7BÖg&ÖRfÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢²&ÖVF"Â&æ÷&ÖÆ¦R"ÂçWBÂ÷WGWEÒÓâ°¢ÆWBÒff×Vr&ff×Vr"Â'VææW"°¢ÖF6ff×Vuöæ÷&ÖÆ¦RçWBÂ÷WGWB¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂæWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ&æ÷&ÖÆ¦VB¶çWGÒÓâ¶÷WGWGÒ"°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ&VFBÖVFæ÷&ÖÆ¦RfÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢²&ÖVF"Â&7&÷"ÂçWBÂ÷WGWBÂW%ÒÓâ°¢ÆWBÒff×Vr&ff×Vr"Â'VææW"°¢ÖF6ff×Vuö7&÷çWBÂ÷WGWBÂW"¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂæWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ&7&÷VBÖVF¶çWGÒÓâ¶÷WGWGÒ¶W'Ò"°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ&VFBÖVF7&÷fÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢²&ÖVF"Â'&÷FFR"ÂçWBÂ÷WGWBÂFVuÒÓâ°¢ÆWBö²FVw&VW2ÒFVrç'6S££Æ3#âVÇ6R°¢W&çFÆâ&çfÆB&÷FFöâFVw&VW3¢¶FVwÒ"°¢&WGW&âWD6öFS£¦g&öÒ"°¢Ó°¢ÆWBÒff×Vr&ff×Vr"Â'VææW"°¢ÖF6ff×Vu÷&÷FFRçWBÂ÷WGWBÂFVw&VW2¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂæWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ'&÷FFVBÖVF¶çWGÒÓâ¶÷WGWGÒ¶FVw&VW7ÖFVr"°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ&VFBÖVF&÷FFRfÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢²&ÖVF"Â'7V'FFÆW2"ÂfFVòÂ7V'2Â÷WGWEÒÓâ°¢ÆWBÒff×Vr&ff×Vr"Â'VææW"°¢ÖF6ff×Vu÷7V'FFÆW2fFVòÂ7V'2Â÷WGWB¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂæWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ&×WVB7V'FFÆW2·7V'7ÒçFò·fFV÷ÒÓâ¶÷WGWGÒ"°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ&VFBÖVF7V'FFÆW2fÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢²'Fb"Â'&÷FFR"ÂçWBÂ÷WGWBÂævÆRÂvW5ÒÓâ°¢ÆWBÒFb'Fb"Â'VææW"°¢ÖF6Fe÷&÷FFRçWBÂ÷WGWBÂævÆRÂvW2¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂæWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ'&÷FFVBDb¶çWGÒÓâ¶÷WGWGÒ¶ævÆWÓ§·vW7Ò"°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ&VFBFb&÷FFRfÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢²'Fb"Â&WG&7B×vW2"ÂçWBÂ÷WGWBÂvW5ÒÓâ°¢ÆWBÒFb'Fb"Â'VææW"°¢ÖF6FeöWG&7E÷vW2çWBÂ÷WGWBÂvW2¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂæWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ&WG&7FVBDbvW2·vW7ÒÓâ¶÷WGWGÒ"°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ&VFBFbWG&7B×vW2fÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢²'Fb"Â'&VF7B"ÂçWBÂ÷WGWBÂvRÂÂÂrÂÂ6öæf&ÕÒb¦6öæf&ÒÓÒ"ÒÖ6öæf&Ò"Óâ°¢ÆWBö²vRÂö²Âö²Âö²rÂö²Ò¢vRç'6S££ÇS3#âÀ¢ç'6S££ÆccCâÀ¢ç'6S££ÆccCâÀ¢rç'6S££ÆccCâÀ¢ç'6S££ÆccCâÀ¢VÇ6R°¢W&çFÆâ&çfÆB&VF7FöâvVöÖWG'WV7FVBçVÖW&2vRr"°¢&WGW&âWD6öFS£¦g&öÒ"°¢Ó°¢ÆWB&WÒW&ÖæVçE&VF7Föå&WVW7B°¢F&vWG3¢fV2µ&VF7FöåF&vWB°¢vRÀ¢&÷VæG3¢vT&÷VæG2°¢vGF¢c"ãöccBæÖ²rÀ¢VvC¢s"ãöccBæÖ²À¢ÒÀ¢&V7C¢&VF7Föå&V7B°¢À¢À¢vGF¢rÀ¢VvC¢À¢ÒÀ¢ÕÒÀ¢6öæf&ÖVC¢G'VRÀ¢fÆGFVæVEö÷WGWC¢G'VRÀ¢ÆÆ÷uöææ÷FFöåööæÇ¢fÇ6RÀ¢Ó°¢bÆWBW'"W'"ÒfÆFFU÷W&ÖæVçE÷&VF7Föâg&W°¢W&çFÆâ'&VF7FöâöÆ7&V¦V7FVB&WVW7C¢¶W''Ò"°¢&WGW&âWD6öFS£¦g&öÒ°¢Ð¢ÆWBÒ&W6öÇfUöÖvVÖv6²°¢ÖF6ÖvVÖv6µ÷&VF7EöfÆGFVæVB¢çWBÂ÷WGWBÂ2c3"Â2c3"Âr2c3"Â2c3"À¢¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂæWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ'W&ÖæVçFÇ&VF7FVB¶çWGÒÓâ¶÷WGWGÒvR·vWÒ"°¢WD6öFS£¥5T44U50¢Ð¢W'"RÓâ°¢W&çFÆâ&VFBFb&VF7BfÆVC¢¶WÒ"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢òÓâ°¢W&çFÆâ'W6vS¢öÖæf÷&ÒVFBÆÖvRÇ&W6¦WÆ7&÷Ç&÷FFWÆ6ö×&W77ÆÇ×&öfÆWÆ6öÆ÷'76SââââÂÖVFÇG&×Ææ÷&ÖÆ¦SââââÂFbÇ&÷FFWÆWG&7B×vW7Ç&VF7Câââãâ"°¢WD6öFS£¦g&öÒ"¢Ð¢Ð§Ð ¦fâ&6fUö6ö×&W76÷"F¢eFÓâ÷FöãÂbw7FF27G#â°¢ÆWBÆ÷vW"ÒFçFõ÷7G&æuöÆ÷77çFõö66öÆ÷vW&66R°¢bÆ÷vW"æVæG5÷vF"çF"æw¢"ÇÂÆ÷vW"æVæG5÷vF"çFw¢"°¢6öÖR&w¦"¢ÒVÇ6RbÆ÷vW"æVæG5÷vF"çF"æ'£""ÇÂÆ÷vW"æVæG5÷vF"çF'£""°¢6öÖR&'¦""¢ÒVÇ6RbÆ÷vW"æVæG5÷vF"çF"ç¢"ÇÂÆ÷vW"æVæG5÷vF"çG¢"°¢6öÖR'¢"¢ÒVÇ6RbÆ÷vW"æVæG5÷vF"çF"ç§7B"ÇÂÆ÷vW"æVæG5÷vF"çG§7B"°¢6öÖR'§7FB"¢ÒVÇ6R°¢æöæP¢Ð§Ð ¦fâFV6ö×&W75÷Fõ÷FV×÷F"&6fS¢eFÂFööÃ¢g7G"Óâ&W7VÇCÅF'VbÂ7G&æsâ°¢ÆWBF×÷F"ÒVçc£§FV×öF"æ¦öâf÷&ÖB¢&öÖæf÷&ÒÖ&2×·Ò×·ÒçF""À¢7FC£§&ö6W73£¦BÀ¢&6fP¢æfÆUöæÖR¢ææE÷FVâÆçÂâçFõ÷7G"¢çVçw&ö÷"&&6fR"¢°¢ÆWB×WB6ÆBÒ7FC£§&ö6W73£¤6öÖÖæC£¦æWrFööÂ¢æ&r"ÖF2"¢æ&r&6fR¢ç7FF÷WB7FC£§&ö6W73£¥7FFó£§VB¢ç7vâ¢æÖöW'"ÆWÂf÷&ÖB'·FööÇÒVæfÆ&ÆS¢¶WÒ"ó°¢ÆWB×WB÷WGWBÒg3£¤fÆS£¦7&VFRgF×÷F"æÖöW'"ÆWÂRçFõ÷7G&æró°¢bÆWB6öÖR×WB7FF÷WBÒ6ÆBç7FF÷WBçF¶R°¢ó£¦6÷f×WB7FF÷WBÂf×WB÷WGWBæÖöW'"ÆWÂRçFõ÷7G&æró°¢Ð¢ÆWB7FGW2Ò6ÆBçvBæÖöW'"ÆWÂRçFõ÷7G&æró°¢b7FGW2ç7V66W72°¢ÆWBòÒg3£§&VÖ÷fUöfÆRgF×÷F"°¢&WGW&âW'"f÷&ÖB'·FööÇÒFV6ö×&W76öâfÆVB"°¢Ð¢ö²F×÷F"§Ð ¦fâ6ö×&W75÷FV×÷F"F×÷F#¢eFÂ÷WEö&6fS¢eFÂFööÃ¢g7G"Óâ&W7VÇCÂÂ7G&æsâ°¢ÆWB×WB6ÆBÒ7FC£§&ö6W73£¤6öÖÖæC£¦æWrFööÂ¢æ&r"Ö2"¢æ&rF×÷F"¢ç7FF÷WB7FC£§&ö6W73£¥7FFó£§VB¢ç7vâ¢æÖöW'"ÆWÂf÷&ÖB'·FööÇÒVæfÆ&ÆS¢¶WÒ"ó°¢ÆWB×WB÷WGWBÒFöÖ4÷WGWC£¦7&VFR÷WEö&6fRæÖöW'"ÆWÂRçFõ÷7G&æró°¢bÆWB6öÖR×WB7FF÷WBÒ6ÆBç7FF÷WBçF¶R°¢ó£¦6÷f×WB7FF÷WBÂf×WB÷WGWBæÖöW'"ÆWÂRçFõ÷7G&æró°¢Ð¢ÆWB7FGW2Ò6ÆBçvBæÖöW'"ÆWÂRçFõ÷7G&æró°¢b7FGW2ç7V66W72°¢&WGW&âW'"f÷&ÖB'·FööÇÒ6ö×&W76öâfÆVB"°¢Ð¢÷WGWBæ6öÖÖBæÖöW'"ÆWÂRçFõ÷7G&ær§Ð ¦fâ&Ww&FU÷F%ö&6fR¢&6fS¢eFÀ¢FFFöç3¢eµF'VeÒÀ¢&VÖ÷fUöæÖS¢÷FöãÂg7G#âÀ¢Óâ&W7VÇCÇW6¦RÂ7G&æsâ°¢ÆWB7FværÒVçc£§FV×öF"æ¦öâf÷&ÖB&öÖæf÷&ÒÖ&2×&Ww&FR×·Ò"Â7FC£§&ö6W73£¦B°¢ÆWBòÒg3£§&VÖ÷fUöF%öÆÂg7Fvær°¢g3£¦7&VFUöF%öÆÂg7FværæÖöW'"ÆWÂRçFõ÷7G&æró°¢ÆWB6÷W&6U÷F"ÒbÆWB6öÖRFööÂÒ&6fUö6ö×&W76÷"&6fR°¢FV6ö×&W75÷Fõ÷FV×÷F"&6fRÂFööÂð¢ÒVÇ6R°¢&6fRçFõ÷Fö'Vb¢Ó°¢ÆWB&W7VÇBÒÇÂ°¢ÆWB×WBÖVÖ&W'2ÒWG&7E÷F"g6÷W&6U÷F"Âg7FværÂDTdTÅEôÔôUE$5Eô%DU2¢æÖöW'"ÆWÂRçFõ÷7G&æró°¢bÆWB6öÖRF&vWBÒ&VÖ÷fUöæÖR°¢ÖVÖ&W'2ç&WFâÇÂæfÆUöæÖRææE÷FVâÆçÂâçFõ÷7G"Ò6öÖRF&vWB°¢Ð¢f÷"FâFFFöç2°¢bFæ5öfÆR°¢&WGW&âW'"f÷&ÖB&æ÷BfÆS¢·Ò"ÂFæF7Æ°¢Ð¢ÖVÖ&W'2çW6Fæ6ÆöæR°¢Ð¢ÆWBFV×÷F"Ò&6fRçvFöfÆUöæÖRf÷&ÖB¢"æöÖæf÷&Ò×&Ww&FR×·Ò×·ÒçF""À¢7FC£§&ö6W73£¦BÀ¢&6fP¢æfÆUöæÖR¢ææE÷FVâÆçÂâçFõ÷7G"¢çVçw&ö÷"&&6fR"¢°¢ÆWBòÒg3£§&VÖ÷fUöfÆRgFV×÷F"°¢ÆWB6÷VçBÒ7&VFU÷F"gFV×÷F"ÂfÖVÖ&W'2æÖöW'"ÆWÂRçFõ÷7G&æró°¢bÆWB6öÖRFööÂÒ&6fUö6ö×&W76÷"&6fR°¢6ö×&W75÷FV×÷F"gFV×÷F"Â&6fRÂFööÂó°¢ÆWBòÒg3£§&VÖ÷fUöfÆRgFV×÷F"°¢ÒVÇ6R°¢g3£§&VæÖRgFV×÷F"Â&6fRæÖöW'"ÆWÂRçFõ÷7G&æró°¢Ð¢ö²6÷VçB¢Ò°¢b6÷W&6U÷F"Ò&6fR°¢ÆWBòÒg3£§&VÖ÷fUöfÆR6÷W&6U÷F"°¢Ð¢ÆWBòÒg3£§&VÖ÷fUöF%öÆÂg7Fvær°¢&W7VÇ@§Ð ¦fâ&6fUö6ÖB&w3¢fV3Å7G&æsâÓâWD6öFR°¢ÖF6&w2æf'7BæÖ7G&æs£¦5÷7G"°¢6öÖR&7&VFR"b&w2æÆVâãÒ2Óâ°¢ÆWB÷WBÒF£¦æWrf&w5³Ò°¢ÆWBçWG3¢fV3ÅF'VcâÒ&w5³"âåÒæFW"æÖF'Vc£¦g&öÒæ6öÆÆV7B°¢bÆWB6öÖRFööÂÒ&6fUö6ö×&W76÷"÷WB°¢ÆWBF×÷F"Ð¢Vçc£§FV×öF"æ¦öâf÷&ÖB&öÖæf÷&ÒÖ7'B×·ÒçF""Â7FC£§&ö6W73£¦B°¢ÆWB&W2Ò7&VFU÷F"gF×÷F"ÂfçWG2¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçÂ6ö×&W75÷FV×÷F"gF×÷F"Â÷WBÂFööÂæÖÂÂâ°¢ÆWBòÒg3£§&VÖ÷fUöfÆRgF×÷F"°¢&WGW&âÖF6&W2°¢ö²âÓâ°¢&çFÆâ&&6fVB¶çÒfÆR2Óâ·Ò"Â÷WBæF7Æ°¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ&&6fR7&VFRfÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢Ó°¢Ð¢ÆWBWBÒ÷W@¢æWFVç6öâ¢ææE÷FVâÆWÂRçFõ÷7G"¢çVçw&ö÷"""¢çFõö66öÆ÷vW&66R°¢ÆWB&W2ÒÖF6WBæ5÷7G"°¢'F""Óâ7&VFU÷F"÷WBÂfçWG2À¢'¦"Óâ7&VFU÷¦÷WBÂfçWG2À¢#w¢"Óâ°¢ÆWB&÷fFW"ÒöÖæf÷&Õ÷&÷fFW'3£¤WFW&æÅ&÷fFW#£¦æWr¢öÖæf÷&Õ÷&÷fFW'3£¥&÷fFW$FW67&F÷"°¢C¢#w¢"À¢F7ÆöæÖS¢#rÕ¦"À¢WV7WF&ÆS¢#w¢"À¢6&ÆFW3¢eµÒÀ¢ÒÀ¢#w¢"À¢77FVÔ6öÖÖæE'VææW"À¢°¢6WfVå÷¦ö7&VFRfçWG2Â÷WB¢æÖöW'"ÆWÂöÖæf÷&Õö6÷&S£¤6÷&TW'&÷#£¤çfÆDçWBRçFõ÷7G&ær¢ææE÷FVâÆçgÂ°¢&÷fFW ¢æWV7WFRfçb¢æÖÅ÷ÂçWG2æÆVâ¢æÖöW'"ÆWÂöÖæf÷&Õö6÷&S£¤6÷&TW'&÷#£¤çfÆDçWBRçFõ÷7G&ær¢Ò¢Ð¢òÓâ°¢W&çFÆâ¢'Vç7W÷'FVB&6fRf÷&ÖBW6RçF"Âç¦Âãw¢ÂçF"æw¢ÂçF"æ'£"ÂçF"ç¢ÂçF"ç§7B¢·Ò"À¢÷WBæF7Æ¢°¢&WGW&âWD6öFS£¦g&öÒ"°¢Ð¢Ó°¢ÖF6&W2°¢ö²âÓâ°¢&çFÆâ&&6fVB¶çÒfÆR2Óâ·Ò"Â÷WBæF7Æ°¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ&&6fR7&VFRfÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢6öÖR&Æ7B"b&w2æÆVâÓÒ"Óâ°¢ÆWB&6fRÒF£¦æWrf&w5³Ò°¢bÆWB6öÖRFööÂÒ&6fUö6ö×&W76÷"&6fR°¢ÆWB&W2ÒFV6ö×&W75÷Fõ÷FV×÷F"&6fRÂFööÂææE÷FVâÇF×Â°¢ÆWBVçG&W2ÒÆ7E÷F"gF×æÖöW'"ÆWÂRçFõ÷7G&ær°¢ÆWBòÒg3£§&VÖ÷fUöfÆRgF×°¢VçG&W0¢Ò°¢&WGW&âÖF6&W2°¢ö²VçG&W2Óâ°¢f÷"RâVçG&W2°¢&çFÆâ¢'³£÷ÕÇG·Ò'FW5ÇG6fS×·ÕÇG·Ò"À¢Ræ¶æBÂRç6¦RÂRç6fRÂRææÖP¢°¢Ð¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ&&6fRÆ7BfÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢Ó°¢Ð¢ÆWBWBÒ&6fP¢æWFVç6öâ¢ææE÷FVâÆWÂRçFõ÷7G"¢çVçw&ö÷"""¢çFõö66öÆ÷vW&66R°¢ÆWB&W2ÒÖF6WBæ5÷7G"°¢'F""ÓâÆ7E÷F"&6fRÀ¢'¦"ÓâÆ7E÷¦&6fRÀ¢#w¢"Â'&""ÓâÆ7EöWFW&æÅö&6fR&6fRÂfWB¢æÖöW'"öÖæf÷&Õö6÷&S£¤6÷&TW'&÷#£¤çfÆDçWBÀ¢òÓâ°¢W&çFÆâ'Vç7W÷'FVB&6fRf÷&ÖC¢·Ò"Â&6fRæF7Æ°¢&WGW&âWD6öFS£¦g&öÒ"°¢Ð¢Ó°¢ÖF6&W2°¢ö²VçG&W2Óâ°¢f÷"RâVçG&W2°¢&çFÆâ¢'³£÷ÕÇG·Ò'FW5ÇG6fS×·ÕÇG·Ò"À¢Ræ¶æBÂRç6¦RÂRç6fRÂRææÖP¢°¢Ð¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ&&6fRÆ7BfÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢6öÖR&WG&7B"b&w2æÆVâÓÒ2Óâ°¢ÆWB&6fRÒF£¦æWrf&w5³Ò°¢ÆWBFW7BÒF£¦æWrf&w5³%Ò°¢bÆWB6öÖRFööÂÒ&6fUö6ö×&W76÷"&6fR°¢ÆWB&W2ÒFV6ö×&W75÷Fõ÷FV×÷F"&6fRÂFööÂææE÷FVâÇF×Â°¢ÆWBfÆW2ÒWG&7E÷F"gF×ÂFW7BÂDTdTÅEôÔôUE$5Eô%DU2¢æÖöW'"ÆWÂRçFõ÷7G&ær°¢ÆWBòÒg3£§&VÖ÷fUöfÆRgF×°¢fÆW0¢Ò°¢&WGW&âÖF6&W2°¢ö²fÆW2Óâ°¢&çFÆâ&WG&7FVB·ÒfÆR2Óâ·Ò"ÂfÆW2æÆVâÂFW7BæF7Æ°¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ&&6fRWG&7BfÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢Ó°¢Ð¢ÆWBWBÒ&6fP¢æWFVç6öâ¢ææE÷FVâÆWÂRçFõ÷7G"¢çVçw&ö÷"""¢çFõö66öÆ÷vW&66R°¢ÆWB&W2ÒÖF6WBæ5÷7G"°¢'F""ÓâWG&7E÷F"&6fRÂFW7BÂDTdTÅEôÔôUE$5Eô%DU2À¢'¦"ÓâWG&7E÷¦&6fRÂFW7BÂDTdTÅEôÔôUE$5Eô%DU2À¢#w¢"Â'&""ÓâWG&7EöWFW&æÅö&6fR&6fRÂFW7BÂfWB¢æÖöW'"öÖæf÷&Õö6÷&S£¤6÷&TW'&÷#£¤çfÆDçWBÀ¢òÓâ°¢W&çFÆâ'Vç7W÷'FVB&6fRf÷&ÖC¢·Ò"Â&6fRæF7Æ°¢&WGW&âWD6öFS£¦g&öÒ"°¢Ð¢Ó°¢ÖF6&W2°¢ö²fÆW2Óâ°¢&çFÆâ&WG&7FVB·ÒfÆR2Óâ·Ò"ÂfÆW2æÆVâÂFW7BæF7Æ°¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ&&6fRWG&7BfÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢6öÖR&FB"b&w2æÆVâãÒ2Óâ°¢ÆWB&6fRÒF£¦æWrf&w5³Ò°¢ÆWBFFFöç3¢fV3ÅF'VcâÒ&w5³"âåÒæFW"æÖF'Vc£¦g&öÒæ6öÆÆV7B°¢ÆWB&W2Ò&Ww&FU÷F%ö&6fR&6fRÂfFFFöç2ÂæöæR°¢ÖF6&W2°¢ö²âÓâ°¢&çFÆâ'&Ww&÷FR&6fR·Ò¶çÒÖVÖ&W"2"Â&6fRæF7Æ°¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ&&6fRFBfÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢6öÖR'&VÖ÷fR"b&w2æÆVâÓÒ2Óâ°¢ÆWB&6fRÒF£¦æWrf&w5³Ò°¢ÆWBF&vWBÒf&w5³%Ó°¢ÆWB&W2Ò&Ww&FU÷F%ö&6fR&6fRÂeµÒÂ6öÖRF&vWB°¢ÖF6&W2°¢ö²âÓâ°¢&çFÆâ¢'&VÖ÷fVBw·F&vWGÒrg&öÒ·Ò¶çÒÖVÖ&W"2ÆVgB"À¢&6fRæF7Æ¢°¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ&&6fR&VÖ÷fRfÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢òÓâ°¢W&çFÆâ'W6vS¢öÖæf÷&Ò&6fRÆ7&VFRÄõUBâF'Ç¦ÇF"æw§ÇF"æ'£'ÇF"ç§ÇF"ç§7BâÄdÄSââââÂÆ7BÄ$4dSâÂWG&7BÄ$4dSâÄD#âÂFBÄ$4dRçF#âÄdÄSââââÂ&VÖ÷fRÄ$4dRçF#âÄÔTÔ$U#ãâ"°¢WD6öFS£¦g&öÒ"¢Ð¢Ð§Ð ¦fâÆ7EöWFW&æÅö&6fR¢&6fS¢eFÀ¢WC¢g7G"À¢Óâ&W7VÇCÅfV3ÆöÖæf÷&Õö6÷&S£¦&6fS£¤&6fTVçG'âÂ7G&æsâ°¢ÆWB&öw&ÒÂ&w2¢g7G"ÂfV3Å7G&æsâÒbWBÓÒ#w¢"°¢¢#w¢"À¢fV2²&Â"æçFòÂ"×6ÇB"æçFòÂ&6fRæF7ÆçFõ÷7G&ærÒÀ¢¢ÒVÇ6R°¢'Vç&""ÂfV2²&Æ""æçFòÂ&6fRæF7ÆçFõ÷7G&ærÒ¢Ó°¢ÆWB÷WBÒ7FC£§&ö6W73£¤6öÖÖæC£¦æWr&öw&Ò¢æ&w2&w2¢æ÷WGWB¢æÖöW'"ÆWÂf÷&ÖB'·&öw&×ÒVæfÆ&ÆS¢¶WÒ"ó°¢b÷WBç7FGW2ç7V66W72°¢&WGW&âW'"7G&æs£¦g&öÕ÷WFcöÆ÷77f÷WBç7FFW'"çG&ÒçFõ÷7G&ær°¢Ð¢ÆWBFWBÒ7G&æs£¦g&öÕ÷WFcöÆ÷77f÷WBç7FF÷WB°¢ÆWBæÖW2ÒbWBÓÒ#w¢"°¢FWBæÆæW2¢æfÇFW%öÖÆÆæWÂÆæRç7G&÷&Vf%FÒ"¢æÖ7G#£§Fõö÷væVB¢æ6öÆÆV7C££ÅfV3Åóãâ¢ÒVÇ6R°¢FWBæÆæW2¢æÖ7G#£§G&Ò¢æfÇFW"Ç7Â2æ5öV×G¢æÖ7G#£§Fõö÷væVB¢æ6öÆÆV7B¢Ó°¢æÖW0¢æçFõöFW"¢æÖÆæÖWÂ°¢ÆWB6fRÒöÖæf÷&Õö6÷&S£¦&6fS£§fÆFFUöÖVÖ&W%öæÖRfæÖRæ5öö²°¢b6fR°¢&WGW&âW'"f÷&ÖB'Vç6fR&6fRÖVÖ&W#¢¶æÖWÒ"°¢Ð¢ö²öÖæf÷&Õö6÷&S£¦&6fS£¤&6fTVçG'°¢æÖRÀ¢6¦S¢À¢¶æC¢öÖæf÷&Õö6÷&S£¦&6fS£¤VçG'¶æC£¤fÆRÀ¢6fS¢G'VRÀ¢Ò¢Ò¢æ6öÆÆV7B§Ð ¦fâWG&7EöWFW&æÅö&6fR¢&6fS¢eFÀ¢FW7C¢eFÀ¢WC¢g7G"À¢Óâ&W7VÇCÅfV3ÅF'VcâÂ7G&æsâ°¢ÆWBVçG&W2ÒÆ7EöWFW&æÅö&6fR&6fRÂWBó°¢g3£¦7&VFUöF%öÆÂFW7BæÖöW'"ÆWÂRçFõ÷7G&æró°¢ÆWB÷WGWBÒbWBÓÒ#w¢"°¢6WfVå÷¦öWG&7B&6fRÂFW7BæÖöW'"ÆWÂRçFõ÷7G&ærð¢ÒVÇ6R°¢Vç&%öWG&7B&6fRÂFW7BæÖöW'"ÆWÂRçFõ÷7G&ærð¢Ó°¢ÆWB&öw&ÒÒbWBÓÒ#w¢"²#w¢"ÒVÇ6R²'Vç&""Ó°¢ÆWB÷WBÒ7FC£§&ö6W73£¤6öÖÖæC£¦æWr&öw&Ò¢æ&w2÷WGWBæ&w2¢æ÷WGWB¢æÖöW'"ÆWÂRçFõ÷7G&æró°¢b÷WBç7FGW2ç7V66W72°¢&WGW&âW'"7G&æs£¦g&öÕ÷WFcöÆ÷77f÷WBç7FFW'"çG&ÒçFõ÷7G&ær°¢Ð¢ö²VçG&W0¢æçFõöFW"¢æÖÆWÂFW7Bæ¦öâRææÖR¢æfÇFW"ÇÂæW7G2¢æ6öÆÆV7B§Ð ¦fâGWÆ6FW5ö6ÖB&w3¢fV3Å7G&æsâÓâWD6öFR°¢b&w2æ5öV×G°¢W&çFÆâ'W6vS¢öÖæf÷&ÒGWÆ6FW2ÄdÄUôõ%ôD#ââââ"°¢&WGW&âWD6öFS£¦g&öÒ"°¢Ð¢ÆWB×WBfÆW2ÒfV3£¦æWr°¢f÷"&râ&w2°¢ÆWBÒF'Vc£¦g&öÒ&r°¢bæ5öF"°¢bÆWBö²VçG&W2Òg3£§&VEöF"g°¢f÷"VçG'âVçG&W2æfÆGFVâ°¢bVçG'çFæ5öfÆR°¢fÆW2çW6VçG'çF°¢Ð¢Ð¢Ð¢ÒVÇ6R°¢fÆW2çW6°¢Ð¢Ð¢ÖF6fæEöGWÆ6FW2ffÆW2°¢ö²w&÷W2bw&÷W2æ5öV×GÓâ°¢&çFÆâ&æòGWÆ6FRfÆW2f÷VæB·Ò66ææVB"ÂfÆW2æÆVâ°¢WD6öFS£¥5T44U50¢Ð¢ö²w&÷W2Óâ°¢f÷"FvW7BÂF2âw&÷W2°¢&çFÆâ'6#Sc§¶FvW7GÒ"°¢f÷"FâF2°¢&çFÆâ"·Ò"ÂFæF7Æ°¢Ð¢Ð¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ&GWÆ6FW2fÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢Ð§Ð ¦fâFeö6ÖB&w3¢fV3Å7G&æsâÓâWD6öFR°¢ÆWB&÷fFW"ÒFb'Fb"Â77FVÔ6öÖÖæE'VææW"°¢ÖF6&w2æf'7BæÖ7G&æs£¦5÷7G"°¢6öÖR&6V6²"b&w2æÆVâÓÒ"ÓâÖF6Feö6V6²f&w5³Ò¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂ&÷fFW"æWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²÷WBÓâ°¢&çFÆâ¢'Fb6V6²ö··Ò"À¢b÷WBç7FF÷WBæ5öV×G°¢7G&æs£¦æWr¢ÒVÇ6R°¢f÷&ÖB#¢·Ò"Â÷WBç7FF÷WBçG&Ò¢Ð¢°¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ'Fb6V6²fÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢ÒÀ¢6öÖR&ÖW&vR"b&w2æÆVâãÒ2Óâ°¢ÆWB÷WE÷FÒF£¦æWrf&w5³Ò°¢ÆWBçWG3¢fV3Âg7G#âÒ&w5³"âåÒæFW"æÖ7G&æs£¦5÷7G"æ6öÆÆV7B°¢ÖF6FeöÖW&vRfçWG2Â÷WE÷F¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂ&÷fFW"æWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ&ÖW&vVB·ÒDb2Óâ·Ò"ÂçWG2æÆVâÂ÷WE÷FæF7Æ°¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ'FbÖW&vRfÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢6öÖR&6ö×&W72"b&w2æÆVâÓÒ2ÓâÖF6Feö6ö×&W72f&w5³ÒÂf&w5³%Ò¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂ&÷fFW"æWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ&6ö×&W76VBDb·ÒÓâ·Ò"Â&w5³ÒÂ&w5³%Ò°¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ'Fb6ö×&W72fÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢ÒÀ¢6öÖR&Væ7'B"b&w2æÆVâÓÒRÓâ°¢ÖF6FeöVæ7'Bf&w5³ÒÂf&w5³%ÒÂf&w5³5ÒÂf&w5³EÒ¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂ&÷fFW"æWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ&Væ7'FVBDb·ÒÓâ·Ò"Â&w5³ÒÂ&w5³%Ò°¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ'FbVæ7'BfÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢Ð¢Ð¢6öÖR&FV7'B"b&w2æÆVâÓÒBÓâÖF6FeöFV7'Bf&w5³ÒÂf&w5³%ÒÂf&w5³5Ò¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂ&÷fFW"æWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ&FV7'FVBDb·ÒÓâ·Ò"Â&w5³ÒÂ&w5³%Ò°¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ'FbFV7'BfÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢ÒÀ¢6öÖR'7ÆB"b&w2æÆVâÓÒ2ÓâÖF6Fe÷7ÆBf&w5³ÒÂf&w5³%Ò¢æÖöW'"ÆWÂRçFõ÷7G&ær¢ææE÷FVâÆçgÂ&÷fFW"æWV7WFRfçbæÖöW'"ÆWÂRçFõ÷7G&ær¢°¢ö²òÓâ°¢&çFÆâ'7ÆBDb·ÒÓâ·Ò"Â&w5³ÒÂ&w5³%Ò°¢WD6öFS£¥5T44U50¢Ð¢W'"W'"Óâ°¢W&çFÆâ'Fb7ÆBfÆVC¢¶W''Ò"°¢WD6öFS£¦g&öÒ¢Ð¢ÒÀ¢6öÖR'&V÷&FW""b&w2æÆVâÓÒBÓâÖF6Fe÷&V÷&FW"f&w5³ÒÂf&w5³%ÒÂf&w5³5Ò¢æÖþ}ã«héì¶»§q«^tôì(±Ð=¬¡¹ÑÉ¥Ì¤ôÌèéÉ}¥È ¥È¤±Íì(ÁÉ¥¹Ñ±¸ ¹¼Á±Õ¥¹Ì¥¹ÍÑ±±¥¸íô°¥È¹¥ÍÁ±ä ¤¤ì(ÉÑÕÉ¸á¥Ñ½èéMUMLì(ôì(±ÐµÕÐ½Õ¹ÐôÁÕÍ¥éì(½È¹ÑÉä¥¸¹ÑÉ¥Ì¹±ÑÑ¸ ¤ì(±Ðµ¹¥ÍÑ}ÁÑ ô¹ÑÉä¹ÁÑ  ¤¹©½¥¸ µ¹¥ÍÐ¹©Í½¸¤ì(¥±Ð=¬¡ÉÜ¤ôÌèéÉ}Ñ½}ÍÑÉ¥¹ µ¹¥ÍÑ}ÁÑ ¤ì(¥±Ð=¬¡´¤ôA±Õ¥¹5¹¥ÍÐèéÉ½µ}©Í½¸ ÉÜ¤ì(ÁÉ¥¹Ñ±¸ (íôÙíôÁ¤õíôÁÉµÌõíô°(´¹¥°(´¹ÙÉÍ¥½¸°(´¹Á¥}ÙÉÍ¥½¸°(´¹ÁÉµ¥ÍÍ¥½¹Ì¹±¸ ¤(¤ì(½Õ¹Ð¬ôÄì(ô(ô(ô(¥½Õ¹ÐôôÀì(ÁÉ¥¹Ñ±¸ ¹¼Á±Õ¥¹Ì¥¹ÍÑ±±¥¸íô°¥È¹¥ÍÁ±ä ¤¤ì(ô(á¥Ñ½èéMUML(ô(lÉµ½Ù°¥°ÉÍÐ ¸¹tôøì(±Ð¥ÈôµÑ ÉÍÐì(l´µ¥È°tôøAÑ¡	ÕèéÉ½´¡¤°(mtôøÕ±Ñ}Á±Õ¥¹Í}¥È ¤°(|ôøì(ÁÉ¥¹Ñ±¸ ÕÍè½µ¹¥½É´Á±Õ¥¸Éµ½ÙñA1U%9}%øl´µ¥Èñ%Hùt¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ È¤ì(ô(ôì(±ÐÑÉÐô¥È¹©½¥¸¡¥¤ì(¥ÑÉÐ¹á¥ÍÑÌ ¤ì(ÁÉ¥¹Ñ±¸ Á±Õ¥¸¹½Ð¥¹ÍÑ±±èí¥ô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(µÑ ÌèéÉµ½Ù}¥É}±° ÑÉÐ¤ì(=¬  ¤¤ôøì(ÁÉ¥¹Ñ±¸ Éµ½ÙÁ±Õ¥¸í¥ô¤ì(á¥Ñ½èéMUML(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ¥±Ñ¼Éµ½ÙÁ±Õ¥¸í¥ôèíÉÉô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô(ô(lÉÕ¸°¥°ÉÍÐ ¸¹tôøì(±Ð¥ÈôµÑ ÉÍÐì(l´µ¥È°°ÉÌ ¸¹tôø¡AÑ¡	ÕèéÉ½´¡¤°ÉÌ¤°(mtôø¡Õ±Ñ}Á±Õ¥¹Í}¥È ¤°mul¸¹t¤°(|ôøì(ÁÉ¥¹Ñ±¸ ÕÍè½µ¹¥½É´Á±Õ¥¸ÉÕ¸ñA1U%9}%øl´µ¥Èñ%HùtmIL¸¸¹t¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ È¤ì(ô(ôì(±Ðµ¹¥ÍÑ}ÁÑ ô¥È¸À¹©½¥¸¡¥¤¹©½¥¸ µ¹¥ÍÐ¹©Í½¸¤ì(±Ðµ¹¥ÍÐôµÑ ÌèéÉ}Ñ½}ÍÑÉ¥¹ µ¹¥ÍÑ}ÁÑ ¤(¹½¬ ¤(¹¹}Ñ¡¸¡ñáðA±Õ¥¹5¹¥ÍÐèéÉ½µ}©Í½¸ à¤¹½¬ ¤¤(ì(M½µ¡´¤ôø´°(9½¹ôøì(ÁÉ¥¹Ñ±¸ Á±Õ¥¸¹½Ð¥¹ÍÑ±±èí¥ô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(ôì(±ÐM½µ¡ÉÕ¹Ñ¥µ¤ô]ÍµIÕ¹Ñ¥µèé¥Í½ÙÈ ¤±Íì(ÁÉ¥¹Ñ±¸ (¹¼]M4ÉÕ¹Ñ¥µÙ¥±±ì¥¹ÍÑ±°ÝÍµÑ¥µ½ÈÍÐ=59%=I5}]M5}IU9Q%5(¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ôì(±ÐÍÑ½ÉôµÑ A±Õ¥¹MÑ½Éèé¹Ü ¥È¸À¤ì(=¬¡Ì¤ôøÌ°(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ Á±Õ¥¸ÍÑ½É¥±èíÉÉô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(ôì(µÑ ÉÕ¹Ñ¥µ¹áÕÑ}Á±Õ¥¸ (ÍÑ½É°(µ¹¥ÍÐ°(¥È¸Ä¹¥ÑÈ ¤¹µÀ¡ñáð ©à¤¹Ñ½}ÍÑÉ¥¹ ¤¤¹½±±ÐèèñYñ|øø ¤°(ÍÑèéÑ¥µèéÕÉÑ¥½¸èéÉ½µ}ÍÌ ÌÀ¤°(¤ì(=¬¡½ÕÐ¤ôøì(ÁÉ¥¹Ð í½ÕÑô¤ì(á¥Ñ½èéMUML(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ Á±Õ¥¸áÕÑ¥½¸¥±èíÉÉô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô(ô(|ôøì(ÁÉ¥¹Ñ±¸ ÕÍè½µ¹¥½É´Á±Õ¥¸ñÙ±¥Ññ)M=8øð¥¹ÍÑ±°ñ)M=8øl´µ¥Èñ%Hùtð±¥ÍÐl´µ¥Èñ%HùtðÉµ½Ùñ%øl´µ¥Èñ%HùtðÉÕ¸ñ%øl´µ¥Èñ%Hùtø¤ì(á¥Ñ½èéÉ½´ È¤(ô(ô)ô()¸¥}½¹¥}¥È ¤´øAÑ¡	Õì(¹ØèéÙÉ}½Ì =59%=I5}=9%}%H¤(¹µÀ¡AÑ¡	ÕèéÉ½´¤(¹Õ¹ÝÉÁ}½É}±Í¡ñð¹ØèéÑµÁ}¥È ¤¹©½¥¸ ½µ¹¥½É´µ¤µ½¹¥¤¤)ô()¸¥}µ½±Í}¥È ¤´øAÑ¡	Õì(¹ØèéÙÉ}½Ì =59%=I5}5=1M}%H¤(¹µÀ¡AÑ¡	ÕèéÉ½´¤(¹Õ¹ÝÉÁ}½É}±Í¡ñð¥}½¹¥}¥È ¤¹©½¥¸ µ½±Ì¤¤)ô()¸¥}µ¡ÉÌèYñMÑÉ¥¹ø¤´øá¥Ñ½ì(ÕÍ½µ¹¥½Éµ}±½±}¤èéÑ±½èéíÕ¥±Ñ¥¹}Ñ±½°¥¹}µ½°°¥Í}µ½±}¥¹ÍÑ±±ôì(ÕÍ½µ¹¥½Éµ}±½±}¤èéÁ±¸èéÑ¥½¹A±¸ì(ÕÍ½µ¹¥½Éµ}±½±}¤èéÁÉ½Ù¥ÉÌèéì(Á¥½µÁÑ¥¥±¥Ñä°É¹Ñ¥±	­¹°1½±¥Ñä°9Ñ¥ÙÉ¹Ñ¥±MÑ½É°AÉ½Ù¥ÉMÑ½É°(Iµ½ÑAÉ½Ù¥É½¹¥°(ôì(ÕÍ½µ¹¥½Éµ}±½±}¤èéÉÕ¹Ñ¥µÌèéÁÉ½}±±}ÉÕ¹Ñ¥µÌì(ÕÍÍÑèé¥¼èéIì((±ÐÉÌèYðÍÑÈøôÉÌ¹¥ÑÈ ¤¹µÀ¡MÑÉ¥¹èéÍ}ÍÑÈ¤¹½±±Ð ¤ì(µÑ ÉÌ¹Í}Í±¥ ¤ì(lµ½±Ìtôøì(±Ðµ½±Í}¥Èô¥}µ½±Í}¥È ¤ì(½È´¥¸Õ¥±Ñ¥¹}Ñ±½ ¤ì(±Ð¥¹ÍÑ±±ô¥Í}µ½±}¥¹ÍÑ±± ´°µ½±Í}¥È¤ì(ÁÉ¥¹Ñ±¸ (ìèðÈÉôìèðÈÁôìèðÄÕôìèðÄÉô¥¹ÍÑ±±õíôíô°(´¹¥°(´¹¥ÍÁ±å}¹µ°(´¹ÉÕ¹Ñ¥µ¹Í}ÍÑÈ ¤°(´¹Ñ¥È¹Í}ÍÑÈ ¤°(¥¹ÍÑ±±°(´¹É½±(¤ì(ô(á¥Ñ½èéMUML(ô(lµ½±Ì°´µ¥¹ÍÑ±±tôøì(±Ðµ½±Í}¥Èô¥}µ½±Í}¥È ¤ì(±ÐµÕÐ½Õ¹ÐôÁÕÍ¥éì(½È´¥¸Õ¥±Ñ¥¹}Ñ±½ ¤ì(¥¥Í}µ½±}¥¹ÍÑ±± ´°µ½±Í}¥È¤ì(ÁÉ¥¹Ñ±¸ íôíôíô°´¹¥°´¹¥ÍÁ±å}¹µ°´¹ÉÕ¹Ñ¥µ¹Í}ÍÑÈ ¤¤ì(½Õ¹Ð¬ôÄì(ô(ô(¥½Õ¹ÐôôÀì(ÁÉ¥¹Ñ±¸ ¹¼±½°µ½±Ì¥¹ÍÑ±±¥¸íô°µ½±Í}¥È¹¥ÍÁ±ä ¤¤ì(ô(á¥Ñ½èéMUML(ô(lµ½±Ì°¥¹ÍÁÐ°¥tôøµÑ ¥¹}µ½°¡¥¤ì(M½µ¡´¤ôøì(±Ð¥¹ÍÑ±±ô¥Í}µ½±}¥¹ÍÑ±± ´°¥}µ½±Í}¥È ¤¤ì(ÁÉ¥¹Ñ±¸ (¥èíõq¹¥ÍÁ±å}¹µèíõq¹µ¥±äèíõq¹É½±èíõq¹ÉÕ¹Ñ¥µèíõq¹Ñ¥Èèíõq¹±¥¹Íèíõq¹Í½ÕÉ}ÕÉ°èíõq¹µ¥¹}µµ½Éå}µèíõq¹ÁÔèíõq¹ÁÔèíõq¹½¹ÑáÑ}±¥µ¥Ðèíõq¹½±¥¹}Á½±¥äèíõq¹¥¹ÍÑ±±èíô°(´¹¥°(´¹¥ÍÁ±å}¹µ°(´¹µ¥±ä°(´¹É½±°(´¹ÉÕ¹Ñ¥µ¹Í}ÍÑÈ ¤°(´¹Ñ¥È¹Í}ÍÑÈ ¤°(´¹±¥¹Í°(´¹Í½ÕÉ}ÕÉ°°(´¹µ¥¹}µµ½Éå}µ°(´¹ÁÕ}ÉÅÕ¥Éµ¹ÑÌ°(´¹ÁÕ}ÉÅÕ¥Éµ¹ÑÌ°(´¹½¹ÑáÑ}±¥µ¥Ð¹µÀ¡ñð¹Ñ½}ÍÑÉ¥¹ ¤¤¹Õ¹ÝÉÁ}½É}±Í¡ñð¸½¹¥¹Ñ¼ ¤¤°(´¹½±¥¹}Á½±¥ä°(¥¹ÍÑ±±(¤ì(á¥Ñ½èéMUML(ô(9½¹ôøì(ÁÉ¥¹Ñ±¸ Õ¹­¹½Ý¸µ½°¥èí¥ô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô°(lÉÕ¹Ñ¥µÌtôøì(½ÈÉÐ¥¸ÁÉ½}±±}ÉÕ¹Ñ¥µÌ ¤ì(ÁÉ¥¹Ñ±¸ (ìèðÄÑôÙ¥±±õíôíô°(ÉÐ¹ÉÕ¹Ñ¥µ}¥°ÉÐ¹Ù¥±±°ÉÐ¹Ñ¥°(¤ì(ô(á¥Ñ½èéMUML(ô(lÁ±¸°ÍÕ  Ù±¥ÑðáÁ±¥¸¤°ÁÑ¡tôøì(±ÐÉÜôµÑ ÌèéÉ}Ñ½}ÍÑÉ¥¹¡ÁÑ ¤ì(=¬¡Ì¤ôøÌ°(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ¥±Ñ¼ÉÑ¥½¸Á±¸èíÉÉô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(ôì(±ÐÁ±¸ôµÑ Ñ¥½¹A±¸èéÉ½µ}©Í½¸ ÉÜ¤ì(=¬¡À¤ôøÀ°(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ¥¹Ù±¥Ñ¥½¸Á±¸èíÉÉô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(ôì(¥±ÐÉÈ¡ÉÈ¤ôÁ±¸¹Ù±¥Ñ¡9½¹°±Í¤ì(ÁÉ¥¹Ñ±¸ Ñ¥½¸Á±¸É©ÑèíÉÉô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(¥©ÍÕôôáÁ±¥¸ì(ÁÉ¥¹Ñ±¸ íô°Á±¸¹áÁ±¥¸ ¤¤ì(ô±Íì(ÁÉ¥¹Ñ±¸ Ñ¥½¸Á±¸Ù±¥èíô¡íô¤°Á±¸¹½ÁÉÑ¥½¸°Á±¸¹¥¹ÁÕÐ¤ì(ô(á¥Ñ½èéMUML(ô(lÁ±¸°ÉÕ¸°ÉÍÐ ¸¹tôøì(±ÐµÕÐµ½°ô9½¹ì(±ÐµÕÐÁÉ½µÁÐô9½¹ì(±ÐµÕÐÁÁÉ½Ù}É½½Ðô9½¹ì(±ÐµÕÐ¤ôÁÕÍ¥éì(Ý¡¥±¤ðÉÍÐ¹±¸ ¤ì(µÑ ÉÍÑm¥tì(´µµ½°¥¤¬ÄðÉÍÐ¹±¸ ¤ôøì(µ½°ôM½µ¡AÑ¡	ÕèéÉ½´¡ÉÍÑm¤¬Åt¤¤ì(¤¬ôÈì(ô(´µÁÉ½µÁÐ¥¤¬ÄðÉÍÐ¹±¸ ¤ôøì(ÁÉ½µÁÐôM½µ¡ÉÍÑm¤¬Åt¹Ñ½}ÍÑÉ¥¹ ¤¤ì(¤¬ôÈì(ô(´µÉ½½Ð¥¤¬ÄðÉÍÐ¹±¸ ¤ôøì(ÁÁÉ½Ù}É½½ÐôM½µ¡AÑ¡	ÕèéÉ½´¡ÉÍÑm¤¬Åt¤¤ì(¤¬ôÈì(ô(½Ñ¡Èôøì(ÁÉ¥¹Ñ±¸ Õ¹­¹½Ý¸½ÁÑ¥½¸èí½Ñ¡Éô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ È¤ì(ô(ô(ô(±Ð¡M½µ¡µ½°¤°M½µ¡ÁÉ½µÁÐ¤¤ô¡µ½°°ÁÉ½µÁÐ¤±Íì(ÁÉ¥¹Ñ±¸ ÕÍè½µ¹¥½É´¤Á±¸ÉÕ¸´µµ½°ñUø´µÁÉ½µÁÐñQaPøl´µÉ½½Ðñ%Hùt¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ È¤ì(ôì(±Ðµ¹¥ÍÐô5½±5¹¥ÍÐì(¥è±¤µ±±µµÁ±¹¹È¹¥¹Ñ¼ ¤°(¥ÍÁ±å}¹µè1$±±µ¹ÁÀÁ±¹¹È¹¥¹Ñ¼ ¤°(ÙÉÍ¥½¸èÄ¹¥¹Ñ¼ ¤°(½ÉµÐè5½±½ÉµÐèéÕ°(ÉÑ¥Ðèµ½°°(Í¡ÈÔØè9½¹°(Á¥±¥Ñ¥ÌèÙm5½±Á¥±¥Ñäì(ÑÍ¬èQÍ¬èéÑ¥½¹A±¹¹¥¹°(¥¹ÁÕÑ}µ¥µèÑáÐ½Á±¥¸°(½ÕÑÁÕÑ}­¥¹èÁÁ±¥Ñ¥½¸½©Í½¸°(õt°(ÉÍ½ÕÉÌèIÍ½ÕÉ1¥µ¥ÑÌèé½¹ÍÉÙÑ¥Ù ¤°(½±¥¹}½¹±äèÑÉÕ°(ôì(±ÐÁ±¹¹ÈôµÑ 1±µÁÁA±¹¹Èèé¹Ü¡µ¹¥ÍÐ¤ì(=¬¡Á±¹¹È¤ôøÁ±¹¹È°(ÉÈ¡ÉÉ½È¤ôøì(ÁÉ¥¹Ñ±¸ ±½°Á±¹¹ÈÉ©ÑèíÉÉ½Éô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(ôì(µÑ Á±¹¹È¹Á±¸ (ÁÉ½µÁÐ°(IÍ½ÕÉIÅÕÍÐì(µµ½Éå}åÑÌèÈÔØ¨ÄÀÈÐ¨ÄÀÈÐ°(ÁÕ}Ñ¡ÉÌèÈ°(¥¹ÁÕÑ}åÑÌèÄ°(½ÕÑÁÕÑ}åÑÌèØÐ¨ÄÀÈÐ°(ÕÉÑ¥½¹}Í½¹ÌèÌÀÀ°(ô°(ÁÁÉ½Ù}É½½Ð¹Í}É ¤°(¤ì(=¬¡Á±¸¤ôøì(ÁÉ¥¹Ñ±¸ íô°Á±¸¹áÁ±¥¸ ¤¤ì(á¥Ñ½èéMUML(ô(ÉÈ¡ÉÉ½È¤ôøì(ÁÉ¥¹Ñ±¸ ±½°Á±¹¹È¥±èíÉÉ½Éô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô(ô(lÁÉ½Ù¥ÉÌtôøì(±ÐÍÑ½ÉôµÑ AÉ½Ù¥ÉMÑ½Éèé¹Ü¡¥}½¹¥}¥È ¤¤ì(=¬¡Ì¤ôøÌ°(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ¥±Ñ¼½Á¸$ÁÉ½Ù¥ÈÍÑ½ÉèíÉÉô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(ôì(µÑ ÍÑ½É¹±½}±° ¤ì(=¬¡±¥ÍÐ¤¥±¥ÍÐ¹¥Í}µÁÑä ¤ôøì(ÁÉ¥¹Ñ±¸ ¹¼$ÁÉ½Ù¥ÉÌ½¹¥ÕÉ¤ì(á¥Ñ½èéMUML(ô(=¬¡±¥ÍÐ¤ôøì(½ÈÀ¥¸±¥ÍÐì(ÁÉ¥¹Ñ±¸ (íôíôíôµ½°õíô¹±õíô¹ÑÝ½É­}ÁÉµ¥ÑÑõíôÉ}Éõíô°(À¹ÁÉ½Ù¥É}¥°(À¹Á¥}ÑåÁ¹Í}ÍÑÈ ¤°(À¹±½±¥Ñä¹Í}ÍÑÈ ¤°(À¹µ½±}¥°(À¹¹±°(À¹¹ÑÝ½É­}ÁÉµ¥ÑÑ°(À¹É¹Ñ¥±}É(¤ì(ô(á¥Ñ½èéMUML(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ¥±Ñ¼±½$ÁÉ½Ù¥ÉÌèíÉÉô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô(ô(lÁÉ½Ù¥È°°ÉÍÐ ¸¹tôøì(¥ÉÍÐ(¹¥ÑÈ ¤(¹¹ä¡ñð©ôô´µÁ¤µ­äñð¹ÍÑÉÑÍ}Ý¥Ñ  ´µÁ¤µ­äô¤¤(ì(ÁÉ¥¹Ñ±¸ (ÉÕÍ¥¹A$­ä½¸½µµ¹±¥¹ìÕÍ=59%=I5}%}A%}-d¹ØÙÈ½È´µÍÑ¥¸(¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ È¤ì(ô(±ÐµÕÐ¥ô9½¹ì(±ÐµÕÐ¹µô9½¹ì(±ÐµÕÐ¹Á½¥¹Ðô9½¹ì(±ÐµÕÐµ½°ô9½¹ì(±ÐµÕÐÁ¥}ÑåÁôÁ¥½µÁÑ¥¥±¥Ñäèé=Á¹¥½µÁÑ¥±ì(±ÐµÕÐ¹ÑÝ½É­}ÁÉµ¥ÑÑô±Íì(±ÐµÕÐÕÍ}ÍÑ¥¸ô±Íì(±ÐµÕÐ¤ôÁÕÍ¥éì(Ý¡¥±¤ðÉÍÐ¹±¸ ¤ì(µÑ ÉÍÑm¥tì(´µ¥¥¤¬ÄðÉÍÐ¹±¸ ¤ôøì(¥ôM½µ¡ÉÍÑm¤¬Åt¹Ñ½}ÍÑÉ¥¹ ¤¤ì(¤¬ôÈì(ô(´µ¹µ¥¤¬ÄðÉÍÐ¹±¸ ¤ôøì(¹µôM½µ¡ÉÍÑm¤¬Åt¹Ñ½}ÍÑÉ¥¹ ¤¤ì(¤¬ôÈì(ô(´µ¹Á½¥¹Ð¥¤¬ÄðÉÍÐ¹±¸ ¤ôøì(¹Á½¥¹ÐôM½µ¡ÉÍÑm¤¬Åt¹Ñ½}ÍÑÉ¥¹ ¤¤ì(¤¬ôÈì(ô(´µµ½°¥¤¬ÄðÉÍÐ¹±¸ ¤ôøì(µ½°ôM½µ¡ÉÍÑm¤¬Åt¹Ñ½}ÍÑÉ¥¹ ¤¤ì(¤¬ôÈì(ô(´µÁ¤µÑåÁ¥¤¬ÄðÉÍÐ¹±¸ ¤ôøì(±ÐM½µ¡ÁÉÍ¤ôÁ¥½µÁÑ¥¥±¥ÑäèéÁÉÍ¡ÉÍÑm¤¬Åt¤±Íì(ÁÉ¥¹Ñ±¸ Õ¹ÍÕÁÁ½ÉÑÁ¤µÑåÁèíô°ÉÍÑm¤¬Åt¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ È¤ì(ôì(Á¥}ÑåÁôÁÉÍì(¤¬ôÈì(ô(´µ¹ÑÝ½É¬µÁÉµ¥ÑÑôøì(¹ÑÝ½É­}ÁÉµ¥ÑÑôÑÉÕì(¤¬ôÄì(ô(´µÍÑ¥¸ôøì(ÕÍ}ÍÑ¥¸ôÑÉÕì(¤¬ôÄì(ô(½Ñ¡Èôøì(ÁÉ¥¹Ñ±¸ Õ¹­¹½Ý¸½ÁÑ¥½¸èí½Ñ¡Éô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ È¤ì(ô(ô(ô(±Ð¡M½µ¡ÁÉ½Ù¥É}¥¤°M½µ¡¹Á½¥¹Ð¤°M½µ¡µ½±}¥¤¤ô¡¥°¹Á½¥¹Ð°µ½°¤±Íì(ÁÉ¥¹Ñ±¸ ÕÍè½µ¹¥½É´¤ÁÉ½Ù¥È´µ¥ñ%ø´µ¹Á½¥¹ÐñUI0ø´µµ½°ñ5=0øl´µ¹µñ95ùtl´µÁ¤µÑåÁñQeAùtl´µ¹ÑÝ½É¬µÁÉµ¥ÑÑtl´µÍÑ¥¹t¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ È¤ì(ôì(±Ð±½±¥Ñäô¥µÑ¡Ì (Á¥}ÑåÁ°(Á¥½µÁÑ¥¥±¥Ñäèé=±±µðÁ¥½µÁÑ¥¥±¥Ñäèé1µMÑÕ¥¼(¤ì(1½±¥Ñäèé1½°(ô±Íì(1½±¥ÑäèéIµ½Ñ(ôì(±ÐÉ}ÉôIµ½ÑAÉ½Ù¥É½¹¥èéÉ¹Ñ¥±}É}½È¡Á¥}ÑåÁ°ÁÉ½Ù¥É}¥¤ì(±ÐÍÉÐô¥ÕÍ}ÍÑ¥¸ì(±ÐµÕÐÕôMÑÉ¥¹èé¹Ü ¤ì(¥±ÐÉÈ¡ÉÈ¤ôÍÑèé¥¼èéÍÑ¥¸ ¤¹É}Ñ½}ÍÑÉ¥¹ µÕÐÕ¤ì(ÁÉ¥¹Ñ±¸ ¥±Ñ¼ÉA$­äÉ½´ÍÑ¥¸èíÉÉô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(M½µ¡Õ¹ÑÉ¥´ ¤¹Ñ½}ÍÑÉ¥¹ ¤¤(ô±Íì(¹ØèéÙÈ =59%=I5}%}A%}-d¤(¹½¬ ¤(¹µÀ¡ñÍðÌ¹ÑÉ¥´ ¤¹Ñ½}ÍÑÉ¥¹ ¤¤(ôì(¥±ÐM½µ¡­ä¤ôÍÉÐì(¥±ÐÉÈ¡ÉÈ¤ô9Ñ¥ÙÉ¹Ñ¥±MÑ½É¹ÍÑ½É É}É°­ä¤ì(ÁÉ¥¹Ñ±¸ ¥±Ñ¼ÍÑ½ÉÉ¹Ñ¥°¥¸=L­åÉ¥¹èíÉÉô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(ô(±ÐôIµ½ÑAÉ½Ù¥É½¹¥ì(¥ÍÁ±å}¹µè¹µ¹Õ¹ÝÉÁ}½É}±Í¡ñðÁÉ½Ù¥É}¥¹±½¹ ¤¤°(ÁÉ½Ù¥É}¥°(¹Á½¥¹Ð°(µ½±}¥°(Á¥}ÑåÁ°(É¹Ñ¥±}ÉèÉ}É°(±½±¥Ñä°(¹±èÑÉÕ°(¹ÑÝ½É­}ÁÉµ¥ÑÑ°(µá}ÉÅÕÍÑÍ}ÁÉ}µ¥¸è9½¹°(ôì(±ÐÍÑ½ÉôµÑ AÉ½Ù¥ÉMÑ½Éèé¹Ü¡¥}½¹¥}¥È ¤¤ì(=¬¡Ì¤ôøÌ°(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ¥±Ñ¼½Á¸$ÁÉ½Ù¥ÈÍÑ½ÉèíÉÉô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(ôì(µÑ ÍÑ½É¹ÕÁÍÉÐ¡¤ì(=¬  ¤¤ôøì(ÁÉ¥¹Ñ±¸ ÍÙ$ÁÉ½Ù¥È½¹¥ÕÉÑ¥½¸¡É¹Ñ¥°ÍÑ½ÉÍÕÉ±ä¤¤ì(á¥Ñ½èéMUML(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ¥±Ñ¼ÍÙ$ÁÉ½Ù¥ÈèíÉÉô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô(ô(lÁÉ½Ù¥È°ÍÕ  ÍÑÑÕÌðÑÍÐðÉµ½ÙðÉÙ½­¤°¥tôøì(±ÐÍÑ½ÉôµÑ AÉ½Ù¥ÉMÑ½Éèé¹Ü¡¥}½¹¥}¥È ¤¤ì(=¬¡Ì¤ôøÌ°(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ¥±Ñ¼½Á¸$ÁÉ½Ù¥ÈÍÑ½ÉèíÉÉô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(ôì(±Ð±¥ÍÐôµÑ ÍÑ½É¹±½}±° ¤ì(=¬¡°¤ôø°°(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ¥±Ñ¼±½$ÁÉ½Ù¥ÉÌèíÉÉô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(ôì(±ÐM½µ¡¤ô±¥ÍÐ¹¥¹Ñ½}¥ÑÈ ¤¹¥¹¡ñÁðÀ¹ÁÉ½Ù¥É}¥ôô©¥¤±Íì(ÁÉ¥¹Ñ±¸ Õ¹­¹½Ý¸$ÁÉ½Ù¥Èèí¥ô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ôì(µÑ ©ÍÕì(ÍÑÑÕÌôøì(±ÐÉ}ÁÉÍ¹Ðô9Ñ¥ÙÉ¹Ñ¥±MÑ½É(¹á¥ÍÑÌ ¹É¹Ñ¥±}É¤(¹Õ¹ÝÉÁ}½È¡±Í¤ì(ÁÉ¥¹Ñ±¸ (¥õíôÁ¤õíô±½±¥Ñäõíô¹±õíô¹ÑÝ½É­}ÁÉµ¥ÑÑõíôÉ¹Ñ¥±}ÁÉÍ¹Ðõíô°(¹ÁÉ½Ù¥É}¥°(¹Á¥}ÑåÁ¹Í}ÍÑÈ ¤°(¹±½±¥Ñä¹Í}ÍÑÈ ¤°(¹¹±°(¹¹ÑÝ½É­}ÁÉµ¥ÑÑ°(É}ÁÉÍ¹Ð(¤ì(á¥Ñ½èéMUML(ô(ÑÍÐôøì(ÕÍ½µ¹¥½Éµ}±½±}¤èéÁÉ½Ù¥ÉÌèéì(ÁÉ½}Éµ½Ñ}¹Á½¥¹Ð°½¹Í¹Ñ1È°½¹Í¹ÑAÉ½µÁÐ°(ôì(±ÐÁÉ½µÁÐô½¹Í¹ÑAÉ½µÁÐì(ÁÉ½Ù¥É}¥è¹ÁÉ½Ù¥É}¥¹±½¹ ¤°(µ½±}¥è¹µ½±}¥¹±½¹ ¤°(¹Á½¥¹Ðè¹¹Á½¥¹Ð¹±½¹ ¤°(±½±¥Ñäè¹±½±¥Ñä°(Á½ÍÍ¥±}½ÍÐè¥µÑ¡Ì (¹±½±¥Ñä°(½µ¹¥½Éµ}±½±}¤èéÁÉ½Ù¥ÉÌèé1½±¥Ñäèé1½°(¤ì(±½°¡¹¼A$¤¹¥¹Ñ¼ ¤(ô±Íì(µÑÉäÕÍÈA$­ä¹¥¹Ñ¼ ¤(ô°(Ñ}ÍÕµµÉäèµ½±Ì¹Á½¥¹ÐµÑÑÁÉ½½¹±ä¡¹¼¥±ÕÁ±½¤¹¥¹Ñ¼ ¤°(¹ÑÝ½É­}ÁÉµ¥ÑÑè¹¹ÑÝ½É­}ÁÉµ¥ÑÑ°(ôì(ÁÉ¥¹Ñ±¸ íô°ÁÉ½µÁÐ¹½ÉµÑ}ÍÕµµÉä ¤¤ì(±Ð±Èô½¹Í¹Ñ1ÈèéÕ±Ð ¤ì(µÑ ÁÉ½}Éµ½Ñ}¹Á½¥¹Ð °9Ñ¥ÙÉ¹Ñ¥±MÑ½É°±È°ÑÉÕ¤ì(=¬¡µÍ¤ôøì(ÁÉ¥¹Ñ±¸ ÁÉ½Ù¥ÈíôíµÍô°¹ÁÉ½Ù¥É}¥¤ì(á¥Ñ½èéMUML(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ÁÉ½Ù¥ÈíôÑÍÐ¥±èíÉÉô°¹ÁÉ½Ù¥É}¥¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô(ô(ÉÙ½­ôøì(±Ð|ô9Ñ¥ÙÉ¹Ñ¥±MÑ½É¹±Ñ ¹É¹Ñ¥±}É¤ì(±ÐµÕÐÕÁÑôì(ÕÁÑ¹¹ÑÝ½É­}ÁÉµ¥ÑÑô±Íì(¥±ÐÉÈ¡ÉÈ¤ôÍÑ½É¹ÕÁÍÉÐ¡ÕÁÑ¤ì(ÁÉ¥¹Ñ±¸ ¥±Ñ¼ÉÙ½­ÁÉ½Ù¥ÈèíÉÉô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(ÁÉ¥¹Ñ±¸ ÉÙ½­É¹Ñ¥°¹¹ÑÝ½É¬½¹Í¹Ð½Èí¥ô¤ì(á¥Ñ½èéMUML(ô(Éµ½Ùôøì(±Ð|ô9Ñ¥ÙÉ¹Ñ¥±MÑ½É¹±Ñ ¹É¹Ñ¥±}É¤ì(µÑ ÍÑ½É¹Éµ½Ù¡¥¤ì(=¬¡ÑÉÕ¤ôøì(ÁÉ¥¹Ñ±¸ Éµ½Ù$ÁÉ½Ù¥Èí¥ô¤ì(á¥Ñ½èéMUML(ô(=¬¡±Í¤ôøì(ÁÉ¥¹Ñ±¸ Õ¹­¹½Ý¸$ÁÉ½Ù¥Èèí¥ô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ¥±Ñ¼Éµ½Ù$ÁÉ½Ù¥ÈèíÉÉô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô(ô(|ôøá¥Ñ½èéÉ½´ È¤°(ô(ô(l¡¬°ÉÑ¥Ð°ÉÍÐ ¸¹tôøì(±ÐÍ¡ÈÔØôµÑ ÉÍÐì(l´µÍ¡ÈÔØ°¡átôøM½µ  ©¡à¤¹Ñ½}ÍÑÉ¥¹ ¤¤°(mtôø9½¹°(|ôøì(ÁÉ¥¹Ñ±¸ ÕÍè½µ¹¥½É´¤¡¬ñ5=1}IQ%Q}AQ øl´µÍ¡ÈÔØñ!`ùt¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ È¤ì(ô(ôì(±Ðµ¹¥ÍÐô5½±5¹¥ÍÐì(¥è±½°µ¡¬¹¥¹Ñ¼ ¤°(¥ÍÁ±å}¹µè1½°5½°ÉÑ¥Ð¹¥¹Ñ¼ ¤°(ÙÉÍ¥½¸èÄ¸À¸À¹¥¹Ñ¼ ¤°(½ÉµÐè5½±½ÉµÐèé=¹¹à°(ÉÑ¥ÐèAÑ¡	ÕèéÉ½´¡ÉÑ¥Ð¤°(Í¡ÈÔØ°(Á¥±¥Ñ¥ÌèÙm5½±Á¥±¥Ñäì(ÑÍ¬èQÍ¬èé±ÍÍ¥¥Ñ¥½¸°(¥¹ÁÕÑ}µ¥µèÁÁ±¥Ñ¥½¸½½ÑÐµÍÑÉ´°(½ÕÑÁÕÑ}­¥¹è©Í½¸°(õt°(ÉÍ½ÕÉÌèIÍ½ÕÉ1¥µ¥ÑÌèé½¹ÍÉÙÑ¥Ù ¤°(½±¥¹}½¹±äèÑÉÕ°(ôì(µÑ 1½±ÉÑ¥Ñ¡­È¹¡¬ µ¹¥ÍÐ°=±¥¹A½±¥äèéIÅÕ¥É1½±ÉÑ¥Ð¤ì(=¬¡ÍÑÑÕÌ¤ôøì(ÁÉ¥¹Ñ±¸ Ù¥±±õíôÑ¥°õíô°ÍÑÑÕÌ¹Ù¥±±°ÍÑÑÕÌ¹Ñ¥°¤ì(¥ÍÑÑÕÌ¹Ù¥±±ì(á¥Ñ½èéMUML(ô±Íì(á¥Ñ½èéÉ½´ Ä¤(ô(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ¤¡¬¥±èíÉÉô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô(ô(|ôøì(ÁÉ¥¹Ñ±¸ ÕÍè½µ¹¥½É´¤ñµ½±Ìl´µ¥¹ÍÑ±±ñ¥¹ÍÁÐñ%ùtðÉÕ¹Ñ¥µÌð¡¬ñAQ øl´µÍ¡ÈÔØñ!`ùtðÁ±¸ñÙ±¥ÑñáÁ±¥¸øñ)M=8øðÁÉ½Ù¥ÉÌðÁÉ½Ù¥ÈññÍÑÑÕÍñÑÍÑñÉÙ½­ñÉµ½Ùø¸¸¸ø¤ì(á¥Ñ½èéÉ½´ È¤(ô(ô)ô()¸¹¡}µ ¤´øá¥Ñ½ì(±ÐÁå±½ôÙlÁàÕÔàìÐ¨ÄÀÈÐ¨ÄÀÈÑtì(±ÐÐÀô%¹ÍÑ¹Ðèé¹½Ü ¤ì(±Ð¥ÍÐôÍ¡ÈÔÙ}¡à Áå±½¤ì(±ÐÍ¡}µÌôÐÀ¹±ÁÍ ¤¹Í}ÍÍ}ØÐ ¤¨ÄÀÀÀ¸Àì((±ÐÍÙ}ÍµÁ±ô±±q¸¹ÉÁÐ ÄÁ|ÀÀÀ¤ì(±ÐÐÄô%¹ÍÑ¹Ðèé¹½Ü ¤ì(±ÐÑÍØôÍÙ}Ñ½}ÑÍØ ÍÙ}ÍµÁ±¤ì(±ÐÍÙ}µÌôÐÄ¹±ÁÍ ¤¹Í}ÍÍ}ØÐ ¤¨ÄÀÀÀ¸Àì((±Ð©Í½¹}ÍµÁ±ô½ÉµÐ míõt°Ùlíp­pépÙp±p¹pèÅôìÔÀÁt¹©½¥¸ °¤¤ì(±ÐÐÈô%¹ÍÑ¹Ðèé¹½Ü ¤ì(±Ð½ÉµÑÑô½ÉµÑ}©Í½¸ ©Í½¹}ÍµÁ±°ÑÉÕ¤¹Õ¹ÝÉÁ}½É}Õ±Ð ¤ì(±Ð©Í½¹}µÌôÐÈ¹±ÁÍ ¤¹Í}ÍÍ}ØÐ ¤¨ÄÀÀÀ¸Àì((±Ð¹¡}¥Èô¹ØèéÑµÁ}¥È ¤¹©½¥¸¡½ÉµÐ ½µ¹¥½É´µ¹ µíô°ÍÑèéÁÉ½ÍÌèé¥ ¤¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±° ¹¡}¥È¤ì(±Ð|ôÌèéÉÑ}¥É}±° ¹¡}¥È¤ì(±ÐÍµÁ±}¥±ô¹¡}¥È¹©½¥¸ ÍµÁ±¹¥¸¤ì(±ÐÑÉ}¥±ô¹¡}¥È¹©½¥¸ ÍµÁ±¹ÑÈ¤ì(±Ð½ÕÑ}¥Èô¹¡}¥È¹©½¥¸ ½ÕÐ¤ì(±Ð|ôÌèéÝÉ¥Ñ ÍµÁ±}¥±°Áå±½l¸¸ÈÔØ¨ÄÀÈÑt¤ì(±ÐÐÌô%¹ÍÑ¹Ðèé¹½Ü ¤ì(±Ð|ôÉÑ}ÑÈ ÑÉ}¥±°ÍÑèéÍ±¥èéÉ½µ}É ÍµÁ±}¥±¤¤ì(±Ð|ôáÑÉÑ}ÑÈ ÑÉ}¥±°½ÕÑ}¥È°U1Q}5a}aQIQ}	eQL¤ì(±ÐÑÉ}µÌôÐÌ¹±ÁÍ ¤¹Í}ÍÍ}ØÐ ¤¨ÄÀÀÀ¸Àì(±Ð|ôÌèéÉµ½Ù}¥É}±° ¹¡}¥È¤ì((ÁÉ¥¹Ñ±¸ =59%=I4µ¥É¼µ¹¡µÉ¬¤ì(ÁÉ¥¹Ñ±¸ Í¡ÈÔÙ|Ñµ¥}µÌèíÍ¡}µÌè¸Éô¡¥ÍÐõíô¤°¥ÍÑl¸¸ÄÉt¤ì(ÁÉ¥¹Ñ±¸ ÍÙ}Ñ½}ÑÍÙ|ÄÁ­}É½ÝÍ}µÌèíÍÙ}µÌè¸Éô¡åÑÌõíô¤°ÑÍØ¹±¸ ¤¤ì(ÁÉ¥¹Ñ±¸ (©Í½¹}½ÉµÑ|ÔÀÁ}½©Í}µÌèí©Í½¹}µÌè¸Éô¡åÑÌõíô¤°(½ÉµÑÑ¹±¸ ¤(¤ì(ÁÉ¥¹Ñ±¸ ÑÉ|ÈÔÙ­¥}É½Õ¹ÑÉ¥Á}µÌèíÑÉ}µÌè¸Éô¤ì(á¥Ñ½èéMUML)ô()¸Í¡Õ±}µ¡ÉÌèYñMÑÉ¥¹ø¤´øá¥Ñ½ì(ÕÍ½µ¹¥½Éµ}Ý½É­±½ÝÌèéÍ¡Õ±ÌèéíM¡Õ±¹ÑÉä°M¡Õ±MÑ½Éôì((±ÐµÕÐ¥Èô¹ØèéÑµÁ}¥È ¤¹©½¥¸ ½µ¹¥½É´µÍ¡Õ±Ì¤ì(±ÐµÕÐÁ½Í¥Ñ¥½¹°èYðÍÑÈøôYèé¹Ü ¤ì(±ÐµÕÐ¤ôÁÕÍ¥éì(Ý¡¥±¤ðÉÌ¹±¸ ¤ì(¥ÉÍm¥tôô´µ¥È¤¬ÄðÉÌ¹±¸ ¤ì(¥ÈôAÑ¡	ÕèéÉ½´ ÉÍm¤¬Åt¤ì(¤¬ôÈì(ô±Íì(Á½Í¥Ñ¥½¹°¹ÁÕÍ  ÉÍm¥t¤ì(¤¬ôÄì(ô(ô(±ÐÍÑ½ÉôµÑ M¡Õ±MÑ½Éèé¹Ü ¥È¤ì(=¬¡Ì¤ôøÌ°(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ¥±Ñ¼½Á¸Í¡Õ±ÍÑ½ÉèíÉÉô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(ôì(µÑ Á½Í¥Ñ¥½¹°¹Í}Í±¥ ¤ì(l°¥°Ý½É­±½Ý}ÁÑ °¥¹ÑÉÙ±tôøì(±Ð=¬¡¥¹ÑÉÙ±}Í½¹Ì¤ô¥¹ÑÉÙ°¹ÁÉÍèèñÔØÐø ¤±Íì(ÁÉ¥¹Ñ±¸ ¥¹Ù±¥¥¹ÑÉÙ°Í½¹Ìèí¥¹ÑÉÙ±ô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ È¤ì(ôì(±Ð¹ÑÉäôM¡Õ±¹ÑÉäì(¥è ©¥¤¹Ñ½}ÍÑÉ¥¹ ¤°(Ý½É­±½Ý}ÁÑ è ©Ý½É­±½Ý}ÁÑ ¤¹Ñ½}ÍÑÉ¥¹ ¤°(¥¹ÑÉÙ±}Í½¹Ì°(¹±èÑÉÕ°(ôì(µÑ ÍÑ½É¹ÕÁÍÉÐ¡¹ÑÉä¤ì(=¬  ¤¤ôøì(ÁÉ¥¹Ñ±¸ Í¡Õ±Ý½É­±½Üí¥ôÙÉäí¥¹ÑÉÙ±}Í½¹ÍõÌ¤ì(á¥Ñ½èéMUML(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ Í¡Õ±¥±èíÉÉô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô(ô(l±¥ÍÐtôøµÑ ÍÑ½É¹±½}±° ¤ì(=¬¡±¥ÍÐ¤¥±¥ÍÐ¹¥Í}µÁÑä ¤ôøì(ÁÉ¥¹Ñ±¸ ¹¼Í¡Õ±Ì¥¸íô°¥È¹¥ÍÁ±ä ¤¤ì(á¥Ñ½èéMUML(ô(=¬¡±¥ÍÐ¤ôøì(½ÈÌ¥¸±¥ÍÐì(ÁÉ¥¹Ñ±¸ (íôíôÙÉäíõÌ¹±õíô°(Ì¹¥°Ì¹Ý½É­±½Ý}ÁÑ °Ì¹¥¹ÑÉÙ±}Í½¹Ì°Ì¹¹±(¤ì(ô(á¥Ñ½èéMUML(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ Í¡Õ±±¥ÍÐ¥±èíÉÉô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô°(lÉµ½Ù°¥tôøµÑ ÍÑ½É¹Éµ½Ù¡¥¤ì(=¬¡ÑÉÕ¤ôøì(ÁÉ¥¹Ñ±¸ Éµ½ÙÍ¡Õ±í¥ô¤ì(á¥Ñ½èéMUML(ô(=¬¡±Í¤ôøì(ÁÉ¥¹Ñ±¸ Í¡Õ±¹½Ð½Õ¹èí¥ô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ Í¡Õ±Éµ½Ù¥±èíÉÉô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô°(mÑ¥½¸  ¹±ð¥Í±¤°¥tôøµÑ ÍÑ½É¹ÍÑ}¹±¡¥°©Ñ¥½¸ôô¹±¤ì(=¬¡ÑÉÕ¤ôøì(ÁÉ¥¹Ñ±¸ íôÍ¡Õ±íô°Ñ¥½¸°¥¤ì(á¥Ñ½èéMUML(ô(=¬¡±Í¤ôøì(ÁÉ¥¹Ñ±¸ Í¡Õ±¹½Ð½Õ¹èí¥ô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ Í¡Õ±ÕÁÑ¥±èíÉÉô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô°(|ôøì(ÁÉ¥¹Ñ±¸ ÕÍè½µ¹¥½É´Í¡Õ±ññ%øñ]=I-1=]})M=8øñM=9Løð±¥ÍÐðÉµ½Ùñ¹±ñ¥Í±ñ%øøl´µ¥Èñ%Hùt¤ì(á¥Ñ½èéÉ½´ È¤(ô(ô)ô()¸ÝÑ¡}µ¡ÉÌèYñMÑÉ¥¹ø¤´øá¥Ñ½ì(¥µÑ¡Ì (ÉÌ¹¥ÉÍÐ ¤¹µÀ¡MÑÉ¥¹èéÍ}ÍÑÈ¤°(M½µ ð±¥ÍÐðÉµ½Ù¤(¤ì(±ÐµÕÐ¥Èô¹ØèéÑµÁ}¥È ¤¹©½¥¸ ½µ¹¥½É´µÍ¡Õ±Ì¤ì(±ÐµÕÐÀôYèé¹Ü ¤ì(±ÐµÕÐ¤ôÀì(Ý¡¥±¤ðÉÌ¹±¸ ¤ì(¥ÉÍm¥tôô´µ¥È¤¬ÄðÉÌ¹±¸ ¤ì(¥ÈôAÑ¡	ÕèéÉ½´ ÉÍm¤¬Åt¤ì(¤¬ôÈ(ô±Íì(À¹ÁÕÍ ¡ÉÍm¥t¹Í}ÍÑÈ ¤¤ì(¤¬ôÄ(ô(ô(±ÐÍÑ½ÉôµÑ ]Ñ¡MÑ½Éèé¹Ü ¥È¤ì(=¬¡Ì¤ôøÌ°(ÉÈ¡¤ôøì(ÁÉ¥¹Ñ±¸ ÝÑ ÍÑ½É¥±èíô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(ôì(±ÐÉÍÕ±ÐôµÑ À¹Í}Í±¥ ¤ì(l°¥°½±È°ÝtôøÍÑ½É(¹ÕÁÍÉÐ¡]Ñ¡¹ÑÉäì(¥è ©¥¤¹¥¹Ñ¼ ¤°(½±Èè ©½±È¤¹¥¹Ñ¼ ¤°(Ý½É­±½Ý}ÁÑ è ©Ý¤¹¥¹Ñ¼ ¤°(ÉÕÉÍ¥ÙèÑÉÕ°(¹±èÑÉÕ°(ô¤(¹µÀ¡ñ}ðì(ÁÉ¥¹Ñ±¸ ÝÑ í¥ôÉ¥ÍÑÉ¤ì(á¥Ñ½èéMUML(ô¤°(l±¥ÍÐtôøÍÑ½É¹±½}±° ¤¹µÀ¡ñáÍðì(½Èà¥¸áÌì(ÁÉ¥¹Ñ±¸ íôíôÝ½É­±½Üõíô°à¹¥°à¹½±È°à¹Ý½É­±½Ý}ÁÑ ¤ì(ô(á¥Ñ½èéMUML(ô¤°(lÉµ½Ù°¥tôøÍÑ½É¹Éµ½Ù¡¥¤¹µÀ¡ñ½­ðì(¥½¬ì(ÁÉ¥¹Ñ±¸ Éµ½ÙÝÑ í¥ô¤ì(á¥Ñ½èéMUML(ô±Íì(ÁÉ¥¹Ñ±¸ ÝÑ ¹½Ð½Õ¹èí¥ô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô¤°(mÑ¥½¸  ¹±ð¥Í±¤°¥tôøÍÑ½É¹ÍÑ}¹±¡¥°©Ñ¥½¸ôô¹±¤¹µÀ¡ñ½­ðì(¥½¬ìÁÉ¥¹Ñ±¸ íôÝÑ íô°Ñ¥½¸°¥¤ìá¥Ñ½èéMUMLô±ÍìÁÉ¥¹Ñ±¸ ÝÑ ¹½Ð½Õ¹èí¥ô¤ìá¥Ñ½èéÉ½´ Ä¤ô(ô¤°(|ôøÉÈ¡½µ¹¥½Éµ}Ý½É­±½ÝÌèé]½É­±½ÝÉÉ½Èèé%¹Ù±¥½¹¥Ñ¥½¸ (ÕÍèÝÑ ñ%øñ=1Høñ]=I-1=]})M=8øð±¥ÍÐðÉµ½Ùñ¹±ñ¥Í±ñ%ø¹¥¹Ñ¼ ¤°(¤¤°(ôì(ÉÑÕÉ¸ÉÍÕ±Ð¹Õ¹ÝÉÁ}½É}±Í¡ñðì(ÁÉ¥¹Ñ±¸ ÝÑ ¥±èíô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô¤ì(ô(±ÐµÕÐ¥Èè=ÁÑ¥½¸ñAÑ¡	Õøô9½¹ì(±ÐµÕÐÑ½}áÐè=ÁÑ¥½¸ñMÑÉ¥¹øô9½¹ì(±ÐµÕÐ½ÕÑ¥Èè=ÁÑ¥½¸ñAÑ¡	Õøô9½¹ì(±ÐµÕÐ½¹ô±Íì(±ÐµÕÐ¥ÑÈôÉÌ¹¥¹Ñ½}¥ÑÈ ¤ì(Ý¡¥±±ÐM½µ¡É¤ô¥ÑÈ¹¹áÐ ¤ì(µÑ É¹Í}ÍÑÈ ¤ì(´µÑ¼ôøÑ½}áÐô¥ÑÈ¹¹áÐ ¤°(´µ½ÕÑ¥Èôø½ÕÑ¥Èô¥ÑÈ¹¹áÐ ¤¹µÀ¡AÑ¡	ÕèéÉ½´¤°(´µ½¹ôø½¹ôÑÉÕ°(|¥¥È¹¥Í}¹½¹ ¤ôø¥ÈôM½µ¡AÑ¡	ÕèéÉ½´¡É¤¤°(|ôøíô(ô(ô(±Ð¡M½µ¡ÝÑ¡}¥È¤°M½µ¡áÐ¤¤ô¡¥È°Ñ½}áÐ¤±Íì(ÁÉ¥¹Ñ±¸ ÕÍè½µ¹¥½É´ÝÑ ñ%Hø´µÑ¼ñaPøl´µ½ÕÑ¥Èñ%Hùtl´µ½¹t¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ È¤ì(ôì(±ÐÑÉÑ}¥Èô½ÕÑ¥È¹Õ¹ÝÉÁ}½É}±Í¡ñðÝÑ¡}¥È¹©½¥¸ ½ÕÐ¤¤ì(±½½Àì(µÑ ÝÑ¡}½¹ ÝÑ¡}¥È°áÐ°ÑÉÑ}¥È¤ì(=¬¡½¹ÙÉÑ¤ôøì(½È±¥¹¥¸½¹ÙÉÑì(ÁÉ¥¹Ñ±¸ í±¥¹ô¤ì(ô(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ÝÑ ÉÉ½ÈèíÉÉô¤ì(¥½¹ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(ô(ô(¥½¹ì(ÉÑÕÉ¸á¥Ñ½èéMUMLì(ô(ÍÑèéÑ¡ÉèéÍ±À¡ÍÑèéÑ¥µèéÕÉÑ¥½¸èéÉ½µ}ÍÌ È¤¤ì(ô)ô()¸µ½¹}µ¡ÉÌèYñMÑÉ¥¹ø¤´øá¥Ñ½ì(±ÐµÕÐÍÑÑô¹ØèéÑµÁ}¥È ¤¹©½¥¸ ½µ¹¥½É´µµ½¸¤ì(±ÐµÕÐÉÍÌôÄÈÜ¸À¸À¸ÄèÌàÜÐÄ¹Ñ½}ÍÑÉ¥¹ ¤ì(±ÐµÕÐ½¹ô±Íì(±ÐµÕÐ¤ôÀì(Ý¡¥±¤ðÉÌ¹±¸ ¤ì(µÑ ÉÍm¥t¹Í}ÍÑÈ ¤ì(´µÍÑÑ¥¤¬ÄðÉÌ¹±¸ ¤ôøì(ÍÑÑôAÑ¡	ÕèéÉ½´ ÉÍm¤¬Åt¤ì(¤¬ôÈ(ô(´µÉÍÌ¥¤¬ÄðÉÌ¹±¸ ¤ôøì(ÉÍÌôÉÍm¤¬Åt¹±½¹ ¤ì(¤¬ôÈ(ô(´µ½¹ôøì(½¹ôÑÉÕì(¤¬ôÄ(ô(|ôøì(ÁÉ¥¹Ñ±¸ ÕÍè½µ¹¥½É´µ½¸l´µÍÑÑ%Itl´µÉÍÌ!=MPéA=IQtl´µ½¹t¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ È¤ì(ô(ô(ô(±ÐÝÑ¡ÌôµÑ ]Ñ¡MÑ½Éèé¹Ü ÍÑÑ¤ì(=¬¡Ì¤ôøÌ°(ÉÈ¡¤ôøì(ÁÉ¥¹Ñ±¸ µ½¸ÍÑÑ¥±èíô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(ôì(±ÐÍ¡Õ±ÌôµÑ ½µ¹¥½Éµ}Ý½É­±½ÝÌèéÍ¡Õ±ÌèéM¡Õ±MÑ½Éèé¹Ü ÍÑÑ¤ì(=¬¡Ì¤ôøÌ°(ÉÈ¡¤ôøì(ÁÉ¥¹Ñ±¸ µ½¸Í¡Õ±ÍÑÑ¥±èíô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(ôì(±Ð¹½Üôñðì(ÍÑèéÑ¥µèéMåÍÑµQ¥µèé¹½Ü ¤(¹ÕÉÑ¥½¹}Í¥¹¡ÍÑèéÑ¥µèéU9%a}A= ¤(¹µÀ¡ñð¹Í}ÍÌ ¤¤(¹Õ¹ÝÉÁ}½È À¤(ôì(¥½¹ì(½ÈÜ¥¸ÝÑ¡Ì(¹±½}±° ¤(¹Õ¹ÝÉÁ}½É}Õ±Ð ¤(¹¥¹Ñ½}¥ÑÈ ¤(¹¥±ÑÈ¡ñÝðÜ¹¹±¤(ì(µÑ ÝÑ¡Ì¹Á½±° Ü¤ì(=¬¡ÁÑ¡Ì¤ôøì(½ÈÀ¥¸ÁÑ¡Ìì(ÁÉ¥¹Ñ±¸ (ÝÑ íôè¡¹íô´øíô°(Ü¹¥°(À¹¥ÍÁ±ä ¤°(Ü¹Ý½É­±½Ý}ÁÑ (¤ì(±Ð|ôÉÕ¹}Ý½É­±½Ý}µ¡ÙmÜ¹Ý½É­±½Ý}ÁÑ ¹±½¹ ¥t¤ì(ô(ô(ÉÈ¡¤ôøÁÉ¥¹Ñ±¸ ÝÑ íôèíô°Ü¹¥¤°(ô(ô(½ÈÍ¡Õ±¥¸Í¡Õ±Ì¹Õ¡¹½Ü ¤¤¹Õ¹ÝÉÁ}½É}Õ±Ð ¤ì(ÁÉ¥¹Ñ±¸ (Í¡Õ±íôèÉÕ¹¹¥¹íô°(Í¡Õ±¹¥°Í¡Õ±¹Ý½É­±½Ý}ÁÑ (¤ì(±Ð|ôÉÕ¹}Ý½É­±½Ý}µ¡ÙmÍ¡Õ±¹Ý½É­±½Ý}ÁÑ ¹±½¹ ¥t¤ì(±Ð|ôÍ¡Õ±Ì¹µÉ­}ÉÕ¸ Í¡Õ±¹¥°¹½Ü ¤¤ì(ô(ÉÑÕÉ¸á¥Ñ½èéMUMLì(ô(±ÐÍÉÙÈô]½É­ÉMÉÙÈì(ÉÍÌèÉÍÌ¹±½¹ ¤°(ÍÑÑ}¥ÈèÍÑÑ°(ôì(¥±ÐÉÈ¡¤ôÍÉÙÈ¹ÝÉ¥Ñ}¹Á½¥¹Ð ¤ì(ÁÉ¥¹Ñ±¸ µ½¸¹Á½¥¹ÐÍÑÑ¥±èíô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(ÁÉ¥¹Ñ±¸ ½µ¹¥½É´Ý½É­È±¥ÍÑ¹¥¹½¸íÉÍÍô¤ì(±ÐÑ¥­}ÝÑ¡ÌôÝÑ¡Ì¹±½¹ ¤ì(±ÐÑ¥­}Í¡Õ±ÌôÍ¡Õ±Ì¹±½¹ ¤ì(µÑ ÍÉÙÈ¹ÉÕ¹}Ý¥Ñ¡}Ñ¥¬ (ñµðì(¥µôôÁ¥¹ì(Á½¹¹¥¹Ñ¼ ¤(ô±Í¥±ÐM½µ¡ÁÑ ¤ôµ¹ÍÑÉ¥Á}ÁÉ¥à ÉÕ¸¤ì(µÑ ÉÕ¹}Ý½É­±½Ý}µ¡ÙmÁÑ ¹¥¹Ñ¼ ¥t¤ì(á¥Ñ½èéMUMLôø½¬¹¥¹Ñ¼ ¤°(|ôø¥±¹¥¹Ñ¼ ¤°(ô(ô±Íì(Õ¹­¹½Ý¸½µµ¹¹¥¹Ñ¼ ¤(ô(ô°(µ½Ùñðì(½ÈÝÑ ¥¸Ñ¥­}ÝÑ¡Ì(¹±½}±° ¤(¹Õ¹ÝÉÁ}½É}Õ±Ð ¤(¹¥¹Ñ½}¥ÑÈ ¤(¹¥±ÑÈ¡ñÝðÜ¹¹±¤(ì(¥±Ð=¬¡ÁÑ¡Ì¤ôÑ¥­}ÝÑ¡Ì¹Á½±° ÝÑ ¤ì(½ÈÁÑ ¥¸ÁÑ¡Ìì(ÁÉ¥¹Ñ±¸ (ÝÑ íôè¡¹íô´øíô°(ÝÑ ¹¥°(ÁÑ ¹¥ÍÁ±ä ¤°(ÝÑ ¹Ý½É­±½Ý}ÁÑ (¤ì(±Ð|ôÉÕ¹}Ý½É­±½Ý}µ¡ÙmÝÑ ¹Ý½É­±½Ý}ÁÑ ¹±½¹ ¥t¤ì(ô(ô(ô(½ÈÍ¡Õ±¥¸Ñ¥­}Í¡Õ±Ì¹Õ¡¹½Ü ¤¤¹Õ¹ÝÉÁ}½É}Õ±Ð ¤ì(±Ð|ôÉÕ¹}Ý½É­±½Ý}µ¡ÙmÍ¡Õ±¹Ý½É­±½Ý}ÁÑ ¹±½¹ ¥t¤ì(±Ð|ôÑ¥­}Í¡Õ±Ì¹µÉ­}ÉÕ¸ Í¡Õ±¹¥°¹½Ü ¤¤ì(ô(ô°(¤ì(=¬  ¤¤ôøá¥Ñ½èéMUML°(ÉÈ¡¤ôøì(ÁÉ¥¹Ñ±¸ µ½¸¥±èíô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô)ô()¸ÝÑ¡}½¹¡ÝÑ¡}¥ÈèAÑ °Ñ½}áÐèÍÑÈ°½ÕÑ¥ÈèAÑ ¤´øIÍÕ±ÐñYñMÑÉ¥¹ø°MÑÉ¥¹øì(¥ÝÑ¡}¥È¹¥Í}¥È ¤ì(ÉÑÕÉ¸ÉÈ¡½ÉµÐ ¹½Ð¥ÉÑ½Éäèíô°ÝÑ¡}¥È¹¥ÍÁ±ä ¤¤¤ì(ô(ÌèéÉÑ}¥É}±°¡½ÕÑ¥È¤¹µÁ}ÉÈ¡ñð¹Ñ½}ÍÑÉ¥¹ ¤¤üì(±ÐáÐôÑ½}áÐ¹ÑÉ¥µ}ÍÑÉÑ}µÑ¡Ì ¸¤¹Ñ½}Í¥¥}±½ÝÉÍ ¤ì(±ÐÉÁ ô½¹ÙÉÍ¥½¹ÉÁ èéÕ±Ñ}ÉÁ  ¤ì(±ÐµÕÐÉÍÕ±ÑÌôYèé¹Ü ¤ì(½È¹ÑÉä¥¸ÌèéÉ}¥È¡ÝÑ¡}¥È¤¹µÁ}ÉÈ¡ñð¹Ñ½}ÍÑÉ¥¹ ¤¤üì(±Ð¹ÑÉäô¹ÑÉä¹µÁ}ÉÈ¡ñð¹Ñ½}ÍÑÉ¥¹ ¤¤üì(±ÐÁÑ ô¹ÑÉä¹ÁÑ  ¤ì(¥ÁÑ ¹¥Í}¥± ¤ì(½¹Ñ¥¹Õì(ô(±ÐM½µ¡É½µ}áÐ¤ôÁÑ (¹áÑ¹Í¥½¸ ¤(¹¹}Ñ¡¸¡ñð¹Ñ½}ÍÑÈ ¤¤(¹µÀ¡ÍÑÈèéÑ½}Í¥¥}±½ÝÉÍ¤(±Íì(½¹Ñ¥¹Õì(ôì(¥É½µ}áÐôôáÐñðÉÁ ¹¥¹}ÁÑ  É½µ}áÐ°áÐ¤¹¥Í}¹½¹ ¤ì(½¹Ñ¥¹Õì(ô(±ÐM½µ¡ÍÑ´¤ôÁÑ ¹¥±}ÍÑ´ ¤¹¹}Ñ¡¸¡ñÍðÌ¹Ñ½}ÍÑÈ ¤¤±Íì(½¹Ñ¥¹Õì(ôì(±Ð½ÕÑÁÕÐô½ÕÑ¥È¹©½¥¸¡½ÉµÐ íÍÑµô¹íáÑô¤¤ì(¥½ÕÑÁÕÐ¹á¥ÍÑÌ ¤ì(½¹Ñ¥¹Õì(ô(ÉÍÕ±ÑÌ¹ÁÕÍ ¡áÕÑ}½¹ÙÉÐ ÁÑ °½ÕÑÁÕÐ°±Í°±Í¤ü¤ì(ô(=¬¡ÉÍÕ±ÑÌ¤)ô()¸ÁÉÍÑÍ}µ ¤´øá¥Ñ½ì(ÁÉ¥¹Ñ±¸ Ýµ¥µ½¹ÙÉÐ¥µÌÑ¼]@¡Á¹´øÝÀ¤¤ì(ÁÉ¥¹Ñ±¸ ±½ÍÍ±ÍÌµÕ¥¼½¹ÙÉÐ]XÕ¥¼Ñ¼1¡ÝØ´ø±¤¤ì(ÁÉ¥¹Ñ±¸ ±¸µÍØ½¹ÙÉÐMXÉ½ÝÌÑ¼)M=81¥¹Ì¡ÍØ´ø©Í½¹°¤¤ì(ÁÉ¥¹Ñ±¸ µÉ­½Ý¸µ¡Ñµ°I¹È5É­½Ý¸Ñ¼ÍÑ¹±½¹!Q50Ô¡µ´ø¡Ñµ°¤¤ì(ÁÉ¥¹Ñ±¸ É¡¥ÙµÑÈ	Õ¹±¥±Ì¥¹Ñ¼ÍA=M%`ÕÍÑÈ¹ÑÈÉ¡¥Ù¤ì(á¥Ñ½èéMUML)ô()¸½¹Ñ}µ¡ÉÌèYñMÑÉ¥¹ø¤´øá¥Ñ½ì(¥ÉÌ¹¥Í}µÁÑä ¤ì(ÁÉ¥¹Ñ±¸ ÕÍè½µ¹¥½É´½¹Ðñ¥¹ÍÁÐ=9Pøð½¹ÙÉÐñ%8øñ=UPøð½µÁÉÍÌµÝ½Èñ%8øñ=UQ}%Høð½µÁÉÍÌµÝ½Èñ%8øñ=UQ}%Hø¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ È¤ì(ô(¥ÉÍlÁtôô½¹ÙÉÐÉÌ¹±¸ ¤ôôÌì(ÉÑÕÉ¸µÑ ½¹Ñ½É}½¹ÙÉÐ ÉÍlÅt°ÉÍlÉt¤(¹µÁ}ÉÈ¡ñð¹Ñ½}ÍÑÉ¥¹ ¤¤(¹¹}Ñ¡¸¡ñ¥¹Ùðì(ÍÑèéÁÉ½ÍÌèé½µµ¹èé¹Ü ½¹Ñ½É¤(¹ÉÌ¡¥¹Ø¹ÉÌ¤(¹½ÕÑÁÕÐ ¤(¹µÁ}ÉÈ¡ñð¹Ñ½}ÍÑÉ¥¹ ¤¤(ô¤ì(=¬¡½ÕÐ¤¥½ÕÐ¹ÍÑÑÕÌ¹ÍÕÍÌ ¤ôøì(ÁÉ¥¹Ñ±¸ ½¹ÙÉÑ½¹Ðíô´øíô°ÉÍlÅt°ÉÍlÉt¤ì(á¥Ñ½èéMUML(ô(=¬¡½ÕÐ¤ôøì(ÁÉ¥¹Ñ±¸ ½¹Ñ½É¥±èíô°MÑÉ¥¹èéÉ½µ}ÕÑá}±½ÍÍä ½ÕÐ¹ÍÑÉÈ¤¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ½¹Ñ½É¥±èíÉÉô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ôì(ô(¥ÉÍlÁtôô½µÁÉÍÌµÝ½ÈÉÌ¹±¸ ¤ôôÌì(ÉÑÕÉ¸µÑ ½¹ÑÑ½½±Í}Ý½É}½µÁÉÍÌ ÉÍlÅt°ÉÍlÉt¤(¹µÁ}ÉÈ¡ñð¹Ñ½}ÍÑÉ¥¹ ¤¤(¹¹}Ñ¡¸¡ñ¥¹Ùðì(ÍÑèéÁÉ½ÍÌèé½µµ¹èé¹Ü ÁåÑ¡½¸Ì¤(¹ÉÌ¡¥¹Ø¹ÉÌ¤(¹½ÕÑÁÕÐ ¤(¹µÁ}ÉÈ¡ñð¹Ñ½}ÍÑÉ¥¹ ¤¤(ô¤ì(=¬¡½ÕÐ¤¥½ÕÐ¹ÍÑÑÕÌ¹ÍÕÍÌ ¤ôøì(ÁÉ¥¹Ñ±¸ ½µÁÉÍÍ]=È¥¹Ñ¼íô°ÉÍlÉt¤ì(á¥Ñ½èéMUML(ô(=¬¡½ÕÐ¤ôøì(ÁÉ¥¹Ñ±¸ ½¹ÑQ½½±Ì¥±èíô°MÑÉ¥¹èéÉ½µ}ÕÑá}±½ÍÍä ½ÕÐ¹ÍÑÉÈ¤¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ½¹ÑQ½½±Ì¥±èíÉÉô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ôì(ô(¥ÉÍlÁtôô½µÁÉÍÌµÝ½ÈÉÌ¹±¸ ¤ôôÌì(ÉÑÕÉ¸µÑ ½¹ÑÑ½½±Í}Ý½É}½µÁÉÍÌ ÉÍlÅt°ÉÍlÉt¤(¹µÁ}ÉÈ¡ñð¹Ñ½}ÍÑÉ¥¹ ¤¤(¹¹}Ñ¡¸¡ñ¥¹Ùðì(ÍÑèéÁÉ½ÍÌèé½µµ¹èé¹Ü ÁåÑ¡½¸Ì¤(¹ÉÌ¡¥¹Ø¹ÉÌ¤(¹½ÕÑÁÕÐ ¤(¹µÁ}ÉÈ¡ñð¹Ñ½}ÍÑÉ¥¹ ¤¤(ô¤ì(=¬¡½ÕÐ¤¥½ÕÐ¹ÍÑÑÕÌ¹ÍÕÍÌ ¤ôøì(ÁÉ¥¹Ñ±¸ ½µÁÉÍÍ½¹Ð¥¹Ñ¼íô°ÉÍlÉt¤ì(á¥Ñ½èéMUML(ô(=¬¡½ÕÐ¤ôøì(ÁÉ¥¹Ñ±¸ ½¹ÑQ½½±Ì¥±èíô°MÑÉ¥¹èéÉ½µ}ÕÑá}±½ÍÍä ½ÕÐ¹ÍÑÉÈ¤¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ½¹ÑQ½½±Ì¥±èíÉÉô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ôì(ô(±ÐÁÑ ô¥ÉÍlÁtôô¥¹ÍÁÐÉÌ¹±¸ ¤ôôÈì(ÉÍlÅt(ô±Í¥ÉÌ¹±¸ ¤ôôÄì(ÉÍlÁt(ô±Íì(ÁÉ¥¹Ñ±¸ ÕÍè½µ¹¥½É´½¹Ðñ¥¹ÍÁÐ=9Pøð½¹ÙÉÐñ%8øñ=UPøð½µÁÉÍÌµÝ½Èñ%8øñ=UQ}%Høð½µÁÉÍÌµÝ½Èñ%8øñ=UQ}%Hø¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ È¤ì(ôì(µÑ ÌèéÉ¡ÁÑ ¤(¹µÁ}ÉÈ¡ñð¹Ñ½}ÍÑÉ¥¹ ¤¤(¹¹}Ñ¡¸¡ñåÑÍð¥¹ÍÁÑ}½¹Ñ}¡È åÑÌ¤¹µÁ}ÉÈ¡ñð¹Ñ½}ÍÑÉ¥¹ ¤¤¤(ì(=¬ ¡½ÉµÐ°Ñ±Ì¤¤ôøì(ÁÉ¥¹Ñ±¸ ½ÉµÐèí½ÉµÑô¤ì(ÁÉ¥¹Ñ±¸ (Ñ±Ìèíô°(¥Ñ±Ì¹¥Í}µÁÑä ¤ì(¡¹½¹¤¹¥¹Ñ¼ ¤(ô±Íì(Ñ±Ì¹©½¥¸ °¤(ô(¤ì(á¥Ñ½èéMUML(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ½¹Ð¥¹ÍÁÐ¥±èíÉÉô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô)ô()¸µÍ¡}µ¡ÉÌèYñMÑÉ¥¹ø¤´øá¥Ñ½ì(µÑ ÉÌ¹Í}Í±¥ ¤ì(m½À°¥¹ÁÕÑt¥½Àôô¥¹ÍÁÐôøµÑ ÍÍ¥µÁ}¥¹ÍÁÐ¡¥¹ÁÕÐ¤(¹µÁ}ÉÈ¡ñð¹Ñ½}ÍÑÉ¥¹ ¤¤(¹¹}Ñ¡¸¡ñ¥¹Ùðì(ÍÑèéÁÉ½ÍÌèé½µµ¹èé¹Ü ÍÍ¥µÀ¤(¹ÉÌ¡¥¹Ø¹ÉÌ¤(¹½ÕÑÁÕÐ ¤(¹µÁ}ÉÈ¡ñð¹Ñ½}ÍÑÉ¥¹ ¤¤(ô¤ì(=¬¡½ÕÐ¤¥½ÕÐ¹ÍÑÑÕÌ¹ÍÕÍÌ ¤ôøì(ÁÉ¥¹Ð íô°MÑÉ¥¹èéÉ½µ}ÕÑá}±½ÍÍä ½ÕÐ¹ÍÑ½ÕÐ¤¤ì(á¥Ñ½èéMUML(ô(=¬¡½ÕÐ¤ôøì(ÁÉ¥¹Ñ±¸ ÍÍ¥µÀ¥±èíô°MÑÉ¥¹èéÉ½µ}ÕÑá}±½ÍÍä ½ÕÐ¹ÍÑÉÈ¤¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ÍÍ¥µÀ¥±èíÉÉô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô°(m½À°¥¹ÁÕÐ°½ÕÑÁÕÑt¥½Àôô½¹ÙÉÐôøµÑ ÍÍ¥µÁ}½¹ÙÉÐ¡¥¹ÁÕÐ°½ÕÑÁÕÐ¤(¹µÁ}ÉÈ¡ñð¹Ñ½}ÍÑÉ¥¹ ¤¤(¹¹}Ñ¡¸¡ñ¥¹Ùðì(ÍÑèéÁÉ½ÍÌèé½µµ¹èé¹Ü ÍÍ¥µÀ¤(¹ÉÌ¡¥¹Ø¹ÉÌ¤(¹½ÕÑÁÕÐ ¤(¹µÁ}ÉÈ¡ñð¹Ñ½}ÍÑÉ¥¹ ¤¤(ô¤ì(=¬¡½ÕÐ¤¥½ÕÐ¹ÍÑÑÕÌ¹ÍÕÍÌ ¤ôøì(ÁÉ¥¹Ñ±¸ ½¹ÙÉÑµÍ í¥¹ÁÕÑô´øí½ÕÑÁÕÑô¤ì(á¥Ñ½èéMUML(ô(=¬¡½ÕÐ¤ôøì(ÁÉ¥¹Ñ±¸ ÍÍ¥µÀ¥±èíô°MÑÉ¥¹èéÉ½µ}ÕÑá}±½ÍÍä ½ÕÐ¹ÍÑÉÈ¤¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ÍÍ¥µÀ¥±èíÉÉô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô°(|ôøì(ÁÉ¥¹Ñ±¸ ÕÍè½µ¹¥½É´µÍ ñ¥¹ÍÁÐ%1øð½¹ÙÉÐñ%8øñ=UPø¤ì(á¥Ñ½èéÉ½´ È¤(ô(ô)ô()¸¥±ÑÉ}ÍÙ}µ¡ÉÌèYñMÑÉ¥¹ø¤´øá¥Ñ½ì(¥ÉÌ¹±¸ ¤ôÌì(ÁÉ¥¹Ñ±¸ ÕÍè½µ¹¥½É´¥±ÑÈµÍØñ%9AUP¹ÍØøñ=UQAUP¹ÍØøñ91ø¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ È¤ì(ô(±Ð¥¹ÁÕÐôAÑ èé¹Ü ÉÍlÁt¤ì(±Ð½ÕÑÁÕÐôAÑ èé¹Ü ÉÍlÅt¤ì(¥¥¹ÁÕÐôô½ÕÑÁÕÐñð½ÕÑÁÕÐ¹á¥ÍÑÌ ¤ì(ÁÉ¥¹Ñ±¸ ¥±ÑÈµÍØ¥±è½ÕÑÁÕÐµÕÍÐ¹ÜÁÑ ¥ÍÑ¥¹ÐÉ½´¥¹ÁÕÐ¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(µÑ ÌèéÉ}Ñ½}ÍÑÉ¥¹¡¥¹ÁÕÐ¤ì(=¬¡ÑáÐ¤ôøì(±Ð¥±ÑÉô¥±ÑÉ}ÍÙ}É½ÝÌ ÑáÐ°ÉÍlÉt¤ì(¥±ÐÉÈ¡ÉÈ¤ôÑ½µ¥}ÝÉ¥Ñ¡½ÕÑÁÕÐ°¥±ÑÉ¹Í}åÑÌ ¤¤ì(ÁÉ¥¹Ñ±¸ ¥±ÑÈµÍØ¥±èíÉÉô¤ì(ÉÑÕÉ¸á¥Ñ½èéÉ½´ Ä¤ì(ô(ÁÉ¥¹Ñ±¸ ¥±ÑÉíô´øíô°¥¹ÁÕÐ¹¥ÍÁ±ä ¤°½ÕÑÁÕÐ¹¥ÍÁ±ä ¤¤ì(á¥Ñ½èéMUML(ô(ÉÈ¡ÉÈ¤ôøì(ÁÉ¥¹Ñ±¸ ¥±ÑÈµÍØ¥±èíÉÉô¤ì(á¥Ñ½èéÉ½´ Ä¤(ô(ô)ô()¸ÁÉ¥¹Ñ}¡±À ¤ì(ÁÉ¥¹Ñ±¸ (=59%=I4íYIM%=9õq¹q¹UMéq¸½µ¹¥½É´¥¹ÍÁÐñ%1ø¸¸¹q¸½µ¹¥½É´½¹ÙÉÐñ%9AUPøñ=UQAUPøl´µ½Étl´µ½µÁÑtl´µÕÑ¼µÉ¹µuq¸½µ¹¥½É´Ñ ñ%1ø¸¸¸´µÑ¼ñaPøl´µ½ÕÑ¥Èñ%Hùtl´µ½Éuq¸½µ¹¥½É´ÝÑ ñ%Hø´µÑ¼ñaPøl´µ½ÕÑ¥Èñ%Hùtl´µ½¹uq¸½µ¹¥½É´ÁÉÍÑÍq¸½µ¹¥½É´ÕÁñ%9AUPøñ=UQAUPøl´µ½Éuq¸½µ¹¥½É´½Áäñ%9AUPøñ=UQAUPøl´µ­ÕÁuq¸½µ¹¥½É´¥Ðñ¥µñµ¥ñÁø¸¸¹q¸½µ¹¥½É´É¡¥ÙñÉÑñ±¥ÍÑñáÑÉÐø¸¸¹q¸½µ¹¥½É´ÕÁ±¥ÑÌñ%1}=I}%Hø¸¸¹q¸½µ¹¥½É´Áñ¡­ñµÉñ½µÁÉÍÍñ¹ÉåÁÑñÉåÁÐø¸¸¹q¸½µ¹¥½É´µ¥ñáÑÉÐµÕ¥½ñÁÉ½ø¸¸¹q¸½µ¹¥½É´µÑÑñ¥¹ÍÁÑñÍÑÉ¥Àø¸¸¹q¸½µ¹¥½É´½¹Ðñ=9Q}%1ùq¸½µ¹¥½É´¥±ÑÈµÍØñ%9AUP¹ÍØøñ=UQAUP¹ÍØøñ91ùq¸½µ¹¥½É´Á±Õ¥¸Ù±¥Ññ59%MQ})M=8ùq¸½µ¹¥½É´¤¡¬ñ5=1}IQ%Q}AQ ùq¸½µ¹¥½É´¹¡q¸½µ¹¥½É´¡Í ñ%1ø¸¸¹q¸½µ¹¥½É´ÉÁ ñI=4ølñQ<ùuq¸½µ¹¥½É´Ý½É­±½Üñ]=I-1=]})M=8ùq¸½µ¹¥½É´©½ÌmÉÑÉäñ%ùñ±Étl´µ¥ÈñMQQ}%Hùuq¸½µ¹¥½É´½Ñ½Èl´µ¥áuq¸½µ¹¥½É´ÍÑÕÀl´µ¡­tl´µÉäµÉÕ¹tl´µåÍuq¸½µ¹¥½É´´µÙÉÍ¥½¹q¸½µ¹¥½É´´µ¡±À(¤ì)ô((m¡ÑÍÐ¥t)µ½ÑÍÑÌì(ÕÍÍÕÁÈèè¨ì(ÕÍ½µ¹¥½Éµ}Ý½É­±½ÝÌèé]½É­±½Üì((mÑÍÑt(¸±¥}½¹ÙÉÑ}áÕÑÍ}Õ¥±Ñ¥¹}ÍÙ}Ñ½}©Í½¹±}¹}ÉÕÍÍ}½ÙÉÝÉ¥Ñ ¤ì(±Ð¥Èô¹ØèéÑµÁ}¥È ¤¹©½¥¸¡½ÉµÐ ½µ¹¥½É´µ±¤µÑÍÐµíô°ÍÑèéÁÉ½ÍÌèé¥ ¤¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±° ¥È¤ì(ÌèéÉÑ}¥É}±° ¥È¤¹Õ¹ÝÉÀ ¤ì(±Ð¥¹ÁÕÐô¥È¹©½¥¸ ÕÍÉÌ¹ÍØ¤ì(±Ð½ÕÑÁÕÐô¥È¹©½¥¸ ÕÍÉÌ¹©Í½¹°¤ì(ÌèéÝÉ¥Ñ ¥¹ÁÕÐ°¹µ±É½±q¹±¹¥¹Éq¸¤¹Õ¹ÝÉÀ ¤ì((±ÐÍÕµµÉäôáÕÑ}½¹ÙÉÐ ¥¹ÁÕÐ°½ÕÑÁÕÐ°±Í°±Í¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÐ¡ÍÕµµÉä¹½¹Ñ¥¹Ì Õ¥±Ñ¥¸µÑ¤¤ì(ÍÍÉÐ¡ÍÕµµÉä¹½¹Ñ¥¹Ì ±½ÍÍ±ÍÌ¤¤ì(±Ð©Í½¹°ôÌèéÉ}Ñ½}ÍÑÉ¥¹ ½ÕÑÁÕÐ¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡©Í½¹°°íp¹µpépp±pÉ½±pép¹¥¹Épô¤ì((±ÐÉÈôáÕÑ}½¹ÙÉÐ ¥¹ÁÕÐ°½ÕÑÁÕÐ°±Í°±Í¤¹Õ¹ÝÉÁ}ÉÈ ¤ì(ÍÍÉÐ¡ÉÈ¹½¹Ñ¥¹Ì ±Éäá¥ÍÑÌ¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±°¡¥È¤ì(ô((mÑÍÑt(¸±¥}½¹ÙÉÑ}½É}ÁÉÍÉÙÍ}á¥ÍÑ¥¹}½ÕÑÁÕÑ}Ý¡¹}½¹ÙÉÍ¥½¹}¥±Ì ¤ì(±Ð¥Èô¹ØèéÑµÁ}¥È ¤¹©½¥¸¡½ÉµÐ ½µ¹¥½É´µ±¤µÑ½µ¥µíô°ÍÑèéÁÉ½ÍÌèé¥ ¤¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±° ¥È¤ì(ÌèéÉÑ}¥É}±° ¥È¤¹Õ¹ÝÉÀ ¤ì(±Ð¥¹ÁÕÐô¥È¹©½¥¸ É½­¸¹©Í½¸¤ì(±Ð½ÕÑÁÕÐô¥È¹©½¥¸ ÉÍÕ±Ð¹Õ¹ÍÕÁÁ½ÉÑ¤ì(ÌèéÝÉ¥Ñ ¥¹ÁÕÐ°¹½ÐÙ±¥)M=8¤¹Õ¹ÝÉÀ ¤ì(ÌèéÝÉ¥Ñ ½ÕÑÁÕÐ°­ÀÑ¡¥ÌÉÍÕ±Ð¤¹Õ¹ÝÉÀ ¤ì((±ÐÉÉ½ÈôáÕÑ}½¹ÙÉÐ ¥¹ÁÕÐ°½ÕÑÁÕÐ°ÑÉÕ°±Í¤¹Õ¹ÝÉÁ}ÉÈ ¤ì((ÍÍÉÐ ÉÉ½È¹¥Í}µÁÑä ¤¤ì(ÍÍÉÑ}Ä¡ÌèéÉ ½ÕÑÁÕÐ¤¹Õ¹ÝÉÀ ¤°­ÀÑ¡¥ÌÉÍÕ±Ð¤ì(ÍÍÉÐ¡ÌèéÉ}¥È ¥È¤¹Õ¹ÝÉÀ ¤¹±°¡ñ¹ÑÉåðì(¹ÑÉä(¹Õ¹ÝÉÀ ¤(¹¥±}¹µ ¤(¹Ñ½}ÍÑÉ¥¹}±½ÍÍä ¤(¹½¹Ñ¥¹Ì ½µ¹¥½É´µÍÑ¤(ô¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±°¡¥È¤ì(ô((mÑÍÑt(¸±¥}Ý½É­±½Ý}áÕÑÍ}¥¹ÍÁÑ}¹}½¹ÙÉÑ} ¤ì(±Ð¥Èô¹ØèéÑµÁ}¥È ¤¹©½¥¸¡½ÉµÐ ½µ¹¥½É´µ±¤µÝµíô°ÍÑèéÁÉ½ÍÌèé¥ ¤¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±° ¥È¤ì(ÌèéÉÑ}¥É}±° ¥È¤¹Õ¹ÝÉÀ ¤ì(±Ð¥¹ÁÕÐô¥È¹©½¥¸ Ñ¹ÍØ¤ì(±Ð½ÕÑÁÕÐô¥È¹©½¥¸ Ñ¹ÑÍØ¤ì(ÌèéÝÉ¥Ñ ¥¹ÁÕÐ°½°Ä±½°Éq¸Ä°Éq¸¤¹Õ¹ÝÉÀ ¤ì((±ÐÝ}©Í½¸ô½ÉµÐ (ííp¥pépÝÅp±p¹µpépµ½p±pÙÉÍ¥½¹pèÄ±pÍÑÁÍpémííp¥pépÌÅp±p½ÁÉÑ¥½¹pép¥¹ÍÁÑp±pÁ¹Í}½¹pémt±p½¹¥Ñ¥½¹péíípÑåÁpép±ÝåÍpõô±pÉÕµ¹ÑÍpéííp¥¹ÁÕÑpépíõpõõõô±ííp¥pépÌÉp±p½ÁÉÑ¥½¹pép½¹ÙÉÑp±pÁ¹Í}½¹pémpÌÅpt±p½¹¥Ñ¥½¹péíípÑåÁpépÁÉÙ¥½ÕÍ}ÍÕp±pÍÑÁpépÌÅpõô±pÉÕµ¹ÑÍpéííp¥¹ÁÕÑpépíõp±p½ÕÑÁÕÑpépíõpõõõõuõô°(¥¹ÁÕÐ¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤¹ÉÁ± qp°qqqp¤°(¥¹ÁÕÐ¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤¹ÉÁ± qp°qqqp¤°(½ÕÑÁÕÐ¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤¹ÉÁ± qp°qqqp¤°(¤ì(±ÐÝô]½É­±½ÜèéÉ½µ}©Í½¸ Ý}©Í½¸¤¹Õ¹ÝÉÀ ¤ì(±ÐµÕÐáô±¥MÑÁáÕÑ½Èì(±ÐÉÁ½ÉÐôáÕÑ}Ý½É­±½Ü Ý°	QÉ5Àèé¹Ü ¤°9½¹°°µÕÐá¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡ÉÁ½ÉÐ¹ÍÑÑÕÍÌ¹±¸ ¤°È¤ì(ÍÍÉÑ}Ä¡ÌèéÉ}Ñ½}ÍÑÉ¥¹ ½ÕÑÁÕÐ¤¹Õ¹ÝÉÀ ¤°½°ÅqÑ½°Éq¸ÅqÐÈ¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±°¡¥È¤ì(ô((mÑÍÑt(¸±¥}Ñ¡}½¹ÙÉÑÍ}µÕ±Ñ¥Á±}¥±Í}¥¹Ñ½}½ÕÑ¥È ¤ì(±Ð¥Èô¹ØèéÑµÁ}¥È ¤¹©½¥¸¡½ÉµÐ ½µ¹¥½É´µ±¤µÑ µíô°ÍÑèéÁÉ½ÍÌèé¥ ¤¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±° ¥È¤ì(±Ð½ÕÑ¥Èô¥È¹©½¥¸ ½ÕÐ¤ì(ÌèéÉÑ}¥É}±° ¥È¤¹Õ¹ÝÉÀ ¤ì(±ÐÄô¥È¹©½¥¸ ¹ÍØ¤ì(±ÐÈô¥È¹©½¥¸ ¹ÍØ¤ì(ÌèéÝÉ¥Ñ Ä°¬±Ùq¸Ä°Éq¸¤¹Õ¹ÝÉÀ ¤ì(ÌèéÝÉ¥Ñ È°¬±Ùq¸Ì°Ñq¸¤¹Õ¹ÝÉÀ ¤ì((±ÐÉÌôáÕÑ}Ñ  mÄ°Ét°ÑÍØ°M½µ ½ÕÑ¥È¤°±Í¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡ÉÌ¹±¸ ¤°È¤ì(ÍÍÉÑ}Ä (ÌèéÉ}Ñ½}ÍÑÉ¥¹¡½ÕÑ¥È¹©½¥¸ ¹ÑÍØ¤¤¹Õ¹ÝÉÀ ¤°(­qÑÙq¸ÅqÐÈ(¤ì(ÍÍÉÑ}Ä (ÌèéÉ}Ñ½}ÍÑÉ¥¹¡½ÕÑ¥È¹©½¥¸ ¹ÑÍØ¤¤¹Õ¹ÝÉÀ ¤°(­qÑÙq¸ÍqÐÐ(¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±°¡¥È¤ì(ô((mÑÍÑt(¸±¥}½¹ÙÉÑ}áÕÑÍ}µÕ±Ñ¥}¡½Á}Á¥Á±¥¹Ì ¤ì(±Ð¥Èô¹ØèéÑµÁ}¥È ¤¹©½¥¸¡½ÉµÐ ½µ¹¥½É´µ±¤µ¡½Àµíô°ÍÑèéÁÉ½ÍÌèé¥ ¤¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±° ¥È¤ì(ÌèéÉÑ}¥É}±° ¥È¤¹Õ¹ÝÉÀ ¤ì((±ÐÑÍØô¥È¹©½¥¸ É½ÝÌ¹ÑÍØ¤ì(±Ð©Í½¹°ô¥È¹©½¥¸ É½ÝÌ¹©Í½¹°¤ì(ÌèéÝÉ¥Ñ ÑÍØ°¹µqÑÉ½±q¹qÑ¹¥¹Éq¸¤¹Õ¹ÝÉÀ ¤ì(±ÐÍÕµµÉäôáÕÑ}½¹ÙÉÐ ÑÍØ°©Í½¹°°±Í°±Í¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÐ¡ÍÕµµÉä¹½¹Ñ¥¹Ì Õ¥±Ñ¥¸µÑ´øÕ¥±Ñ¥¸µÑ¤¤ì(ÍÍÉÑ}Ä (ÌèéÉ}Ñ½}ÍÑÉ¥¹ ©Í½¹°¤¹Õ¹ÝÉÀ ¤°(íp¹µpépp±pÉ½±pép¹¥¹Épô(¤ì((±Ðµô¥È¹©½¥¸ ¹½Ñ¹µ¤ì(±ÐÑáÐô¥È¹©½¥¸ ¹½Ñ¹ÑáÐ¤ì(ÌèéÝÉ¥Ñ µ°!±±½q¹q¸´¥Ñµq¸¤¹Õ¹ÝÉÀ ¤ì(±Ðµ}ÍÕµµÉäôáÕÑ}½¹ÙÉÐ µ°ÑáÐ°±Í°±Í¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÐ¡µ}ÍÕµµÉä¹½¹Ñ¥¹Ì ±½ÍÍä¤¤ì(±ÐÁ±¥¸ôÌèéÉ}Ñ½}ÍÑÉ¥¹ ÑáÐ¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÐ¡Á±¥¸¹½¹Ñ¥¹Ì !±±¼¤¤ì(ÍÍÉÐ¡Á±¥¸¹½¹Ñ¥¹Ì ¥Ñ´¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±°¡¥È¤ì(ô((mÑÍÑt(¸±¥}±¥Ù}ÁÉ½Ù¥ÉÍ}áÕÑ}É±}½¹ÙÉÍ¥½¹Ì ¤ì(±Ð¥Èô¹ØèéÑµÁ}¥È ¤¹©½¥¸¡½ÉµÐ ½µ¹¥½É´µ±¥ÙµÀÀÈµíô°ÍÑèéÁÉ½ÍÌèé¥ ¤¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±° ¥È¤ì(ÌèéÉÑ}¥É}±° ¥È¤¹Õ¹ÝÉÀ ¤ì((±ÐÉÕ¹¹ÈôMåÍÑµ½µµ¹IÕ¹¹Èì(¥µÁ µÁ°ÉÕ¹¹È¤¹¥Í½ÙÈ ¤¹Ù¥±±ì(¼¼AÕÉµIÕÍÐÉàÈAA4´ø	5@´øA9¡µÕ±Ñ¤µ¡½À¤´ø]@)A(±ÐÁÁ´ô¥È¹©½¥¸ ÍµÁ±¹ÁÁ´¤ì(±ÐÁ¹ô¥È¹©½¥¸ ÍµÁ±¹Á¹¤ì(±ÐÝÀô¥È¹©½¥¸ ÍµÁ±¹ÝÀ¤ì(±Ð©Áô¥È¹©½¥¸ ÍµÁ±¹©Á¤ì(ÌèéÝÉ¥Ñ (ÁÁ´°(@Ùq¸ÈÉq¸ÈÔÕq¹qáqàÀÁqàÀÁqàÀÁqáqàÀÁqàÀÁqàÀÁqáqáqáqá°(¤(¹Õ¹ÝÉÀ ¤ì(áÕÑ}½¹ÙÉÐ ÁÁ´°Á¹°±Í°±Í¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± Á¹¤¹Õ¹ÝÉÀ ¤¹µ¥µ°¥µ½Á¹¤ì((áÕÑ}½¹ÙÉÐ Á¹°ÝÀ°±Í°±Í¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± ÝÀ¤¹Õ¹ÝÉÀ ¤¹µ¥µ°¥µ½ÝÀ¤ì((áÕÑ}½¹ÙÉÐ Á¹°©Á°±Í°±Í¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± ©Á¤¹Õ¹ÝÉÀ ¤¹µ¥µ°¥µ½©Á¤ì((¥á¥Ñ½½° á¥Ñ½½°°ÉÕ¹¹È¤¹¥Í½ÙÈ ¤¹Ù¥±±ì(±ÐÍÑÉ¥ÁÁô¥È¹©½¥¸ ÍÑÉ¥ÁÁ¹Á¹¤ì(±Ð¥¹Øôá¥Ñ½½±}ÍÑÉ¥Á}µÑÑ Á¹°ÍÑÉ¥ÁÁ¤¹Õ¹ÝÉÀ ¤ì(á¥Ñ½½° á¥Ñ½½°°ÉÕ¹¹È¤¹áÕÑ ¥¹Ø¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± ÍÑÉ¥ÁÁ¤¹Õ¹ÝÉÀ ¤¹µ¥µ°¥µ½Á¹¤ì(ô(ô((¥Á¹½ Á¹½°ÉÕ¹¹È¤¹¥Í½ÙÈ ¤¹Ù¥±±ì(±Ðµô¥È¹©½¥¸ ½¹µ¤ì(±Ð½àô¥È¹©½¥¸ ½¹½à¤ì(ÌèéÝÉ¥Ñ µ°=59%=I5q¹q¹1¥ÙA¹½ÑÍÐ¹q¸¤¹Õ¹ÝÉÀ ¤ì(áÕÑ}½¹ÙÉÐ µ°½à°±Í°±Í¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÐ¡ÌèéµÑÑ ½à¤¹Õ¹ÝÉÀ ¤¹±¸ ¤øÄÀÀ¤ì(ô((±Ð|ôÌèéÉµ½Ù}¥É}±°¡¥È¤ì(ô((mÑÍÑt(¸±¥}ÝÑ¡}½¹}½¹ÙÉÑÍ}¹}Í­¥ÁÍ}á¥ÍÑ¥¹ ¤ì(±Ð¥Èô¹ØèéÑµÁ}¥È ¤¹©½¥¸¡½ÉµÐ ½µ¹¥½É´µÝÑ µíô°ÍÑèéÁÉ½ÍÌèé¥ ¤¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±° ¥È¤ì(±Ð½ÕÑ¥Èô¥È¹©½¥¸ ½ÕÐ¤ì(ÌèéÉÑ}¥É}±° ¥È¤¹Õ¹ÝÉÀ ¤ì(ÌèéÝÉ¥Ñ¡¥È¹©½¥¸ ½¹¹ÍØ¤°±q¸Ä°Éq¸¤¹Õ¹ÝÉÀ ¤ì((±Ð¥ÉÍÐôÝÑ¡}½¹ ¥È°ÑÍØ°½ÕÑ¥È¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥ÉÍÐ¹±¸ ¤°Ä¤ì(ÍÍÉÑ}Ä (ÌèéÉ}Ñ½}ÍÑÉ¥¹¡½ÕÑ¥È¹©½¥¸ ½¹¹ÑÍØ¤¤¹Õ¹ÝÉÀ ¤°(qÑq¸ÅqÐÈ(¤ì((±ÐÍ½¹ôÝÑ¡}½¹ ¥È°ÑÍØ°½ÕÑ¥È¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÐ¡Í½¹¹¥Í}µÁÑä ¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±°¡¥È¤ì(ô((mÑÍÑt(¸±¥}±¥Ù}¥µµ¥­}¥Ñ}Ý½É­Ì ¤ì(±Ð¥´ôÉÍ½±Ù}¥µµ¥¬ ¤ì(¥¥´¹¥Í½ÙÈ ¤¹Ù¥±±ì(ÉÑÕÉ¸ì(ô(±Ð¥Èô¹ØèéÑµÁ}¥È ¤¹©½¥¸¡½ÉµÐ ½µ¹¥½É´µ¥´µ¥Ðµíô°ÍÑèéÁÉ½ÍÌèé¥ ¤¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±° ¥È¤ì(ÌèéÉÑ}¥É}±° ¥È¤¹Õ¹ÝÉÀ ¤ì(±ÐÁÁ´ô¥È¹©½¥¸ ¥¸¹ÁÁ´¤ì(±ÐÉÍ¥éô¥È¹©½¥¸ ½ÕÐ¹Á¹¤ì(ÌèéÝÉ¥Ñ (ÁÁ´°(@Ùq¸ÐÑq¸ÈÔÕq¹p(qáqàÀÁqàÀÁqáqàÀÁqàÀÁqáqàÀÁqàÀÁqáqàÀÁqàÀÁp(qàÀÁqáqàÀÁqàÀÁqáqàÀÁqàÀÁqáqàÀÁqàÀÁqáqàÀÁp(qàÀÁqàÀÁqáqàÀÁqàÀÁqáqàÀÁqàÀÁqáqàÀÁqàÀÁqáp(qáqáqáqáqáqáqáqáqáqáqáqá°(¤(¹Õ¹ÝÉÀ ¤ì(ÌèéÝÉ¥Ñ¡¥È¹©½¥¸ ÉÕ¸¹ÝÍ´¤°¹½ÐµµÉ°µµ½Õ±¤¹Õ¹ÝÉÀ ¤ì((±Ð¥¹Øô¥µµ¥­}ÉÍ¥é ÁÁ´°ÉÍ¥é°áàà¤¹Õ¹ÝÉÀ ¤ì(¥´¹áÕÑ ¥¹Ø¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± ÉÍ¥é¤¹Õ¹ÝÉÀ ¤¹µ¥µ°¥µ½Á¹¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±°¡¥È¤ì(ô((mÑÍÑt(¸±¥}±¥Ù}Õ¥½}¹}Á}¹¥¹Í}Ý½É¬ ¤ì(±Ð¥Èô¹ØèéÑµÁ}¥È ¤¹©½¥¸¡½ÉµÐ ½µ¹¥½É´µ±¥ÙµÀµíô°ÍÑèéÁÉ½ÍÌèé¥ ¤¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±° ¥È¤ì(ÌèéÉÑ}¥É}±° ¥È¤¹Õ¹ÝÉÀ ¤ì(±ÐÉÕ¹¹ÈôMåÍÑµ½µµ¹IÕ¹¹Èì((¥µÁ µÁ°ÉÕ¹¹È¤¹¥Í½ÙÈ ¤¹Ù¥±±ì(¼¼5¥¹¥µ°Ù±¥ÐÐµåÑ¡È¬àÀÀÀA4µ½¹¼á­!èÄØµ¥ÐÍµÁ±Ì À¸ÕÌÍ¥±¹¤(±ÐÝØô¥È¹©½¥¸ Ñ½¹¹ÝØ¤ì(±ÐÑ}±¸ôàÀÀÁÔÌÈì(±ÐµÕÐÕôYèéÝ¥Ñ¡}Á¥Ñä ÐÐ¬Ñ}±¸ÌÕÍ¥é¤ì(Õ¹áÑ¹}É½µ}Í±¥¡I%¤ì(Õ¹áÑ¹}É½µ}Í±¥  ÌØ¬Ñ}±¸¤¹Ñ½}±}åÑÌ ¤¤ì(Õ¹áÑ¹}É½µ}Í±¥¡]YµÐ¤ì(Õ¹áÑ¹}É½µ}Í±¥ ÄÙÔÌÈ¹Ñ½}±}åÑÌ ¤¤ì(Õ¹áÑ¹}É½µ}Í±¥ ÅÔÄØ¹Ñ½}±}åÑÌ ¤¤ì(Õ¹áÑ¹}É½µ}Í±¥ ÅÔÄØ¹Ñ½}±}åÑÌ ¤¤ì(Õ¹áÑ¹}É½µ}Í±¥ àÀÀÁÔÌÈ¹Ñ½}±}åÑÌ ¤¤ì(Õ¹áÑ¹}É½µ}Í±¥ ÄØÀÀÁÔÌÈ¹Ñ½}±}åÑÌ ¤¤ì(Õ¹áÑ¹}É½µ}Í±¥ ÉÔÄØ¹Ñ½}±}åÑÌ ¤¤ì(Õ¹áÑ¹}É½µ}Í±¥ ÄÙÔÄØ¹Ñ½}±}åÑÌ ¤¤ì(Õ¹áÑ¹}É½µ}Í±¥¡Ñ¤ì(Õ¹áÑ¹}É½µ}Í±¥ Ñ}±¸¹Ñ½}±}åÑÌ ¤¤ì(Õ¹ÉÍ¥é ÐÐ¬Ñ}±¸ÌÕÍ¥é°À¤ì(ÌèéÝÉ¥Ñ ÝØ°Õ¤¹Õ¹ÝÉÀ ¤ì((±Ð±ô¥È¹©½¥¸ Ñ½¹¹±¤ì(áÕÑ}½¹ÙÉÐ ÝØ°±°±Í°±Í¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± ±¤¹Õ¹ÝÉÀ ¤¹µ¥µ°Õ¥¼½±¤ì((±ÐµÀÌô¥È¹©½¥¸ Ñ½¹¹µÀÌ¤ì(áÕÑ}½¹ÙÉÐ ÝØ°µÀÌ°±Í°±Í¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÐ¡ÌèéµÑÑ µÀÌ¤¹Õ¹ÝÉÀ ¤¹±¸ ¤øÄÀÀ¤ì(ô((¥ÅÁ ÅÁ°ÉÕ¹¹È¤¹¥Í½ÙÈ ¤¹Ù¥±±ì(¼¼	Õ¥±Ù±¥ÄµÁAÄ¸ÐÝ¥Ñ áÐáÉ½ÍÑÌ(±ÐÁÄô¥È¹©½¥¸ ÀÄ¹Á¤ì(±ÐµÕÐÁ}åÑÌôA´Ä¸Ñq¸¹Ñ½}Ù ¤ì(±Ð¼ÄôÁ}åÑÌ¹±¸ ¤ì(Á}åÑÌ¹áÑ¹}É½µ}Í±¥¡ÄÀ½©q¸ðð½QåÁ½Ñ±½½AÌÈÀHøùq¹¹½©q¸¤ì(±Ð¼ÈôÁ}åÑÌ¹±¸ ¤ì(Á}åÑÌ(¹áÑ¹}É½µ}Í±¥¡ÈÀ½©q¸ðð½QåÁ½AÌ½-¥ÌlÌÀIt½½Õ¹ÐÄøùq¹¹½©q¸¤ì(±Ð¼ÌôÁ}åÑÌ¹±¸ ¤ì(Á}åÑÌ¹áÑ¹}É½µ}Í±¥ (ÌÀ½©q¸ðð½QåÁ½A½AÉ¹ÐÈÀH½5¥	½àlÀÀØÄÈÜäÉt½IÍ½ÕÉÌððøøøùq¹¹½©q¸°(¤ì(±ÐáÉôÁ}åÑÌ¹±¸ ¤ì(Á}åÑÌ¹áÑ¹}É½µ}Í±¥ (½ÉµÐ (áÉq¸ÀÑq¸ÀÀÀÀÀÀÀÀÀÀØÔÔÌÔq¹í¼ÄèÀÄÁôÀÀÀÀÀ¸q¹í¼ÈèÀÄÁôÀÀÀÀÀ¸q¹í¼ÌèÀÄÁôÀÀÀÀÀ¸q¹ÑÉ¥±Éq¸ðð½M¥éÐ½I½½ÐÄÀHøùq¹ÍÑÉÑáÉq¹íáÉõq¸=q¸(¤(¹Í}åÑÌ ¤°(¤ì(ÌèéÝÉ¥Ñ ÁÄ°Á}åÑÌ¤¹Õ¹ÝÉÀ ¤ì((±Ð½¹ÙÉÑô¥È¹©½¥¸ ½¹ÙÉÑ¹Á¤ì(áÕÑ}½¹ÙÉÐ ÁÄ°½¹ÙÉÑ°±Í°±Í¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± ½¹ÙÉÑ¤¹Õ¹ÝÉÀ ¤¹µ¥µ°ÁÁ±¥Ñ¥½¸½Á¤ì((±ÐÅÀôÅÁ ÅÁ°ÉÕ¹¹È¤ì(ÅÀ¹áÕÑ ÅÁ}¡¬ ÁÄ¤¹Õ¹ÝÉÀ ¤¤¹Õ¹ÝÉÀ ¤ì((±ÐµÉô¥È¹©½¥¸ µÉ¹Á¤ì(ÅÀ¹áÕÑ ÅÁ}µÉ lÁÄ°ÁÅt°µÉ¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± µÉ¤¹Õ¹ÝÉÀ ¤¹µ¥µ°ÁÁ±¥Ñ¥½¸½Á¤ì((±ÐÉ½ÑÑô¥È¹©½¥¸ É½ÑÑ¹Á¤ì(ÅÀ¹áÕÑ ÅÁ}É½ÑÑ µÉ°É½ÑÑ°¬äÀ°Äµè¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± É½ÑÑ¤¹Õ¹ÝÉÀ ¤¹µ¥µ°ÁÁ±¥Ñ¥½¸½Á¤ì((±ÐÁÄô¥È¹©½¥¸ ÁÄ¹Á¤ì(ÅÀ¹áÕÑ ÅÁ}áÑÉÑ}ÁÌ µÉ°ÁÄ°Ä¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± ÁÄ¤¹Õ¹ÝÉÀ ¤¹µ¥µ°ÁÁ±¥Ñ¥½¸½Á¤ì((±Ð½µÁÉÍÍô¥È¹©½¥¸ ½µÁÉÍÍ¹Á¤ì(ÅÀ¹áÕÑ ÅÁ}½µÁÉÍÌ µÉ°½µÁÉÍÍ¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± ½µÁÉÍÍ¤¹Õ¹ÝÉÀ ¤¹µ¥µ°ÁÁ±¥Ñ¥½¸½Á¤ì((±Ð¹ÉåÁÑô¥È¹©½¥¸ ¹ÉåÁÑ¹Á¤ì(ÅÀ¹áÕÑ ÅÁ}¹ÉåÁÐ ÁÄ°¹ÉåÁÑ°ÕÍÉÁÜ°½Ý¹ÉÁÜ¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± ¹ÉåÁÑ¤¹Õ¹ÝÉÀ ¤¹µ¥µ°ÁÁ±¥Ñ¥½¸½Á¤ì((±ÐÉåÁÑô¥È¹©½¥¸ ÉåÁÑ¹Á¤ì(ÅÀ¹áÕÑ ÅÁ}ÉåÁÐ ¹ÉåÁÑ°ÉåÁÑ°ÕÍÉÁÜ¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± ÉåÁÑ¤¹Õ¹ÝÉÀ ¤¹µ¥µ°ÁÁ±¥Ñ¥½¸½Á¤ì((±ÐÉ½ÉÉô¥È¹©½¥¸ É½ÉÉ¹Á¤ì(ÅÀ¹áÕÑ ÅÁ}É½ÉÈ µÉ°É½ÉÉ°È°Ä¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± É½ÉÉ¤¹Õ¹ÝÉÀ ¤¹µ¥µ°ÁÁ±¥Ñ¥½¸½Á¤ì((±ÐÍÁ±¥Ñ}ÁÑÑÉ¸ô¥È¹©½¥¸ ÍÁ±¥Ð´¹Á¤ì(ÅÀ¹áÕÑ ÅÁ}ÍÁ±¥Ð µÉ°ÍÁ±¥Ñ}ÁÑÑÉ¸¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä (¥¹ÍÁÑ}¥±¡¥È¹©½¥¸ ÍÁ±¥Ð´Ä¹Á¤¤¹Õ¹ÝÉÀ ¤¹µ¥µ°(ÁÁ±¥Ñ¥½¸½Á(¤ì(ÍÍÉÑ}Ä (¥¹ÍÁÑ}¥±¡¥È¹©½¥¸ ÍÁ±¥Ð´È¹Á¤¤¹Õ¹ÝÉÀ ¤¹µ¥µ°(ÁÁ±¥Ñ¥½¸½Á(¤ì(ô((±Ð¥´ôÉÍ½±Ù}¥µµ¥¬ ¤ì(¥¥´¹¥Í½ÙÈ ¤¹Ù¥±±ì(±ÐÁÁ´ô¥È¹©½¥¸ µ¥¹¤¹ÁÁ´¤ì(±Ð±¥ÁÁô¥È¹©½¥¸ ±¥ÁÁ¹Á¹¤ì(±ÐÝÑÉµÉ­ô¥È¹©½¥¸ ÝÑÉµÉ­¹Á¹¤ì(±ÐÍÑÉ¥ÁÁô¥È¹©½¥¸ ÍÑÉ¥ÁÁ¹Á¹¤ì(±Ð¥ô¥È¹©½¥¸ µ¥¹¤¹¥¤ì(±ÐÑ¥ô¥È¹©½¥¸ µ¥¹¤¹Ñ¥¤ì(ÌèéÝÉ¥Ñ (ÁÁ´°(@Ùq¸ÐÑq¸ÈÔÕq¹p(qáqàÀÁqàÀÁqáqàÀÁqàÀÁqáqàÀÁqàÀÁqáqàÀÁqàÀÁp(qàÀÁqáqàÀÁqàÀÁqáqàÀÁqàÀÁqáqàÀÁqàÀÁqáqàÀÁp(qàÀÁqàÀÁqáqàÀÁqàÀÁqáqàÀÁqàÀÁqáqàÀÁqàÀÁqáp(qáqáqáqáqáqáqáqáqáqáqáqá°(¤(¹Õ¹ÝÉÀ ¤ì(¥´¹áÕÑ ¥µµ¥­}±¥À ÁÁ´°±¥ÁÁ°ÑÉÕ¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± ±¥ÁÁ¤¹Õ¹ÝÉÀ ¤¹µ¥µ°¥µ½Á¹¤ì(¥´¹áÕÑ ¥µµ¥­}ÝÑÉµÉ¬ ±¥ÁÁ°ÝÑÉµÉ­°=59%=I4¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± ÝÑÉµÉ­¤¹Õ¹ÝÉÀ ¤¹µ¥µ°¥µ½Á¹¤ì(¥´¹áÕÑ ¥µµ¥­}ÍÑÉ¥Á}ÁÉ½¥± ÝÑÉµÉ­°ÍÑÉ¥ÁÁ¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± ÍÑÉ¥ÁÁ¤¹Õ¹ÝÉÀ ¤¹µ¥µ°¥µ½Á¹¤ì(¥´¹áÕÑ ¥µµ¥­}½¹ÙÉÐ ÍÑÉ¥ÁÁ°¥¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± ¥¤¹Õ¹ÝÉÀ ¤¹µ¥µ°¥µ½¥¤ì(¥´¹áÕÑ ¥µµ¥­}½¹ÙÉÐ ÍÑÉ¥ÁÁ°Ñ¥¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± Ñ¥¤¹Õ¹ÝÉÀ ¤¹µ¥µ°¥µ½Ñ¥¤ì(ô((±Ð©½}¥Èô¥È¹©½¥¸ ©½Ì¤ì(±ÐÍÑ½Éô)½MÑ½Éèé¹Ü ©½}¥È¤¹Õ¹ÝÉÀ ¤ì(±ÐµÕÐ©½ô)½èé¹Ü (½¹ÙÉÐ°(Ùm¥È¹©½¥¸ ¥¸¹ÑáÐ¥t°(M½µ¡¥È¹©½¥¸ ½ÕÐ¹ÑáÐ¤¤°(¤ì(©½¹ÍÑÉÐ ¤ì(ÍÑ½É¹ÍÙ ©½¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡ÍÑ½É¹É½ÙÉ}¥¹ÑÉÉÕÁÑ ¤¹Õ¹ÝÉÀ ¤°Ä¤ì(ÍÍÉÑ}Ä (±¥ÍÑ}©½Ì¡Ùl(ÉÑÉä¹¥¹Ñ¼ ¤°(©½¹¥¹±½¹ ¤°(´µ¥È¹¥¹Ñ¼ ¤°(©½}¥È¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤(t¤°(á¥Ñ½èéMUML(¤ì(±ÐÉ±½ôÍÑ½É¹±½}±° ¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡É±½lÁt¹ÍÑÑ°½µ¹¥½Éµ}½Éèé)½MÑÑèéEÕÕ¤ì((±Ð|ôÌèéÉµ½Ù}¥É}±°¡¥È¤ì(ô((mÑÍÑt(¸ÍÑÕÁ}¡­Í}µ¥ÍÍ¥¹}Á¹¹¥Í}¹}Õ¥±Í}Á­}µ¹É}½µµ¹Ì ¤ì(ÍÍÉÑ}Ä (A­5¹ÈèéÁÑÐ¹Á­}½È á¥Ñ½½°¤°(M½µ ±¥¥µµá¥Ñ½½°µÁÉ°¤(¤ì(ÍÍÉÑ}Ä (A­5¹Èèé	ÉÜ¹Á­}½È á¥Ñ½½°¤°(M½µ á¥Ñ½½°¤(¤ì(ÍÍÉÑ}Ä (A­5¹Èèé]¥¹Ð¹Á­}½È µÁ¤°(M½µ å¸¹µÁ¤(¤ì(±ÐÁÑ}µÌôA­5¹ÈèéÁÑÐ¹Õ¥±}¥¹ÍÑ±±}½µµ¹Ì lµÁ°ÅÁt¤ì(ÍÍÉÑ}Ä (ÁÑ}µÌ°(ÙmÙlÍÕ¼°ÁÐµÐ°¥¹ÍÑ±°°µä°µÁ°ÅÁut(¤ì(±ÐÝ¥¹Ñ}µÌô(A­5¹Èèé]¥¹Ð¹Õ¥±}¥¹ÍÑ±±}½µµ¹Ì lå¸¹µÁ°EA¹EAt¤ì(ÍÍÉÑ}Ä¡Ý¥¹Ñ}µÌ¹±¸ ¤°È¤ì(ÍÍÉÑ}Ä¡ÍÑÕÁ}µ¡Ùl´µÉäµÉÕ¸¹¥¹Ñ¼ ¥t¤°á¥Ñ½èéMUML¤ì(ÍÍÉÑ}Ä (½Ñ½É}µ¡Ùl´µ¥à¹¥¹Ñ¼ ¤°´µ¡¬¹¥¹Ñ¼ ¥t¤°(á¥Ñ½èéMUML(¤ì(ô((mÑÍÑt(¸½µÁÉÍÍ}É¡¥ÙÍ}¹}ÑÉ}ÉÝÉ¥Ñ¥¹}Ý½É¬ ¤ì(±Ð¥Èô¹ØèéÑµÁ}¥È ¤¹©½¥¸¡½ÉµÐ ½µ¹¥½É´µÉµáÐµíô°ÍÑèéÁÉ½ÍÌèé¥ ¤¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±° ¥È¤ì(ÌèéÉÑ}¥É}±° ¥È¤¹Õ¹ÝÉÀ ¤ì(±Ðô¥È¹©½¥¸ ¹ÑáÐ¤ì(±Ðô¥È¹©½¥¸ ¹ÑáÐ¤ì(ÌèéÝÉ¥Ñ °±Á¡¤¹Õ¹ÝÉÀ ¤ì(ÌèéÝÉ¥Ñ °Ñ¤¹Õ¹ÝÉÀ ¤ì((±ÐÑÉ}ÁÑ ô¥È¹©½¥¸ Õ¹±¹ÑÈ¤ì(ÍÍÉÑ}Ä (É¡¥Ù}µ¡Ùl(ÉÑ¹¥¹Ñ¼ ¤°(ÑÉ}ÁÑ ¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤°(¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤(t¤°(á¥Ñ½èéMUML(¤ì(ÍÍÉÑ}Ä (É¡¥Ù}µ¡Ùl(¹¥¹Ñ¼ ¤°(ÑÉ}ÁÑ ¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤°(¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤(t¤°(á¥Ñ½èéMUML(¤ì(ÍÍÉÑ}Ä¡±¥ÍÑ}ÑÈ ÑÉ}ÁÑ ¤¹Õ¹ÝÉÀ ¤¹±¸ ¤°È¤ì(ÍÍÉÑ}Ä (É¡¥Ù}µ¡Ùl(Éµ½Ù¹¥¹Ñ¼ ¤°(ÑÉ}ÁÑ ¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤°(¹ÑáÐ¹¥¹Ñ¼ ¤(t¤°(á¥Ñ½èéMUML(¤ì(±ÐÉµ¥¹¥¹ô±¥ÍÑ}ÑÈ ÑÉ}ÁÑ ¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡Éµ¥¹¥¹¹±¸ ¤°Ä¤ì(ÍÍÉÑ}Ä¡Éµ¥¹¥¹lÁt¹¹µ°¹ÑáÐ¤ì((¥ÍÑèéÁÉ½ÍÌèé½µµ¹èé¹Ü é¥À¤(¹É ´µÙÉÍ¥½¸¤(¹½ÕÑÁÕÐ ¤(¹¥Í}½¬ ¤(ì(±ÐÑèô¥È¹©½¥¸ Õ¹±¹ÑÈ¹è¤ì(±Ð½ÕÑ}¥Èô¥È¹©½¥¸ ½ÕÑ}Ñè¤ì(ÍÍÉÑ}Ä (É¡¥Ù}µ¡Ùl(ÉÑ¹¥¹Ñ¼ ¤°(Ñè¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤°(¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤(t¤°(á¥Ñ½èéMUML(¤ì(ÍÍÉÑ}Ä (É¡¥Ù}µ¡Ùl±¥ÍÐ¹¥¹Ñ¼ ¤°Ñè¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¥t¤°(á¥Ñ½èéMUML(¤ì(ÍÍÉÑ}Ä (É¡¥Ù}µ¡Ùl(áÑÉÐ¹¥¹Ñ¼ ¤°(Ñè¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤°(½ÕÑ}¥È¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤(t¤°(á¥Ñ½èéMUML(¤ì(ÍÍÉÑ}Ä¡ÌèéÉ¡½ÕÑ}¥È¹©½¥¸ ¹ÑáÐ¤¤¹Õ¹ÝÉÀ ¤°±Á¡¤ì(ô((±Ð|ôÌèéÉµ½Ù}¥É}±°¡¥È¤ì(ô((mÑÍÑt(¸Á±Õ¥¹}¥¹ÍÑ±±}±¥ÍÑ}¹}Éµ½Ù}±¥å± ¤ì(±Ð¥Èô¹ØèéÑµÁ}¥È ¤¹©½¥¸¡½ÉµÐ ½µ¹¥½É´µÁ±ÕµÑÍÐµíô°ÍÑèéÁÉ½ÍÌèé¥ ¤¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±° ¥È¤ì(ÌèéÉÑ}¥É}±° ¥È¤¹Õ¹ÝÉÀ ¤ì(±Ðµ¹¥ÍÑ}ÁÑ ô¥È¹©½¥¸ Á±Õ¥¸¹©Í½¸¤ì(±ÐÁ±Õ¥¹Í}¥Èô¥È¹©½¥¸ ¥¹ÍÑ±±¤ì(ÌèéÝÉ¥Ñ (µ¹¥ÍÑ}ÁÑ °(Èì¥èµ¼¹Á±Õ¥¸°¹µèµ¼°ÙÉÍ¥½¸èÄ¸À¸À°Á¥}ÙÉÍ¥½¸èÄ°¹ÑÉåÁ½¥¹ÐèÉÕ¸¹ÝÍ´°ÁÉµ¥ÍÍ¥½¹ÌélÉ}¥±Ìuô°(¤(¹Õ¹ÝÉÀ ¤ì(ÌèéÝÉ¥Ñ¡¥È¹©½¥¸ ÉÕ¸¹ÝÍ´¤°¹½ÐáÕÑ¥¸±¥å±ÑÍÐ¤¹Õ¹ÝÉÀ ¤ì((ÍÍÉÑ}Ä (Á±Õ¥¹}µ¡Ùl(¥¹ÍÑ±°¹¥¹Ñ¼ ¤°(µ¹¥ÍÑ}ÁÑ ¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤°(´µ¥È¹¥¹Ñ¼ ¤°(Á±Õ¥¹Í}¥È¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤°(´µÁÁÉ½Ù¹¥¹Ñ¼ ¤°(É}¥±Ì¹¥¹Ñ¼ ¤°(t¤°(á¥Ñ½èéMUML(¤ì(ÍÍÉÐ¡Á±Õ¥¹Í}¥È(¹©½¥¸ µ¼¹Á±Õ¥¸¤(¹©½¥¸ µ¹¥ÍÐ¹©Í½¸¤(¹¥Í}¥± ¤¤ì(ÍÍÉÑ}Ä (Á±Õ¥¹}µ¡Ùl(±¥ÍÐ¹¥¹Ñ¼ ¤°(´µ¥È¹¥¹Ñ¼ ¤°(Á±Õ¥¹Í}¥È¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤(t¤°(á¥Ñ½èéMUML(¤ì(ÍÍÉÑ}Ä (Á±Õ¥¹}µ¡Ùl(Éµ½Ù¹¥¹Ñ¼ ¤°(µ¼¹Á±Õ¥¸¹¥¹Ñ¼ ¤°(´µ¥È¹¥¹Ñ¼ ¤°(Á±Õ¥¹Í}¥È¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤°(t¤°(á¥Ñ½èéMUML(¤ì(ÍÍÉÐ Á±Õ¥¹Í}¥È¹©½¥¸ µ¼¹Á±Õ¥¸¤¹á¥ÍÑÌ ¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±°¡¥È¤ì(ô((m¡Õ¹¥à¥t(mÑÍÑt(¸¥¹ÑÉÉÕÁÑ}ÍÕÁÉ½ÍÍ}©½}É½ÙÉÍ}¹}ÉÑÉ¥Ì ¤ì(±Ð¥Èô¹ØèéÑµÁ}¥È ¤¹©½¥¸¡½ÉµÐ ½µ¹¥½É´µÉÍ µÉµíô°ÍÑèéÁÉ½ÍÌèé¥ ¤¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±° ¥È¤ì(±ÐÍÑ½Éô)½MÑ½Éèé¹Ü ¥È¤¹Õ¹ÝÉÀ ¤ì(±ÐµÕÐ©½ô)½èé¹Ü ½¹ÙÉÐ°Ùm¥È¹©½¥¸ ¹Á¹¥t°M½µ¡¥È¹©½¥¸ ¹ÝÀ¤¤¤ì(©½¹ÍÑÉÐ ¤ì(ÍÑ½É¹ÍÙ ©½¤¹Õ¹ÝÉÀ ¤ì((±ÐµÕÐ¡¥±ôÍÑèéÁÉ½ÍÌèé½µµ¹èé¹Ü Í±À¤(¹É ÄÀ¤(¹ÍÁÝ¸ ¤(¹Õ¹ÝÉÀ ¤ì(±Ð|ô¡¥±¹­¥±° ¤ì(±Ð|ô¡¥±¹Ý¥Ð ¤ì((ÍÍÉÑ}Ä¡ÍÑ½É¹É½ÙÉ}¥¹ÑÉÉÕÁÑ ¤¹Õ¹ÝÉÀ ¤°Ä¤ì(ÍÍÉÑ}Ä (±¥ÍÑ}©½Ì¡Ùl(ÉÑÉä¹¥¹Ñ¼ ¤°(©½¹¥¹±½¹ ¤°(´µ¥È¹¥¹Ñ¼ ¤°(¥È¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤°(t¤°(á¥Ñ½èéMUML(¤ì(±Ð©½ÌôÍÑ½É¹±½}±° ¤¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡©½ÍlÁt¹ÍÑÑ°½µ¹¥½Éµ}½Éèé)½MÑÑèéEÕÕ¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±°¡¥È¤ì(ô((mÑÍÑt(¸±¥Ù}µ¥}¥Ñ}¥µ}½ÉµÑÍ}ÅÁ}©Í½¹}±¥É½¥}Í¡Õ±}¹}¹  ¤ì(±Ð¥Èô¹ØèéÑµÁ}¥È ¤¹©½¥¸¡½ÉµÐ ½µ¹¥½É´µ±¥ÙµÕ±°µíô°ÍÑèéÁÉ½ÍÌèé¥ ¤¤¤ì(±Ð|ôÌèéÉµ½Ù}¥É}±° ¥È¤ì(ÌèéÉÑ}¥É}±° ¥È¤¹Õ¹ÝÉÀ ¤ì(±ÐÉÕ¹¹ÈôMåÍÑµ½µµ¹IÕ¹¹Èì((¼¼Ä¸µÁ±¥ÙÙ¥¼¹ÉÑ¥½¸¬É½À¬É½ÑÑ¬áÑÉÐµÉµ¬Õ¥¼¹½Éµ±¥é(¥µÁ µÁ°ÉÕ¹¹È¤¹¥Í½ÙÈ ¤¹Ù¥±±ì(±ÐµÀÐô¥È¹©½¥¸ ±¥À¹µÀÐ¤ì(±Ð¸ôÍÑèéÁÉ½ÍÌèé½µµ¹èé¹Ü µÁ¤(¹ÉÌ¡l(µ¹½ÍÑ¥¸°(µä°(µ°(±Ù¤°(µ¤°(ÑÍÑÍÉõÕÉÑ¥½¸ôÄéÍ¥éôØÑàØÐéÉÑôÄÀ°(µÀÐ¹Ñ½}ÍÑÉ¥¹}±½ÍÍä ¤°(t¤(¹½ÕÑÁÕÐ ¤ì(¥±Ð=¬¡½ÕÐ¤ô¸ì(¥½ÕÐ¹ÍÑÑÕÌ¹ÍÕÍÌ ¤ì(±ÐôµÁ µÁ°ÉÕ¹¹È¤ì(±ÐÉ½ÁÁô¥È¹©½¥¸ É½ÁÁ¹µÀÐ¤ì(¹áÕÑ µÁ}É½À µÀÐ°É½ÁÁ°ÌÈèÌÈèÀèÀ¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÐ¡ÌèéµÑÑ É½ÁÁ¤¹Õ¹ÝÉÀ ¤¹±¸ ¤øÄÀÀ¤ì((±ÐÉ½ÑÑô¥È¹©½¥¸ É½ÑÑ¹µÀÐ¤ì(¹áÕÑ µÁ}É½ÑÑ µÀÐ°É½ÑÑ°äÀ¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÐ¡ÌèéµÑÑ É½ÑÑ¤¹Õ¹ÝÉÀ ¤¹±¸ ¤øÄÀÀ¤ì((±ÐÉµô¥È¹©½¥¸ Éµ¹Á¹¤ì(¹áÕÑ µÁ}áÑÉÑ}Éµ µÀÐ°Éµ°ÀÀèÀÀèÀÀ¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± Éµ¤¹Õ¹ÝÉÀ ¤¹µ¥µ°¥µ½Á¹¤ì(ô(ô(ô((¼¼È¸%µ5¥¬±¥Ù]@%<½¹ÙÉÍ¥½¹Ì(±Ð¥´ôÉÍ½±Ù}¥µµ¥¬ ¤ì(¥¥´¹¥Í½ÙÈ ¤¹Ù¥±±ì(±ÐÁÁ´ô¥È¹©½¥¸ ÍÉ¹ÁÁ´¤ì(±ÐÝÀô¥È¹©½¥¸ ½ÕÐ¹ÝÀ¤ì(±Ð¥¼ô¥È¹©½¥¸ ½ÕÐ¹¥¼¤ì(ÌèéÝÉ¥Ñ (ÁÁ´°(@Ùq¸ÐÑq¸ÈÔÕq¹p(qáqàÀÁqàÀÁqáqàÀÁqàÀÁqáqàÀÁqàÀÁqáqàÀÁqàÀÁp(qàÀÁqáqàÀÁqàÀÁqáqàÀÁqàÀÁqáqàÀÁqàÀÁqáqàÀÁp(qàÀÁqàÀÁqáqàÀÁqàÀÁqáqàÀÁqàÀÁqáqàÀÁqàÀÁqáp(qáqáqáqáqáqáqáqáqáqáqáqá°(¤(¹Õ¹ÝÉÀ ¤ì(¥¥´(¹áÕÑ ¥µµ¥­}½¹ÙÉÐ ÁÁ´°ÝÀ¤¹Õ¹ÝÉÀ ¤¤(¹¥Í}½¬ ¤(ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± ÝÀ¤¹Õ¹ÝÉÀ ¤¹µ¥µ°¥µ½ÝÀ¤ì(ô(¥´¹áÕÑ ¥µµ¥­}½¹ÙÉÐ ÁÁ´°¥¼¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÐ¡ÌèéµÑÑ ¥¼¤¹Õ¹ÝÉÀ ¤¹±¸ ¤øÄÀ¤ì(ô((¼¼Ì¸EA´µ©Í½¸¥¹ÍÁÑ¥½¸(¥ÅÁ ÅÁ°ÉÕ¹¹È¤¹¥Í½ÙÈ ¤¹Ù¥±±ì(±ÐÁÄô¥È¹©½¥¸ ¨¹Á¤ì(±ÐµÕÐÁ}åÑÌôA´Ä¸Ñq¸¹Ñ½}Ù ¤ì(±Ð¼ÄôÁ}åÑÌ¹±¸ ¤ì(Á}åÑÌ¹áÑ¹}É½µ}Í±¥¡ÄÀ½©q¸ðð½QåÁ½Ñ±½½AÌÈÀHøùq¹¹½©q¸¤ì(±Ð¼ÈôÁ}åÑÌ¹±¸ ¤ì(Á}åÑÌ(¹áÑ¹}É½µ}Í±¥¡ÈÀ½©q¸ðð½QåÁ½AÌ½-¥ÌlÌÀIt½½Õ¹ÐÄøùq¹¹½©q¸¤ì(±Ð¼ÌôÁ}åÑÌ¹±¸ ¤ì(Á}åÑÌ¹áÑ¹}É½µ}Í±¥ (ÌÀ½©q¸ðð½QåÁ½A½AÉ¹ÐÈÀH½5¥	½àlÀÀØÄÈÜäÉt½IÍ½ÕÉÌððøøøùq¹¹½©q¸°(¤ì(±ÐáÉôÁ}åÑÌ¹±¸ ¤ì(Á}åÑÌ¹áÑ¹}É½µ}Í±¥ (½ÉµÐ (áÉq¸ÀÑq¸ÀÀÀÀÀÀÀÀÀÀØÔÔÌÔq¹í¼ÄèÀÄÁôÀÀÀÀÀ¸q¹í¼ÈèÀÄÁôÀÀÀÀÀ¸q¹í¼ÌèÀÄÁôÀÀÀÀÀ¸q¹ÑÉ¥±Éq¸ðð½M¥éÐ½I½½ÐÄÀHøùq¹ÍÑÉÑáÉq¹íáÉõq¸=q¸(¤(¹Í}åÑÌ ¤°(¤ì(ÌèéÝÉ¥Ñ ÁÄ°Á}åÑÌ¤¹Õ¹ÝÉÀ ¤ì(±Ð½ÕÐôÅÁ ÅÁ°ÉÕ¹¹È¤(¹áÕÑ ÅÁ}©Í½¹}¥¹ÍÁÐ ÁÄ¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÐ¡½ÕÐ¹ÍÑ½ÕÐ¹½¹Ñ¥¹Ì pÅÁp¤ñð½ÕÐ¹ÍÑ½ÕÐ¹½¹Ñ¥¹Ì ÁÌ¤¤ì(ô((¼¼Ð¸1¥É=¥±¥Ù!Q50´øA¡Ý¡¸Í½¥¥Ì¥¹ÍÑ±±°¹¸$±¥ÙµÁÉ½Ù¥ÉÌ¤(±Ð±¼ô±¥É½¥ Í½¥°ÉÕ¹¹È¤ì(¥±¼¹¥Í½ÙÈ ¤¹Ù¥±±ì(±Ð¡Ñµ°ô¥È¹©½¥¸ ½¹¡Ñµ°¤ì(±ÐÁô¥È¹©½¥¸ ½¹Á¤ì(ÌèéÝÉ¥Ñ ¡Ñµ°°ñ¡Ñµ°øñ½äøñ Äù=59%=I4ð½ Äøð½½äøð½¡Ñµ°ø¤¹Õ¹ÝÉÀ ¤ì(±¼¹áÕÑ ±¥É½¥}½Õµ¹Ñ}Ñ½}Á ¡Ñµ°°Á¤¹Õ¹ÝÉÀ ¤¤(¹Õ¹ÝÉÀ ¤ì(ÍÍÉÑ}Ä¡¥¹ÍÁÑ}¥± Á¤¹Õ¹ÝÉÀ ¤¹µ¥µ°ÁÁ±¥Ñ¥½¸½Á¤ì(ô((¼¼Ô¸M¡Õ±1$¹ 1$(±ÐÍ¡}¥Èô¥È¹©½¥¸ Í¡¤ì(ÍÍÉÑ}Ä (Í¡Õ±}µ¡Ùl(¹¥¹Ñ¼ ¤°(¥±ä¹¥¹Ñ¼ ¤°(Ý¹©Í½¸¹¥¹Ñ¼ ¤°(àØÐÀÀ¹¥¹Ñ¼ ¤°(´µ¥È¹¥¹Ñ¼ ¤°(Í¡}¥È¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤°(t¤°(á¥Ñ½èéMUML(¤ì(ÍÍÉÑ}Ä (Í¡Õ±}µ¡Ùl(±¥ÍÐ¹¥¹Ñ¼ ¤°(´µ¥È¹¥¹Ñ¼ ¤°(Í¡}¥È¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤°(t¤°(á¥Ñ½èéMUML(¤ì(ÍÍÉÑ}Ä (Í¡Õ±}µ¡Ùl(Éµ½Ù¹¥¹Ñ¼ ¤°(¥±ä¹¥¹Ñ¼ ¤°(´µ¥È¹¥¹Ñ¼ ¤°(Í¡}¥È¹¥ÍÁ±ä ¤¹Ñ½}ÍÑÉ¥¹ ¤°(t¤°(á¥Ñ½èéMUML(¤ì(ÍÍÉÑ}Ä¡¹¡}µ ¤°á¥Ñ½èéMUML¤ì((±Ð|ôÌèéÉµ½Ù}¥É}±°¡¥È¤ì(ô)ô(
