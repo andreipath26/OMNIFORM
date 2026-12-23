@@ -288,7 +288,12 @@ fn provider_descriptors_have_complete_matrix_metadata() {
             "magick",
             &["image-convert", "image-compress", "image-color-profile"],
         ),
-        (pandoc("pandoc", SystemCommandRunner), "pandoc", "pandoc", &["markup-convert"]),
+        (
+            pandoc("pandoc", SystemCommandRunner),
+            "pandoc",
+            "pandoc",
+            &["markup-convert"],
+        ),
         (
             exiftool("exiftool", SystemCommandRunner),
             "exiftool",
@@ -301,14 +306,24 @@ fn provider_descriptors_have_complete_matrix_metadata() {
             "ocrmypdf",
             &["pdf-ocr"],
         ),
-        (pdftk_provider("pdftk", SystemCommandRunner), "pdftk", "pdftk", &["pdf-forms"]),
+        (
+            pdftk_provider("pdftk", SystemCommandRunner),
+            "pdftk",
+            "pdftk",
+            &["pdf-forms"],
+        ),
         (
             verapdf_provider("verapdf", SystemCommandRunner),
             "verapdf",
             "verapdf",
             &["pdfa-validate"],
         ),
-        (mutool_provider("mutool", SystemCommandRunner), "mutool", "mutool", &["pdf-clean"]),
+        (
+            mutool_provider("mutool", SystemCommandRunner),
+            "mutool",
+            "mutool",
+            &["pdf-clean"],
+        ),
         (
             fontforge_provider("fontforge", SystemCommandRunner),
             "fontforge",
@@ -375,4 +390,3 @@ fn imagemagick_resolver_falls_back_to_convert_for_image_magick6() {
     assert_eq!(provider.executable(), Path::new("convert"));
     assert!(provider.discover().available);
 }
-

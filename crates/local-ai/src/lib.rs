@@ -256,10 +256,9 @@ impl ModelAvailability for LocalArtifactChecker {
                     },
                 })
             }
-            Ok(meta) if meta.is_file() => Ok(unavailable(
-                manifest,
-                "model artifact is an empty file",
-            )),
+            Ok(meta) if meta.is_file() => {
+                Ok(unavailable(manifest, "model artifact is an empty file"))
+            }
             Ok(_) => Ok(unavailable(
                 manifest,
                 "model artifact is not a regular file",
@@ -434,10 +433,8 @@ impl ActionPlanner for LlamaCppPlanner {
         approved_root: Option<&Path>,
     ) -> Result<plan::ActionPlan, LocalAiError> {
         ensure_request(&self.manifest, Task::ActionPlanning, resources)?;
-        let availability = LocalArtifactChecker.check(
-            &self.manifest,
-            OfflinePolicy::RequireLocalArtifact,
-        )?;
+        let availability =
+            LocalArtifactChecker.check(&self.manifest, OfflinePolicy::RequireLocalArtifact)?;
         if !availability.available {
             return Err(LocalAiError::Unavailable {
                 model_id: self.manifest.id.clone(),
@@ -446,7 +443,9 @@ impl ActionPlanner for LlamaCppPlanner {
             });
         }
         if prompt.trim().is_empty() {
-            return Err(LocalAiError::Io("action-planning prompt must not be empty".into()));
+            return Err(LocalAiError::Io(
+                "action-planning prompt must not be empty".into(),
+            ));
         }
         runtimes::run_llama_cpp_plan(&self.manifest.artifact, prompt, approved_root)
     }
@@ -562,7 +561,8 @@ impl LocalAiTaskRunner {
             return Err(LocalAiError::Cancelled);
         }
 
-        let availability = LocalArtifactChecker.check(manifest, OfflinePolicy::RequireLocalArtifact)?;
+        let availability =
+            LocalArtifactChecker.check(manifest, OfflinePolicy::RequireLocalArtifact)?;
         if !availability.available {
             return Err(LocalAiError::Unavailable {
                 model_id: manifest.id.clone(),
@@ -574,7 +574,9 @@ impl LocalAiTaskRunner {
             .map_err(|error| LocalAiError::Io(format!("audio input is not readable: {error}")))?
             .len();
         if input_size == 0 {
-            return Err(LocalAiError::Io("audio input must be a non-empty file".into()));
+            return Err(LocalAiError::Io(
+                "audio input must be a non-empty file".into(),
+            ));
         }
         if request.resources.input_bytes > 0 && input_size > request.resources.input_bytes {
             return Err(LocalAiError::ResourceLimitExceeded {
@@ -596,7 +598,8 @@ impl LocalAiTaskRunner {
                 "whisper.cpp produced an empty transcription".into(),
             ));
         }
-        if request.resources.output_bytes > 0 && text.len() as u64 > request.resources.output_bytes {
+        if request.resources.output_bytes > 0 && text.len() as u64 > request.resources.output_bytes
+        {
             return Err(LocalAiError::ResourceLimitExceeded {
                 resource: "output_bytes",
                 requested: text.len() as u64,

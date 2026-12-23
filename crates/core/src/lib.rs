@@ -573,7 +573,10 @@ pub fn publish_staged(staged: impl AsRef<Path>, output: impl AsRef<Path>) -> Res
             fs::rename(staged, output).map_err(|rename_error| {
                 CoreError::Io(io::Error::new(
                     rename_error.kind(),
-                    format!("could not publish {}: {rename_error}; original rename: {error}", staged.display()),
+                    format!(
+                        "could not publish {}: {rename_error}; original rename: {error}",
+                        staged.display()
+                    ),
                 ))
             })?;
         }

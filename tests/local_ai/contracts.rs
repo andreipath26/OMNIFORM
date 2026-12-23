@@ -141,9 +141,19 @@ fn task_runner_stays_offline_and_reports_missing_artifacts() {
         },
     };
     let error = runner
-        .transcribe(&manifest("missing-model.onnx".into()), &request, &NeverCancelled)
+        .transcribe(
+            &manifest("missing-model.onnx".into()),
+            &request,
+            &NeverCancelled,
+        )
         .unwrap_err();
-    assert!(matches!(error, LocalAiError::Unavailable { task: Task::Transcription, .. }));
+    assert!(matches!(
+        error,
+        LocalAiError::Unavailable {
+            task: Task::Transcription,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -167,7 +177,10 @@ fn task_runner_rejects_resource_overcommit_before_runtime_start() {
     };
     assert!(matches!(
         runner.transcribe(&model, &request, &NeverCancelled),
-        Err(LocalAiError::ResourceLimitExceeded { resource: "memory_bytes", .. })
+        Err(LocalAiError::ResourceLimitExceeded {
+            resource: "memory_bytes",
+            ..
+        })
     ));
 }
 
@@ -186,11 +199,7 @@ fn task_runner_observes_cancellation_before_model_or_runtime_access() {
         },
     };
     assert_eq!(
-        LocalAiTaskRunner.transcribe(
-            &manifest("missing-model.onnx".into()),
-            &request,
-            &cancelled,
-        ),
+        LocalAiTaskRunner.transcribe(&manifest("missing-model.onnx".into()), &request, &cancelled,),
         Err(LocalAiError::Cancelled)
     );
 }

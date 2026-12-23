@@ -1,9 +1,9 @@
 //! Contract-level tests for the dependency-free P06 workflow module.
-use omniform_workflows::*;
-use omniform_workflows::service::{WorkerClient, WorkerServer};
-use omniform_workflows::schedules::{ScheduleEntry, ScheduleStore};
-use omniform_workflows::watches::{WatchEntry, WatchStore};
 use omniform_workflows::plugins::{PluginStore, WasmRuntime, HOST_API_VERSION};
+use omniform_workflows::schedules::{ScheduleEntry, ScheduleStore};
+use omniform_workflows::service::{WorkerClient, WorkerServer};
+use omniform_workflows::watches::{WatchEntry, WatchStore};
+use omniform_workflows::*;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -172,7 +172,10 @@ fn cancellation_is_rechecked_after_executor_returns() {
 
 #[test]
 fn workflow_execution_runs_real_steps_in_dependency_order_and_persists_output() {
-    let root = std::env::temp_dir().join(format!("omniform-workflow-execution-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!(
+        "omniform-workflow-execution-{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let output = root.join("result.txt");
@@ -192,7 +195,10 @@ fn workflow_execution_runs_real_steps_in_dependency_order_and_persists_output() 
         calls: Vec::new(),
     };
     let report = execute(&workflow, &BTreeMap::new(), &CancelledNever, &mut executor).unwrap();
-    assert_eq!(executor.calls, vec!["write".to_string(), "append".to_string()]);
+    assert_eq!(
+        executor.calls,
+        vec!["write".to_string(), "append".to_string()]
+    );
     assert_eq!(fs::read_to_string(output).unwrap(), "hello world");
     assert_eq!(report.statuses["write"], StepStatus::Succeeded);
     assert_eq!(report.statuses["append"], StepStatus::Succeeded);
@@ -247,7 +253,8 @@ fn daemon_ipc_can_restart_on_the_same_endpoint() {
 
 #[test]
 fn worker_executes_a_workflow_and_recovers_run_state_after_restart() {
-    let root = std::env::temp_dir().join(format!("omniform-worker-execution-{}", std::process::id()));
+    let root =
+        std::env::temp_dir().join(format!("omniform-worker-execution-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let output = root.join("worker-result.txt");
@@ -265,7 +272,8 @@ fn worker_executes_a_workflow_and_recovers_run_state_after_restart() {
                     return "unknown".into();
                 }
                 let mut step = Step::new("write", "write");
-                step.arguments.insert("contents".into(), "from worker".into());
+                step.arguments
+                    .insert("contents".into(), "from worker".into());
                 let workflow = Workflow {
                     id: "worker-workflow".into(),
                     name: "Worker workflow".into(),
@@ -280,11 +288,18 @@ fn worker_executes_a_workflow_and_recovers_run_state_after_restart() {
                 runs.begin("run-1", &workflow.id, 1).unwrap();
                 match execute(&workflow, &BTreeMap::new(), &CancelledNever, &mut executor) {
                     Ok(report) => {
-                        runs.finish("run-1", 2, "succeeded", &format!("{} steps", report.statuses.len())).unwrap();
+                        runs.finish(
+                            "run-1",
+                            2,
+                            "succeeded",
+                            &format!("{} steps", report.statuses.len()),
+                        )
+                        .unwrap();
                         "ok".into()
                     }
                     Err(error) => {
-                        runs.finish("run-1", 2, "failed", &error.to_string()).unwrap();
+                        runs.finish("run-1", 2, "failed", &error.to_string())
+                            .unwrap();
                         "failed".into()
                     }
                 }
@@ -306,7 +321,10 @@ fn worker_executes_a_workflow_and_recovers_run_state_after_restart() {
     });
     assert_eq!(response.as_deref(), Some("ok"));
     let address = format!("127.0.0.1:{}", 41000 + (std::process::id() % 1000));
-    assert_eq!(WorkerClient { address }.request("shutdown").unwrap(), "stopping");
+    assert_eq!(
+        WorkerClient { address }.request("shutdown").unwrap(),
+        "stopping"
+    );
     thread.join().unwrap();
     assert_eq!(fs::read_to_string(output).unwrap(), "from worker");
     let runs = omniform_workflows::service::RunStore::new(&root).unwrap();
@@ -319,7 +337,8 @@ fn worker_executes_a_workflow_and_recovers_run_state_after_restart() {
 
 #[test]
 fn schedule_due_marker_survives_store_reconstruction_and_disable() {
-    let root = std::env::temp_dir().join(format!("omniform-schedule-restart-{}", std::process::id()));
+    let root =
+        std::env::temp_dir().join(format!("omniform-schedule-restart-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let first = ScheduleStore::new(&root).unwrap();
     first
@@ -375,7 +394,8 @@ fn disabled_watch_stays_quiet_even_with_a_stale_enabled_entry() {
 
 #[test]
 fn plugin_lifecycle_rejects_unsafe_ids_and_missing_entrypoints() {
-    let root = std::env::temp_dir().join(format!("omniform-plugin-contract-{}", std::process::id()));
+    let root =
+        std::env::temp_dir().join(format!("omniform-plugin-contract-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let source = root.join("source");
     fs::create_dir_all(&source).unwrap();
@@ -418,7 +438,8 @@ fn plugin_lifecycle_rejects_unsafe_ids_and_missing_entrypoints() {
 fn plugin_lifecycle_and_wasm_failures_fail_closed() {
     use std::os::unix::fs::PermissionsExt;
 
-    let root = std::env::temp_dir().join(format!("omniform-plugin-lifecycle-{}", std::process::id()));
+    let root =
+        std::env::temp_dir().join(format!("omniform-plugin-lifecycle-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let source = root.join("source");
     fs::create_dir_all(&source).unwrap();
@@ -446,7 +467,9 @@ fn plugin_lifecycle_and_wasm_failures_fail_closed() {
         Err(WorkflowError::PermissionDenied { .. })
     ));
     let approved = [Permission::ExecuteProcesses].into_iter().collect();
-    let installed = store.install(manifest.clone(), &manifest_path, &approved).unwrap();
+    let installed = store
+        .install(manifest.clone(), &manifest_path, &approved)
+        .unwrap();
     assert_eq!(store.discover().unwrap(), vec![manifest.clone()]);
     assert!(installed.join("run.wasm").is_file());
     let runtime = WasmRuntime {
